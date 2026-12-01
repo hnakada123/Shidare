@@ -60,9 +60,90 @@ void test_callback_lifetime(int threads) {
     }
 }
 
+void test_qsearch_diagnostics() {
+    Search search;
+    SearchOptions options;
+    options.node_limit = 100000;
+    std::atomic_bool stop{false};
+    for (const auto* sfen : {
+            "4k4/9/9/4r4/4P4/9/9/9/4K4 b - 1",
+            "4k4/9/3r5/3P5/9/9/9/9/4K4 b - 1",
+            "4k4/9/9/9/9/9/9/4r4/4K4 b - 1"}) {
+        Position root;
+        CHECK(root.set_sfen(sfen));
+        const auto result = search.qsearch_leaf(root, options, stop);
+        CHECK(result.complete);
+        CHECK(!result.terminal && !result.leaf_in_check);
+        CHECK(!result.pv.empty());
+        Position replay = root;
+        for (const auto& move : result.pv) CHECK(replay.apply_usi_move(move));
+        CHECK(replay.to_sfen() == result.leaf_sfen);
+        CHECK(evaluate_position(replay) == result.leaf_score_cp);
+        CHECK(result.score_cp == (result.pv.size() % 2 ? -1 : 1) * result.leaf_score_cp);
+        CHECK(result.nodes > 0 && result.nodes <= options.node_limit);
+        CHECK(search.qsearch_leaf(root, options, stop, 0).reason == "horizon_limit");
+    }
+    Position root;
+    stop = true;
+    const auto stopped = search.qsearch_leaf(root, options, stop);
+    CHECK(!stopped.complete && stopped.reason == "resource_limit");
+    stop = false;
+    CHECK(root.set_sfen("4k4/4G4/4R4/9/9/9/9/9/4K4 w - 1"));
+    const auto terminal = search.qsearch_leaf(root, options, stop);
+    CHECK(terminal.terminal && !terminal.complete && terminal.reason == "terminal");
+    CHECK(root.set_sfen("4k4/9/9/9/9/9/9/9/9 b P 1", true));
+    CHECK(search.qsearch_leaf(root, options, stop).reason == "invalid_position");
+    CHECK(search.sample_qsearch_positions(root, options, stop).positions.empty());
+    root.set_startpos();
+    options.node_limit = 3000;
+    const auto samples = search.sample_qsearch_positions(root, options, stop, 8, 42);
+    CHECK(!samples.positions.empty() && samples.positions.size() <= 8);
+    CHECK(samples.nodes <= 3000 && samples.eligible_positions >= samples.positions.size());
+    for (const auto& sample : samples.positions) {
+        Position replay = root;
+        for (const auto& move : sample.moves) CHECK(replay.apply_usi_move(move));
+        CHECK(replay.to_sfen() == sample.sfen);
+        CHECK(!replay.is_in_check(replay.side_to_move()));
+        CHECK(evaluate_position(replay) == sample.score_cp);
+    }
+    const auto repeated = search.sample_qsearch_positions(root, options, stop, 8, 42);
+    CHECK(repeated.eligible_positions == samples.eligible_positions);
+    CHECK(repeated.positions.size() == samples.positions.size());
+    for (std::size_t i = 0; i < repeated.positions.size(); ++i)
+        CHECK(repeated.positions[i].sfen == samples.positions[i].sfen);
+}
+
+void test_pruning_option_tt_isolation() {
+    Position root;
+    CHECK(root.apply_usi_move("7g7f"));
+    CHECK(root.apply_usi_move("3c3d"));
+    std::atomic_bool stop{false};
+    SearchOptions ordinary;
+    ordinary.max_depth = 3;
+    for (int variant = 0; variant < 4; ++variant) {
+        CHECK(Search::set_hash_size_mb(1));
+        Search warm;
+        warm.find_best_move(root, ordinary, stop, [](const SearchInfo&) {});
+        SearchOptions changed = ordinary;
+        changed.use_reverse_futility = variant != 0 && variant != 3;
+        changed.use_null_move = variant != 1 && variant != 3;
+        changed.use_qsearch_pruning = variant != 2 && variant != 3;
+        Search probe;
+        const auto cached = probe.find_best_move(root, changed, stop, [](const SearchInfo&) {});
+        CHECK(Search::set_hash_size_mb(1));
+        Search clean;
+        const auto fresh = clean.find_best_move(root, changed, stop, [](const SearchInfo&) {});
+        CHECK(cached.score_cp == fresh.score_cp);
+        CHECK(cached.pv == fresh.pv);
+        CHECK(cached.nodes == fresh.nodes);
+    }
+}
+
 }  // namespace
 
 int run_search_tests() {
+    test_qsearch_diagnostics();
+    test_pruning_option_tt_isolation();
     // A late-finishing fail-low sibling can tie the alpha established by an
     // exact winner, but it has not proved that it achieves that score.
     CHECK(!prefer_root_score(200, ScoreBound::Upper, 200, ScoreBound::Exact));
@@ -96,6 +177,7 @@ int run_search_tests() {
         Search search;
         SearchOptions options;
         options.max_depth = 2;
+        options.use_move_hints = true;
         options.restrict_searchmoves = true;
         options.searchmoves = {"7g7f"};
         std::atomic_bool stop{false};
@@ -219,8 +301,10 @@ int run_search_tests() {
     std::atomic_bool stop{false};
     SearchOptions strong;
     strong.max_depth = 5;
+    strong.use_move_hints = true;
     search.find_best_move(root, strong, stop, [](const SearchInfo&) {});
     SearchOptions weak;
+    weak.use_move_hints = true;
     weak.limit_strength = true;
     weak.strength = -9;
     // 強い探索の後でも、同じ弱い探索を繰り返しても、深い置換表を流用しない。

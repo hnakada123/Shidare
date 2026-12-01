@@ -68,6 +68,12 @@ class StatisticsTests(unittest.TestCase):
             model = Path(directory) / 'model with spaces.nnue'
             model.write_bytes(b'test')
             values = match.custom_options([f'EvalFile={model}'])
+            eval_dir = Path(directory) / 'eval'
+            eval_dir.mkdir()
+            (eval_dir / 'nn.bin').write_bytes(b'weights')
+            files = match.option_files({'EvalDir': str(eval_dir), 'EvalFile': 'nn.bin'})
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[str((eval_dir / 'nn.bin').resolve())], match.digest_file(eval_dir / 'nn.bin'))
             self.assertEqual(set(match.option_files(values)), {str(model.resolve())})
         args = SimpleNamespace(clock_tolerance_ms=10, response_timeout_ms=1000)
         control = dict(mode='clock', increment_ms=30, byoyomi_ms=50)

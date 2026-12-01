@@ -112,6 +112,16 @@ if(SHIDARE_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diagnose_book.py)
             add_test(NAME shidare_nnue_training_tests COMMAND ${Python3_EXECUTABLE} -B
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nnue_training.py --engine $<TARGET_FILE:shidare>)
+            add_test(NAME shidare_strength_tools_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strength_tools.py
+                --engine $<TARGET_FILE:shidare> --referee $<TARGET_FILE:shidare_match_referee>)
+            add_test(NAME shidare_loss_analysis_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_loss_analysis.py)
+            add_test(NAME shidare_ablation_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ablate_search.py)
+            add_test(NAME shidare_leaf_teacher_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_leaf_teacher.py
+                --engine $<TARGET_FILE:shidare> --referee $<TARGET_FILE:shidare_match_referee>)
             execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
                 RESULT_VARIABLE SHIDARE_HAVE_TUNING_PYTHON OUTPUT_QUIET ERROR_QUIET)
             if(SHIDARE_HAVE_TUNING_PYTHON EQUAL 0)

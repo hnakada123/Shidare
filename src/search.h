@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,10 @@ struct SearchOptions {
     bool show_refutations = false;
     int aspiration_min_depth = 5;
     int aspiration_window_cp = 50;
+    bool use_move_hints = false;
+    bool use_reverse_futility = true;
+    bool use_null_move = true;
+    bool use_qsearch_pruning = true;
     bool limit_strength = false;
     int strength = kDefaultStrength;
 
@@ -88,12 +93,42 @@ struct SearchResult {
     std::string pv;
 };
 
+struct QsearchResult {
+    int score_cp = 0;        // root side-to-move perspective
+    int leaf_score_cp = 0;   // leaf side-to-move perspective
+    std::vector<std::string> pv;
+    std::string leaf_sfen;
+    std::string reason;
+    bool leaf_in_check = false;
+    bool terminal = false;
+    bool complete = false;
+    std::uint64_t nodes = 0;
+};
+
+struct EvaluationSample {
+    std::string sfen;
+    int score_cp = 0;
+    int ply = 0;
+    std::vector<std::string> moves;  // legal path from the supplied root
+};
+
+struct EvaluationSamples {
+    std::vector<EvaluationSample> positions;
+    std::uint64_t nodes = 0;
+    std::uint64_t eligible_positions = 0;
+};
+
 class Search {
 public:
     static std::size_t hash_size_mb();
     static bool set_hash_size_mb(std::size_t hash_size_mb);
     static std::optional<int> mate_distance(int score);
     void clear_learning();
+    QsearchResult qsearch_leaf(const Position& root, const SearchOptions& options,
+                              std::atomic_bool& stop, int max_qply = 12);
+    EvaluationSamples sample_qsearch_positions(const Position& root, const SearchOptions& options,
+                                               std::atomic_bool& stop, std::size_t limit = 64,
+                                               std::uint64_t seed = 1);
 
     SearchResult find_best_move(const Position& root,
                                 const SearchOptions& options,
@@ -164,7 +199,23 @@ private:
     std::array<int, kMaxDepth + 1> static_evals_{};
     std::array<std::int16_t, 32768> continuation_{};
     std::shared_ptr<const NnueModel> nnue_model_;
-    std::array<NnueAccumulator, kMaxDepth + 1> accumulators_{};
+    // Allocate only for NNUE; larger models must not enlarge each HCE worker's stack.
+    std::vector<NnueAccumulator> accumulators_;
+    struct QsearchTrace {
+        std::array<std::vector<Move>, kMaxDepth + 1> pv;
+        bool horizon_reached = false;
+        int max_qply = 12;
+    };
+    // Allocated only for diagnostics. Ordinary search does not build qsearch PVs.
+    std::unique_ptr<QsearchTrace> qsearch_trace_;
+    struct SampleState {
+        Position root;
+        std::mt19937_64 rng;
+        std::size_t limit = 64;
+        EvaluationSamples result;
+    };
+    std::unique_ptr<SampleState> sample_state_;
+    void sample_qsearch_position(const Position& position, int score, int ply);
     int negamax(Position& position, int depth, int ply, int alpha, int beta,
                 bool allow_null = true);
     int quiescence(Position& position, int ply, int alpha, int beta, int qply = 0);

@@ -66,7 +66,7 @@ isready
 
 両方を指定した場合、通常の評価には NNUE が使われます。HCE に戻すには `setoption name EvalFile value <empty>`、HCE の重みも既定に戻すには `setoption name EvalWeights value <empty>` を送ります。読み込み成功時は置換表と探索の学習状態をリセットします。`load failed` が出た場合は以前の設定が保持されるため、対局前に応答を確認してください。比較対局ツールはこの読み込み失敗をエラーにします。
 
-NNUE は玉位置を条件とする32ユニットの量子化ネットワークです。盤上の駒・持駒を両者の視点で特徴化し、探索中は差分更新、玉移動時は対応する視点を再計算します。ファイル形式は **Shidare 独自の `SHIDNN01`** です。既存のやねうら王などのモデルを、そのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
+NNUE は玉位置を条件とする量子化ネットワークで、学習時に32・64・128・256・512ユニットを選べます。盤上の駒・持駒を両者の視点で特徴化し、探索中は差分更新、玉移動時は対応する視点を再計算します。ファイル形式は **Shidare 独自の `SHIDNN01`** です。従来の32ユニットは形式バージョン1、それより広いモデルはバージョン2で保存し、両方を読み込めます。既存のやねうら王などのモデルを、そのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
 
 ## 教師データから候補を作る
 
@@ -104,6 +104,133 @@ python tools/tune_evaluation.py \
 出力には入力・実行ファイル・モデルのハッシュ、乱数種、条件、誤差などを記録した `.json` が付きます。既存出力は通常上書きせず、別名を使います。意図して置換するときだけ `--force` を指定してください。**上の小規模自己生成データは動作確認用です。教師への誤差低下だけでは棋力向上を示せず、この候補モデルにも競争力・Elo の保証はありません。**
 
 ## 比較対局と結果監査
+
+### 教師生成と学習を大規模化する
+
+外部教師からの生成は分割・並列化でき、同じコマンドを再実行すると完了済みの分割ファイルを検証して再開します。`--games` は**分割ファイル1個あたりの対局数**で、次の例は64×64局です。乱数種と `source_game` は分割ごとに分けます。設定・教師モデル・生成プログラムを変更する場合は新しい出力先を使ってください。`--workers` だけの変更は再開時に許容します。
+
+```sh
+python tools/generate_teacher_batch.py \
+  --engine /absolute/path/to/teacher --referee build/shidare_match_referee \
+  --option EvalDir=/absolute/path/to/eval \
+  --shards 64 --games 64 --workers 4 --nodes 10000 \
+  --seed 71000 --output build/strength/teacher-run1
+
+python tools/prepare_nnue_data.py \
+  --data build/strength/teacher-run1/shard-*.jsonl \
+  --output build/strength/dataset-run1 --validation-fraction 0.2 --seed 32026
+
+python tools/train_nnue.py \
+  --data build/strength/dataset-run1 --hidden 256 \
+  --epochs 10 --batch-size 128 --learning-rate 0.003 \
+  --seed 2026 --output build/strength/candidate256.nnue
+```
+
+データ準備ではSQLiteを使って重複局面を除き、対局IDのハッシュで学習・検証を分離します。手数や持駒の表記順だけが違う局面、および左右反転した局面も同一と扱い、学習時の反転で検証局面が混入するのを防ぎます。準備済みディレクトリの学習はメモリマップとブロック単位のシャッフルを使い、全局面の特徴量や並べ替え添字を一括保持しません。分割は準備時に固定されるため、学習側の `--validation-fraction` は準備済みデータには適用しません。モデル・最適化状態のメモリはネットワーク幅に比例します。学習はCPU/NumPyで行い、GPU学習はまだありません。従来のJSONL直接入力は小規模な確認用として使えます。
+
+教師には情報出力の間隔を0に設定し、短い探索でも評価値を採取します。初期化失敗や定跡使用を検出した場合は停止します。各分割の生成中はその分割の局面をメモリに保持するため、`--games` を小さくして `--shards` を増やすことでメモリを抑えられます。局面数やネットワーク幅の増加だけでは棋力向上を保証しません。
+
+### 教師の多様性と学習の汎化を改善する
+
+次は中盤以降にも変化を入れ、教師探索の深さと評価範囲を指定する例です。`--multipv` を増やすと同じノード数での探索が浅くなるため、ノード数と実際に採用した深さの分布を合わせて確認してください。
+
+```sh
+python tools/generate_teacher_batch.py \
+  --engine /absolute/path/to/teacher --referee build/shidare_match_referee \
+  --option EvalDir=/absolute/path/to/eval \
+  --shards 16 --games 32 --workers 4 --nodes 20000 --plies 192 \
+  --random-plies 12 --multipv 4 --exploration-rate 0.25 --exploration-margin 120 \
+  --random-move-rate 0.03 --min-depth 4 --max-score 2500 --skip-capture-targets \
+  --seed 81000 --output build/strength/teacher-diverse
+```
+
+`--exploration-rate` は、同一深さで確定評価が揃ったMultiPV候補のうち、最良値との差が `--exploration-margin` 以内の手を選ぶ確率です。`--random-move-rate` は、それに先立って任意の合法手を選ぶ確率で、不利な局面や立て直しの局面を増やすために使います。採取する評価は探索で得た最良手の値です。`--skip-capture-targets` は最良手が駒取り・成りの局面を除きますが、王手や全ての戦術的局面を除くものではありません。各分割の報告には、除外理由、採用した評価値・深さの分布、探索による変化とランダムな手の数が残ります。
+
+`--sample-every 2` など偶数間隔で同じ手番だけを採らないよう、採取開始位置を対局ごとに変えます。間隔数と同じ対局数のブロック内で全ての開始位置を使い、その順序は乱数種から再現可能に決まります。着手選択の乱数には影響しません。間隔1では従来どおり全局面が採取対象です。報告の `sampling.game_offsets` と手番別の採取・採用・除外件数で確認できます。品質フィルターや早い終局による先後の件数差は残るため、学習・検証の両方で手番と評価値帯の分布も確認してください。生成器の修正前に作ったデータは変わらず、再生成には新しい出力先が必要です。
+
+NNUE学習は既定で「駒の種類」「玉位置に依存しない駒位置」「玉位置ごとの差分」の重みを共有・合成します。盤上と持駒の同じ種類にも共通の重みを使います。少ない出現例からも他の玉位置や駒位置へ学習を反映するためです。学習時だけ共通特徴を加え、出力時に既存の特徴へ合成する手法は [StockfishのNNUE解説](https://github.com/official-stockfish/nnue-pytorch/blob/master/docs/nnue.md#feature-factorization) を参考にしています。実行時のファイル形式・特徴数・探索処理は変わりません。
+
+既定の損失は600 CPを境に外れ値の影響を抑えるHuber損失で、`--loss mse` または `--loss sigmoid` も比較できます。sigmoidの値は教師スコアの有界変換で、実測の勝率ではありません。玉位置ごとの差分の学習率は共通部分の0.1倍（`--residual-lr`）、駒種類の共有を使う場合の駒位置部分は0.25倍です。少ない局面で過学習する場合は `--residual-lr 0.01` なども比較してください。学習率をcosineで減らし、各特徴の更新回数に応じてAdamの補正を行います。**量子化後の検証損失**が最小のモデルを保存し、改善が `--patience` 回（既定4回）続けて得られなければ停止します。
+
+`--no-factorized`、`--no-piece-factors`、`--no-mirror` で各改良を外した比較ができます。左右反転の重複除去がない古い準備済みデータは再準備するか、`--no-mirror` を指定してください。学習報告には選択したepoch、量子化前後の誤差、検証局面に現れる未学習特徴の割合も記録します。
+
+最終評価用の対局・教師局面は、モデル選択用の検証データと別に確保します。次のツールはエンジン自身の静的評価を測り、`--exclude` に渡した学習・検証用JSONLと同じ対局ID、同一局面、左右反転局面を除外します。`--eval-file` を省略すると既定評価との比較になります。
+
+```sh
+python tools/score_teacher.py \
+  --eval-file build/strength/candidate256.nnue \
+  --data build/strength/test-games/shard-*.jsonl \
+  --exclude build/strength/teacher-diverse/shard-*.jsonl \
+  --output build/strength/candidate256-test.json
+```
+
+### 敗局と探索中の評価局面を調べる
+
+`analyze_losses.py` は保存済み比較対局の敗局を再生し、候補の各着手を外部教師で調べます。教師が推奨した手と実際の手をそれぞれ盤上で指した後、同じ完了深さの探索で比較します。駒打ちの `searchmoves` 制限を扱えない教師にも対応するためです。最初の300 CP以上の損失などを抽出し、`regressions.json` にまとめます。駒損・玉の危険などの分類は教師PVからの推測で、原因の証明ではありません。元の手順、比較深さ、得られなかった評価、再開用のチェックサムも保存します。
+
+```sh
+python tools/analyze_losses.py \
+  --matches build/strength/match --teacher /absolute/path/to/teacher \
+  --option EvalDir=/absolute/path/to/eval --nodes 100000 --compare-nodes 200000 \
+  --workers 4 --output build/strength/loss-analysis
+
+python tools/ablate_search.py \
+  --positions build/strength/loss-analysis/regressions.json \
+  --engine build/shidare --eval-file build/strength/candidate64.nnue \
+  --teacher /absolute/path/to/teacher --teacher-option EvalDir=/absolute/path/to/eval \
+  --nodes 30000 --workers 4 --output build/strength/ablations
+```
+
+`UseReverseFutility`、`UseNullMove`、`UseQsearchPruning` は既定で有効です。実験では個別に無効化でき、設定の変更時は置換表と探索履歴を消去します。`ablate_search.py` は候補ごと・局面ごとに新しいプロセスで探索します。敗局から選んだ回帰集は原因調査用なので、採用判定には別の開始局面の対局を使ってください。
+
+診断用USIコマンド `eval qsearch nodes 100000 maxply 12` は、実際の静止探索のPV・末端SFEN・評価・完了状態をJSONで返します。深さやノード上限への到達、王手中の末端、終局、PVと評価の不一致などは不完了になります。`eval sample nodes 3000 limit 4 seed 2026` は通常探索中に評価した局面を抽出し、null moveの経路を除き、合法手順の再生を確認します。通常対局ではこれらの収集処理を行いません。
+
+`generate_leaf_teacher.py` は末端を強い教師で改めて評価し、Black視点の新しいラベルを作ります。次は保存済み対局の根局面から実際の探索中の局面を4個ずつ採取する例です。既存教師を静止探索の末端へ変換するだけなら、`--matches` 以下を `--data ...jsonl` に置き換え、`--sample-leaves` を省略します。
+
+```sh
+python tools/generate_leaf_teacher.py \
+  --engine build/shidare --eval-file build/strength/candidate64.nnue \
+  --teacher /absolute/path/to/teacher --teacher-option EvalDir=/absolute/path/to/eval \
+  --matches build/strength/match --match-positions roots \
+  --sample-leaves 4 --sample-nodes 3000 --nodes 20000 --max-score 6000 \
+  --exclude build/strength/reserved-test.jsonl \
+  --workers 4 --output build/strength/leaf-teacher
+
+python tools/prepare_nnue_data.py \
+  --data build/strength/leaf-teacher/data.jsonl --score-clip 6000 \
+  --output build/strength/leaf-dataset --seed 32026
+```
+
+教師生成はSQLiteのキャッシュから再開でき、各末端までの手順を審判で検証します。派生局面は元の `source_game` を維持し、対局データの先後交換は同じ開始局面ファミリーにまとめます。`--exclude` は対局ID・同一局面・反転局面を、元局面と末端の両方で除外します。最終評価用の教師も別に変換し、変換後の重複が学習データにないことを `score_teacher.py --exclude` で再確認してください。
+
+評価値のクリップ幅は準備時の `--score-clip` に固定されます（既定3000 CP、上限20000 CP）。準備済みデータの学習ではその値が使われます。大きな値まで扱う場合も、詰みなどの確定スコアを通常のCPへ変換して混ぜてはいけません。
+
+### 外部比較用の開始局面を作る
+
+教師のMultiPVから評価差の小さい手を選んで変化を作り、最後に評価の偏りを確認します。調整を始める前に乱数種・条件・開始局面を固定してください。
+
+```sh
+python tools/generate_openings.py \
+  --engine /absolute/path/to/teacher --referee build/shidare_match_referee \
+  --option EvalDir=/absolute/path/to/eval \
+  --count 1000 --nodes 10000 --multipv 4 --margin 100 --max-score 150 \
+  --min-plies 12 --max-plies 24 --seed 91000 \
+  --output build/strength/holdout.json
+```
+
+これは教師が選ぶ戦型に偏りがある局面集で、戦型間の独立性や外部レーティングを保証するものではありません。選択には同じ深さの全候補が揃った確定評価だけを使い、詰み・終局・重複局面を除きます。最終判定には別の戦型・持ち時間でも確認してください。
+
+合法手生成は、やねうら王の診断コマンド `moves` と独立に照合できます。教師JSONLを `--data` に渡し、不一致があれば両者だけに存在する手を保存します。千日手や入玉などの終局判定を独立検証するツールではありません。
+
+```sh
+python tools/compare_legal_moves.py \
+  --engine /absolute/path/to/yaneuraou --option EvalDir=/absolute/path/to/eval \
+  --referee build/shidare_match_referee \
+  --data build/strength/teacher-run1/shard-*.jsonl \
+  --output build/strength/legal-move-audit.json
+```
+
+### 対局条件を指定する
 
 `match_search.py` は同じ開始局面で候補の先後を交換し、2局を1組として比較します。定跡・ponder・棋力制限を無効にし、MultiPV=1、入玉ルール=CSARule24で実行します。`--threads` は両エンジンに同じ値を適用します。
 
@@ -147,6 +274,8 @@ python tools/validate_matches.py --output build/strength/match-clock
 
 `--workers` は同時進行する対局ペア数で、既定は8です。時間比較では他プロセスの負荷を抑え、まず1を推奨します。実測時間にはコマンド送受信の費用を含み、許容超過は `--clock-tolerance-ms`（既定100ミリ秒）として記録します。時間切れ・異常終了・違法手・投了は負けとして保存されます。
 
+外部相手は `--baseline /absolute/path/to/teacher --baseline-option EvalDir=/absolute/path/to/eval` などで指定します。`EvalDir` 内の `.bin`・`.nnue`・`.onnx` ファイルもハッシュを保存し、モデルの変更を検出します。時間比較では相手の `MinimumThinkingTime`・`NetworkDelay` なども確認し、USIで公開される範囲内の値を設定してください。範囲外の値は黙って丸めずエラーにします。
+
 各出力ディレクトリに `manifest.json`、`openings.json`、個別の `games/*.json`、`summary.json` が残ります。モデルを含む入力ハッシュと設定が一致する場合は、同じコマンドで未実施の対局を再開できます。条件や候補を変更したときは新しい出力先を使ってください。`validate_matches.py` は棋譜、先後、時計、終局理由、集計を再検証し `validation.json` を作ります。ただし検証器も Shidare の局面実装を使用しており、独立したルール実装との照合ではありません。
 
 ## Holdout と SPRT
@@ -176,5 +305,9 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 `summary.json` の勝率・ペア単位の bootstrap 95%区間は記述的な集計で、途中の結果を見て任意停止するための逐次信頼区間ではありません。関連する戦型間の相関、複数条件を試す影響にも留意してください。`--max-plies`（既定320、開始局面までの手数も含む）での打切りは人工的な引分けです。`terminal_reasons` に占める `runner_ply_cap` の割合を確認し、必要なら上限を変えた別実験を行います。
 
 ## 探索設計
+
+通常探索は、王手されていない非PVノードの残り深さ1～3で、静的評価がβを十分上回る場合に探索を省く reverse futility pruning を使います。余裕は `120 + 180 × 残り深さ` CP とし、詰み・入玉などの確定スコア付近には適用しません。これは選択的探索のヒューリスティックであり、全幅探索との一致を保証するものではありません。
+
+`UseMoveHints=true` は、同じ盤面・持駒・手番に別の履歴で合流した際、有力手だけを共有して探索順序に使う実験用オプションです。既定は `false` です。評価値の置換表は引き続き履歴・ルールを区別し、共有した手は合法性を確認してから使います。ヒントは `Hash` のメモリ予算に含まれ、評価モデルの切替や棋力制限の探索とも分離します。採用判断には、同じ実行ファイルに `--engine-option UseMoveHints=true --baseline-option UseMoveHints=false` を指定して比較してください。
 
 反復深化・PVS・aspiration window・SEE・静止探索・null move・LMR を基礎にしています。SEE は交換を継続しない選択を扱い、置換表はクラスタ単位でキーと値の整合性を守ります。置換表キーには手数・ルール・履歴全体の文脈を含め、履歴の異なる同一盤面で値を混用しません。この保守的な設計は合流による再利用を減らすため、速度との比較が必要です。並列探索は有力な初手を先行して探索し、残りの初手で共有αを使います。探索局面の make/unmake、再利用する手のバッファ、置換表の手→得な駒取り・成り→静かな手→損な駒取りの段階的生成、history/continuation history、履歴に応じた LMR、静止探索のキャッシュを備えます。通常の持ち時間では最善手の安定性と評価の悪化を使って目標時間を調整し、別の上限時間を設けます。これらの実装と回帰テストの成立は、比較対局による棋力向上の実証とは別です。

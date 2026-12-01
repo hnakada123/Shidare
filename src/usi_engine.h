@@ -51,6 +51,10 @@ private:
     int slow_mover_ = 100;
     int resign_value_ = 99999;
     bool limit_strength_ = false;
+    bool use_move_hints_ = false;
+    bool use_reverse_futility_ = true;
+    bool use_null_move_ = true;
+    bool use_qsearch_pruning_ = true;
     int strength_ = SearchOptions::kDefaultStrength;
     bool analyse_mode_ = false;
     bool usi_own_book_ = true;

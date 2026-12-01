@@ -4,6 +4,7 @@
 Usage: python3 tests/test_engine.py build/shidare [--baseline OLD_ENGINE]
 """
 import argparse
+import json
 from pathlib import Path
 import queue
 import re
@@ -98,6 +99,40 @@ class Engine:
 class EngineTests(unittest.TestCase):
     executable = None
     baseline = None
+
+    def test_search_diagnostic_options_and_json(self):
+        engine = Engine(self.executable)
+        try:
+            engine.send('usi')
+            lines = engine.until('usiok')
+            for option in ('UseReverseFutility', 'UseNullMove', 'UseQsearchPruning'):
+                self.assertIn(f'option name {option} type check default true', lines)
+                engine.send(f'setoption name {option} value false')
+            engine.ready()
+            engine.send('position sfen 4k4/9/9/4r4/4P4/9/9/9/4K4 b - 1')
+            engine.send('eval qsearch nodes 10000')
+            result = json.loads(engine.until('info string qsearch ')[-1].split('qsearch ', 1)[1])
+            self.assertTrue(result['complete'])
+            self.assertFalse(result['terminal'] or result['leaf_in_check'])
+            self.assertIn('5e5d', result['pv'])
+            engine.send('eval qsearch maxply 0')
+            result = json.loads(engine.until('info string qsearch ')[-1].split('qsearch ', 1)[1])
+            self.assertFalse(result['complete'])
+            self.assertEqual(result['reason'], 'horizon_limit')
+            engine.send('position startpos')
+            engine.send('eval sample nodes 3000 limit 5 seed 42')
+            samples = json.loads(engine.until('info string samples ')[-1].split('samples ', 1)[1])
+            self.assertGreater(len(samples['positions']), 0)
+            self.assertLessEqual(len(samples['positions']), 5)
+            for sample in samples['positions']:
+                self.assertEqual(sample['ply'], len(sample['moves']))
+            engine.send('position sfen invalid')
+            engine.send('eval qsearch')
+            result = json.loads(engine.until('info string qsearch ')[-1].split('qsearch ', 1)[1])
+            self.assertFalse(result['complete'])
+            self.assertEqual(result['reason'], 'invalid_position')
+        finally:
+            engine.close()
     threads = 1
 
     def setUp(self):

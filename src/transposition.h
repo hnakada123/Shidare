@@ -34,6 +34,9 @@ struct AtomicTTEntry {
 struct AtomicTTCluster {
     mutable std::atomic_flag lock = ATOMIC_FLAG_INIT;
     std::array<AtomicTTEntry, kTtClusterSize> entries{};
+    // Position-only ordering information must never be returned as a score.
+    // Include this storage in the advertised Hash budget.
+    AtomicTTEntry move_hint;
 };
 
 struct TTStorage {
@@ -158,6 +161,31 @@ public:
             }
         }
         return false;
+    }
+
+    Move probe_move(std::uint64_t key) const {
+        const auto& cluster = storage_.data[index_for(key, storage_.cluster_mask)];
+        TTClusterLock guard(cluster);
+        const auto& hint = cluster.move_hint;
+        if (hint.key.load(std::memory_order_relaxed) != key) return Move{};
+        return unpack_tt_entry(key, hint.payload.load(std::memory_order_relaxed)).best_move;
+    }
+
+    void store_move(std::uint64_t key, const Move& move, int depth, std::uint8_t generation) {
+        if (!move.is_valid()) return;
+        auto& cluster = storage_.data[index_for(key, storage_.cluster_mask)];
+        TTClusterLock guard(cluster);
+        auto& hint = cluster.move_hint;
+        const auto old = unpack_tt_entry(hint.key.load(std::memory_order_relaxed),
+                                         hint.payload.load(std::memory_order_relaxed));
+        if (old.best_move.is_valid() && old.generation == generation && old.depth > depth) return;
+        TTEntry entry;
+        entry.key = key;
+        entry.best_move = move;
+        entry.depth = depth;
+        entry.generation = generation;
+        hint.payload.store(pack_tt_payload(entry), std::memory_order_relaxed);
+        hint.key.store(key, std::memory_order_relaxed);
     }
 
     void store(const TTEntry& entry) {

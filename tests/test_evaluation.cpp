@@ -285,5 +285,25 @@ int run_evaluation_tests() {
     invalid.input_weights.front() = 5000;
     CHECK(!NnueModel::create(std::move(invalid), error));
     CHECK(error.find("range") != std::string::npos);
+    // Exercise channels beyond the legacy width through make/unmake, including
+    // a king refresh and a promoted capture. Python tests cover the file ABI.
+    NnueParameters wide_parameters;
+    wide_parameters.hidden = kNnueMaxHidden;
+    wide_parameters.input_weights.resize(kNnueFeatureCount * kNnueMaxHidden);
+    for (std::size_t i = 0; i < wide_parameters.input_weights.size(); ++i)
+        wide_parameters.input_weights[i] = static_cast<std::int16_t>(int(i % 7) - 3);
+    for (int i = 0; i < kNnueMaxHidden; ++i) {
+        wide_parameters.bias[i] = 40;
+        wide_parameters.output_weights[i] = static_cast<std::int16_t>(i % 2 ? -100 : 100);
+    }
+    const auto wide = NnueModel::create(std::move(wide_parameters), error);
+    CHECK_MSG(wide != nullptr, error);
+    if (wide) {
+        Position test;
+        CHECK(test.set_sfen("4k4/4+p4/4P4/9/9/9/9/9/4K4 b RBGSNL 1"));
+        NnueAccumulator acc;
+        wide->refresh(test, acc);
+        for (const auto& move : test.generate_legal_moves()) check_incremental(*wide, test, move, acc);
+    }
     return test_support::failure_count();
 }

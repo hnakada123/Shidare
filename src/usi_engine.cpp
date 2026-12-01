@@ -400,6 +400,10 @@ void UsiEngine::handle_line(const std::string& line) {
         ProtocolOutput{} << "option name USI_ShowCurrLine type check default false" << std::endl;
         ProtocolOutput{} << "option name USI_ShowRefutations type check default false" << std::endl;
         ProtocolOutput{} << "option name USI_LimitStrength type check default false" << std::endl;
+        ProtocolOutput{} << "option name UseMoveHints type check default false" << std::endl;
+        ProtocolOutput{} << "option name UseReverseFutility type check default true" << std::endl;
+        ProtocolOutput{} << "option name UseNullMove type check default true" << std::endl;
+        ProtocolOutput{} << "option name UseQsearchPruning type check default true" << std::endl;
         ProtocolOutput{} << "option name USI_Strength type spin default " << SearchOptions::kDefaultStrength
                          << " min " << SearchOptions::kMinStrength << " max " << SearchOptions::kMaxStrength
                          << std::endl;
@@ -438,6 +442,65 @@ void UsiEngine::handle_line(const std::string& line) {
         ProtocolOutput{} << "usiok" << std::endl;
         // 公開版には利用制限がないため、コピー保護の確認は常に利用可を返す。
         ProtocolOutput{} << "copyprotection checking\ncopyprotection ok\n";
+        return;
+    }
+    if (line == "eval sample" || line.rfind("eval sample ", 0) == 0) {
+        stop_search();
+        SearchOptions options = parse_go_options("go " + line.substr(11));
+        options.node_limit = options.node_limit ? options.node_limit : 3000;
+        std::size_t limit = 64;
+        std::uint64_t seed = 1;
+        const auto tokens = split_tokens(line);
+        for (std::size_t i = 2; i + 1 < tokens.size(); ++i) {
+            if (tokens[i] == "limit") limit = static_cast<std::size_t>(std::clamp(parse_int(tokens[++i], 64), 1, 1024));
+            else if (tokens[i] == "seed") seed = parse_uint64(tokens[++i], 1);
+        }
+        std::atomic_bool stop{false};
+        Search diagnostic;
+        const auto result = position_valid_ ? diagnostic.sample_qsearch_positions(position_, options, stop, limit, seed)
+                                            : EvaluationSamples{};
+        ProtocolOutput out;
+        out << "info string samples {\"nodes\":" << result.nodes
+            << ",\"eligible_positions\":" << result.eligible_positions << ",\"positions\":[";
+        for (std::size_t i = 0; i < result.positions.size(); ++i) {
+            if (i) out << ',';
+            const auto& sample = result.positions[i];
+            out << "{\"sfen\":\"" << sample.sfen << "\",\"score_cp\":" << sample.score_cp
+                << ",\"ply\":" << sample.ply << ",\"moves\":[";
+            for (std::size_t j = 0; j < sample.moves.size(); ++j) {
+                if (j) out << ',';
+                out << '\"' << sample.moves[j] << '\"';
+            }
+            out << "]}";
+        }
+        out << "]}" << std::endl;
+        return;
+    }
+    if (line == "eval qsearch" || line.rfind("eval qsearch ", 0) == 0) {
+        stop_search();
+        SearchOptions options = parse_go_options("go " + line.substr(12));
+        options.node_limit = options.node_limit ? options.node_limit : 100000;
+        int max_qply = 12;
+        const auto tokens = split_tokens(line);
+        for (std::size_t i = 2; i + 1 < tokens.size(); ++i)
+            if (tokens[i] == "maxply") max_qply = std::clamp(parse_int(tokens[++i], 12), 0, 12);
+        std::atomic_bool stop{false};
+        Search diagnostic;
+        auto result = QsearchResult{};
+        if (position_valid_) result = diagnostic.qsearch_leaf(position_, options, stop, max_qply);
+        else result.reason = "invalid_position";
+        ProtocolOutput out;
+        out << "info string qsearch {\"score_cp\":" << result.score_cp
+            << ",\"leaf_score_cp\":" << result.leaf_score_cp << ",\"pv\":[";
+        for (std::size_t i = 0; i < result.pv.size(); ++i) {
+            if (i) out << ',';
+            out << '\"' << result.pv[i] << '\"';
+        }
+        out << "],\"leaf_sfen\":\"" << result.leaf_sfen << "\",\"leaf_in_check\":"
+            << (result.leaf_in_check ? "true" : "false") << ",\"complete\":"
+            << (result.complete ? "true" : "false") << ",\"terminal\":"
+            << (result.terminal ? "true" : "false") << ",\"nodes\":" << result.nodes
+            << ",\"reason\":\"" << result.reason << "\"}" << std::endl;
         return;
     }
     if (line == "eval features") {
@@ -576,6 +639,19 @@ void UsiEngine::set_option(const std::string& line) {
         show_refutations_.store(parse_bool_option(value_token));
     } else if (tokens[2] == "USI_LimitStrength") {
         limit_strength_ = parse_bool_option(value_token);
+    } else if (tokens[2] == "UseMoveHints") {
+        stop_search();
+        use_move_hints_ = parse_bool_option(value_token);
+        Search::set_hash_size_mb(Search::hash_size_mb());
+        search_.clear_learning();
+    } else if (tokens[2] == "UseReverseFutility" || tokens[2] == "UseNullMove" || tokens[2] == "UseQsearchPruning") {
+        stop_search();
+        const bool value = parse_bool_option(value_token, true);
+        if (tokens[2] == "UseReverseFutility") use_reverse_futility_ = value;
+        else if (tokens[2] == "UseNullMove") use_null_move_ = value;
+        else use_qsearch_pruning_ = value;
+        Search::set_hash_size_mb(Search::hash_size_mb());
+        search_.clear_learning();
     } else if (tokens[2] == "USI_Strength") {
         strength_ = std::clamp(parse_int(value_token, SearchOptions::kDefaultStrength),
                                SearchOptions::kMinStrength, SearchOptions::kMaxStrength);
@@ -1154,6 +1230,10 @@ bool UsiEngine::set_position(const std::string& line) {
 SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
     SearchOptions options;
     options.limit_strength = limit_strength_ && !analyse_mode_;
+    options.use_move_hints = use_move_hints_;
+    options.use_reverse_futility = use_reverse_futility_;
+    options.use_null_move = use_null_move_;
+    options.use_qsearch_pruning = use_qsearch_pruning_;
     options.strength = strength_;
     options.show_currline = show_currline_.load();
     options.show_refutations = show_refutations_.load();

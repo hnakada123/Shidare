@@ -46,7 +46,17 @@ def custom_options(values):
 
 
 def option_files(options):
-    return {value: digest_file(Path(value)) for value in options.values() if Path(value).is_file()}
+    paths = {Path(value).resolve() for value in options.values() if Path(value).is_file()}
+    directory = Path(options.get('EvalDir', '.')).expanduser().resolve()
+    if 'EvalDir' in options and directory.is_dir():
+        paths.update(p.resolve() for p in directory.rglob('*') if p.is_file()
+                     and (p.suffix in ('.bin', '.nnue', '.onnx') or p.name == 'eval'))
+    if options.get('EvalFile'):
+        file = Path(options['EvalFile'])
+        file = file if file.is_absolute() else directory / file
+        if file.is_file():
+            paths.add(file.resolve())
+    return {str(path): digest_file(path) for path in sorted(paths)}
 
 
 class SearchPlayer(LineProcess):

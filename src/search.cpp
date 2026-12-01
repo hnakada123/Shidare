@@ -125,12 +125,17 @@ void Search::reset_state(const SearchOptions& options,
     next_line_ms_ = 0;
     current_path_.fill(Move{});
     progress_.reset();
+    qsearch_trace_.reset();
     mate_cutoff_ = nullptr;
     mate_probe_node_limit_ = 0;
     mate_probe_time_limit_ms_ = 0;
     tt_generation_ = tt_generation;
     tt_key_salt_ = mix_search_salt(get_evaluation_generation() + 0x94d049bb133111ebULL);
+    const unsigned pruning_variant = (!options.use_reverse_futility) |
+        ((!options.use_null_move) << 1) | ((!options.use_qsearch_pruning) << 2);
+    if (pruning_variant) tt_key_salt_ ^= mix_search_salt(0x184ecab739ULL + pruning_variant);
     nnue_model_ = get_nnue_model();
+    if (nnue_model_ && accumulators_.empty()) accumulators_.resize(kMaxDepth + 1);
     aborted_ = false;
     for (auto& ply_killers : killer_moves_) {
         ply_killers = {Move{}, Move{}};
@@ -146,6 +151,109 @@ void Search::reset_state(const SearchOptions& options,
 void Search::clear_learning() {
     for (auto& color : history_) for (auto& from : color) from.fill(0);
     continuation_.fill(0);
+}
+
+QsearchResult Search::qsearch_leaf(const Position& root, const SearchOptions& requested,
+                                 std::atomic_bool& stop, int max_qply) {
+    if (root.find_king(Color::Black) < 0 || root.find_king(Color::White) < 0 ||
+        root.is_in_check(opposite(root.side_to_move()))) {
+        QsearchResult invalid;
+        invalid.leaf_sfen = root.to_sfen();
+        invalid.reason = "invalid_position";
+        return invalid;
+    }
+    SearchOptions options = requested;
+    options.threads = 1;
+    options.limit_strength = false;
+    options.show_currline = false;
+    options.show_refutations = false;
+    if (!options.node_limit) options.node_limit = 100000;
+    reset_state(options, stop, std::chrono::steady_clock::now(), nullptr, shared_tt().next_generation());
+    qsearch_trace_ = std::make_unique<QsearchTrace>();
+    qsearch_trace_->max_qply = std::clamp(max_qply, 0, kMaxQuiescencePly);
+    struct Cleanup {
+        Search& search;
+        ~Cleanup() { search.qsearch_trace_.reset(); search.stop_ = nullptr; }
+    } cleanup{*this};
+    Position work = root;
+    if (nnue_model_) nnue_model_->refresh(work, accumulators_[0]);
+    QsearchResult result;
+    result.score_cp = quiescence(work, 0, -kInfinity, kInfinity);
+    result.nodes = current_nodes();
+    Position leaf = root;
+    bool legal = true;
+    for (const Move& move : qsearch_trace_->pv[0]) {
+        const auto usi = leaf.move_to_usi(move);
+        if (!leaf.apply_usi_move(usi)) { legal = false; break; }
+        result.pv.push_back(usi);
+    }
+    result.leaf_sfen = leaf.to_sfen();
+    result.leaf_score_cp = evaluate(leaf);
+    result.leaf_in_check = leaf.is_in_check(leaf.side_to_move());
+    result.terminal = leaf.terminal_status().is_terminal() || !leaf.has_legal_move();
+    const int backed_up = (result.pv.size() % 2 ? -1 : 1) * result.leaf_score_cp;
+    if (aborted_) result.reason = "resource_limit";
+    else if (!legal) result.reason = "invalid_pv";
+    else if (result.terminal || std::abs(result.score_cp) >= kDecisiveThreshold) result.reason = "terminal";
+    else if (qsearch_trace_->horizon_reached) result.reason = "horizon_limit";
+    else if (result.leaf_in_check) result.reason = "leaf_in_check";
+    else if (backed_up != result.score_cp) result.reason = "unresolved_bound";
+    else { result.complete = true; result.reason = "settled"; }
+    return result;
+}
+
+EvaluationSamples Search::sample_qsearch_positions(const Position& root, const SearchOptions& requested,
+                                                   std::atomic_bool& stop, std::size_t limit,
+                                                   std::uint64_t seed) {
+    if (root.find_king(Color::Black) < 0 || root.find_king(Color::White) < 0 ||
+        root.is_in_check(opposite(root.side_to_move()))) return {};
+    // Reproducible reservoir membership requires the same cold search, not a
+    // shortened search satisfied by a previous diagnostic's cached scores.
+    if (!set_hash_size_mb(hash_size_mb())) return {};
+    clear_learning();
+    SearchOptions options = requested;
+    options.threads = 1;
+    options.limit_strength = false;
+    options.show_currline = false;
+    options.show_refutations = false;
+    if (!options.node_limit) options.node_limit = 3000;
+    sample_state_ = std::make_unique<SampleState>();
+    sample_state_->root = root;
+    sample_state_->limit = std::clamp<std::size_t>(limit, 1, 1024);
+    sample_state_->rng.seed(seed);
+    struct Cleanup {
+        Search& search;
+        ~Cleanup() { search.sample_state_.reset(); search.stop_ = nullptr; }
+    } cleanup{*this};
+    const auto search_result = find_best_move(root, options, stop, [](const SearchInfo&) {});
+    sample_state_->result.nodes = search_result.nodes;
+    return std::move(sample_state_->result);
+}
+
+void Search::sample_qsearch_position(const Position& position, int score, int ply) {
+    // Null-move descendants are synthetic histories and must not become data.
+    for (int i = 0; i < ply; ++i) if (!current_path_[i].is_valid()) return;
+    auto& state = *sample_state_;
+    const auto seen = ++state.result.eligible_positions;
+    std::size_t slot = state.result.positions.size();
+    if (slot >= state.limit) {
+        const auto selected = std::uniform_int_distribution<std::uint64_t>(0, seen - 1)(state.rng);
+        if (selected >= state.limit) return;
+        slot = static_cast<std::size_t>(selected);
+    }
+    EvaluationSample sample;
+    sample.sfen = position.to_sfen();
+    sample.score_cp = score;
+    sample.ply = ply;
+    Position replay = state.root;
+    for (int i = 0; i < ply; ++i) {
+        const auto usi = replay.move_to_usi(current_path_[i]);
+        if (!replay.apply_usi_move(usi)) return;
+        sample.moves.push_back(usi);
+    }
+    if (replay.to_sfen() != sample.sfen) return;
+    if (slot == state.result.positions.size()) state.result.positions.push_back(std::move(sample));
+    else state.result.positions[slot] = std::move(sample);
 }
 
 void Search::count_node() {
@@ -438,6 +546,8 @@ SearchResult Search::find_best_move(const Position& root,
         if (shared_tt().probe(root.transposition_key() ^ tt_key_salt_, tt_entry)) {
             tt_move = tt_entry.best_move;
         }
+        if (!tt_move.is_valid() && options_.use_move_hints)
+            tt_move = shared_tt().probe_move(root.position_key() ^ tt_key_salt_);
 
         std::vector<RootMove> root_moves;
         root_moves.reserve(legal_moves.size());
@@ -649,6 +759,8 @@ SearchResult Search::find_best_move(const Position& root,
         // 初手を制限した値は、全合法手を探索した局面の確定値として保存しない。
         if (!options.restrict_searchmoves) {
             store_tt(root.transposition_key(), depth, 0, best_score, -kInfinity, kInfinity, best_move);
+            if (options_.use_move_hints)
+                shared_tt().store_move(root.position_key() ^ tt_key_salt_, best_move, depth, tt_generation_);
         }
         std::string pv;
         if (thread_count == 1) {
@@ -833,14 +945,24 @@ int Search::negamax(Position& position, int depth, int ply, int alpha, int beta,
     }
     const int static_eval = evaluate_at(position, ply);
     static_evals_[ply] = static_eval;
+    // Reverse futility: a conservative static margin gives a heuristic fail-high
+    // at shallow non-PV nodes. Preserve check evasions and decisive-score searches.
+    if (options_.use_reverse_futility && !pv_node && !in_check && depth <= 3 && std::abs(beta) < kDecisiveThreshold &&
+        std::abs(static_eval) < kDecisiveThreshold && static_eval - (120 + 180 * depth) >= beta)
+        return (static_eval + beta) / 2;
+    // A different history may suggest an ordering move, never a score/bound.
+    // MovePicker checks legality before using it. Evaluation/strength namespaces
+    // are shared with the score TT so neither can leak across those boundaries.
+    if (!tt_move.is_valid() && options_.use_move_hints)
+        tt_move = shared_tt().probe_move(position.position_key() ^ tt_key_salt_);
     const bool improving = ply >= 2 && static_eval > static_evals_[ply - 2];
-    if (allow_null && !pv_node && !in_check && depth >= 3 &&
+    if (options_.use_null_move && allow_null && !pv_node && !in_check && depth >= 3 &&
         std::abs(beta) < kDecisiveThreshold && static_eval >= beta &&
         has_non_pawn_material(position, position.side_to_move())) {
         current_path_[ply] = Move{};
         SearchUndo undo;
         position.make_search_null_move(undo);
-        if (nnue_model_) accumulators_[ply + 1] = accumulators_[ply];
+        if (nnue_model_) nnue_model_->copy_accumulator(accumulators_[ply], accumulators_[ply + 1]);
         const int reduction = kNullMoveBaseReduction + depth / 4;
         int score = -negamax(position, depth - 1 - reduction, ply + 1, -beta, -beta + 1, false);
         position.unmake_search_null_move(undo);
@@ -905,6 +1027,8 @@ int Search::negamax(Position& position, int depth, int ply, int alpha, int beta,
     }
     if (!best_move.is_valid()) return in_check ? -kMateScore + ply : 0;
     store_tt(key, depth, ply, best_score, original_alpha, beta, best_move);
+    if (options_.use_move_hints)
+        shared_tt().store_move(position.position_key() ^ tt_key_salt_, best_move, depth, tt_generation_);
     return best_score;
 }
 
@@ -929,13 +1053,17 @@ bool Search::mate_in_one(Position& position, Move* mating_move) {
 }
 
 int Search::quiescence(Position& position, int ply, int alpha, int beta, int qply) {
+    if (qsearch_trace_) qsearch_trace_->pv[ply].clear();
     current_ply_ = ply;
     seldepth_ = std::max(seldepth_, ply);
     if (should_stop()) { aborted_ = true; return evaluate_at(position, ply); }
     count_node();
     const auto terminal = position.terminal_status();
     if (terminal.is_terminal()) return terminal_score(terminal, ply);
-    if (ply >= kMaxDepth) return evaluate_at(position, ply);
+    if (ply >= kMaxDepth) {
+        if (qsearch_trace_) qsearch_trace_->horizon_reached = true;
+        return evaluate_at(position, ply);
+    }
     const bool in_check = position.is_in_check(position.side_to_move());
     // Include remaining tactical horizon in the key; bounded qsearch values
     // at different qply cannot safely replace one another.
@@ -943,7 +1071,7 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
     const int original_alpha = alpha;
     TTEntry tt;
     Move tt_move;
-    if (shared_tt().probe(key ^ tt_key_salt_, tt)) {
+    if (!qsearch_trace_ && shared_tt().probe(key ^ tt_key_salt_, tt)) {
         tt_move = tt.best_move;
         const int score = score_from_tt(tt.score, ply);
         if (tt.bound == BoundType::Exact || (tt.bound == BoundType::Lower && score >= beta) ||
@@ -953,13 +1081,15 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
         Move mate;
         if (mate_in_one(position, &mate)) {
             const int score = kMateScore - ply - 1;
-            store_tt(position.transposition_key(), 0, ply, score, -kInfinity, kInfinity, mate);
+            if (qsearch_trace_) qsearch_trace_->pv[ply] = {mate};
+            else store_tt(position.transposition_key(), 0, ply, score, -kInfinity, kInfinity, mate);
             return score;
         }
         if (aborted_) return 0;
     }
     const int static_eval = evaluate_at(position, ply);
-    if (qply >= kMaxQuiescencePly) {
+    if (qply >= (qsearch_trace_ ? qsearch_trace_->max_qply : kMaxQuiescencePly)) {
+        if (qsearch_trace_) qsearch_trace_->horizon_reached = true;
         if (!in_check) return static_eval;
         auto& evasions = move_buffers_[ply];
         position.generate_search_legal_moves(evasions);
@@ -978,6 +1108,7 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
         }
         return best;
     }
+    if (sample_state_ && !in_check) sample_qsearch_position(position, static_eval, ply);
     if (!in_check) {
         if (static_eval >= beta) return static_eval;
         alpha = std::max(alpha, static_eval);
@@ -989,7 +1120,7 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
         // unrestricted, including checking replies and drops.
         for (const Move& check : position.generate_checking_moves()) {
             if (position.piece_at(check.to) == 0 && !check.promote &&
-                position.static_exchange_eval(check) >= 0) moves.push_back(check);
+                (!options_.use_qsearch_pruning || position.static_exchange_eval(check) >= 0)) moves.push_back(check);
         }
     }
     if (moves.empty()) return in_check ? -kMateScore + ply : alpha;
@@ -999,7 +1130,7 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
         const Move move = candidate.move;
         const int captured = position.piece_at(move.to);
         const bool check = position.gives_check(move);
-        if (!in_check && captured != 0 && !check) {
+        if (options_.use_qsearch_pruning && !in_check && captured != 0 && !check) {
             const int gain = piece_value(piece_type(captured)) + piece_value(unpromote(piece_type(captured))) +
                 (move.promote ? piece_value(promote(move.piece)) - piece_value(move.piece) : 0);
             if (static_eval + gain + 200 < alpha && std::abs(alpha) < kDecisiveThreshold) continue;
@@ -1013,10 +1144,18 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
         const int score = -quiescence(position, ply + 1, -beta, -alpha, qply + 1);
         position.unmake_search_move(move, undo);
         if (aborted_) return 0;
-        if (score > alpha) { alpha = score; best_move = move; }
+        if (score > alpha) {
+            alpha = score;
+            best_move = move;
+            if (qsearch_trace_) {
+                qsearch_trace_->pv[ply] = {move};
+                const auto& child_pv = qsearch_trace_->pv[ply + 1];
+                qsearch_trace_->pv[ply].insert(qsearch_trace_->pv[ply].end(), child_pv.begin(), child_pv.end());
+            }
+        }
         if (alpha >= beta) break;
     }
-    store_tt(key, 0, ply, alpha, original_alpha, beta, best_move);
+    if (!qsearch_trace_) store_tt(key, 0, ply, alpha, original_alpha, beta, best_move);
     return alpha;
 }
 

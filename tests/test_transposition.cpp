@@ -1,4 +1,5 @@
 #include "transposition.h"
+#include "position.h"
 #include "test_support.h"
 #include <thread>
 #include <vector>
@@ -6,6 +7,21 @@
 int run_transposition_tests() {
     shogi::SharedTranspositionTable table;
     CHECK(table.resize_mb(1));
+    // Histories that transpose share only the ordering hint, never a bound.
+    shogi::Position a, b;
+    for (const auto* move : {"7g7f", "3c3d", "2g2f", "8c8d"}) CHECK(a.apply_usi_move(move));
+    for (const auto* move : {"2g2f", "8c8d", "7g7f", "3c3d"}) CHECK(b.apply_usi_move(move));
+    CHECK(a.position_key() == b.position_key());
+    CHECK(a.transposition_key() != b.transposition_key());
+    const auto move = a.generate_legal_moves().front();
+    table.store_move(a.position_key(), move, 4, 1);
+    CHECK(b.move_to_usi(table.probe_move(b.position_key())) == a.move_to_usi(move));
+    shogi::TTEntry absent;
+    CHECK(!table.probe(a.position_key(), absent));
+    CHECK(!table.probe(b.transposition_key(), absent));
+    CHECK(!table.probe_move(b.position_key() ^ 1).is_valid());
+    CHECK(table.resize_mb(1));
+    CHECK(!table.probe_move(b.position_key()).is_valid());
     std::atomic_bool start{false};
     std::atomic_int mismatches{0};
     std::atomic_int hits{0};
@@ -20,7 +36,13 @@ int run_transposition_tests() {
                 entry.score = tag * 100;
                 entry.depth = tag;
                 entry.generation = 1;
+                entry.best_move.from = tag;
+                entry.best_move.to = tag + 9;
+                entry.best_move.piece = shogi::PieceType::Pawn;
                 table.store(entry);
+                table.store_move(entry.key, entry.best_move, tag, 1);
+                const auto hint = table.probe_move(entry.key);
+                if (hint.is_valid() && (hint.from != tag || hint.to != tag + 9)) ++mismatches;
                 shogi::TTEntry result;
                 if (table.probe(entry.key, result)) {
                     ++hits;
