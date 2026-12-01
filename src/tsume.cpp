@@ -194,6 +194,9 @@ bool TsumeSearch::probe(std::uint64_t key, int remaining, TsumeResult& result) c
             result = TsumeResult{TsumeStatus::Limit, unpack_move(entry.move, position_), 0, 0};
             return true;
         }
+        // The shallow result cannot settle this node, but its move is still useful
+        // for finding a forcing continuation or a defense before other candidates.
+        result.move = unpack_move(entry.move, position_);
         return false;
     }
     return false;
@@ -500,6 +503,12 @@ TsumeResult TsumeSearch::visit(int remaining, int ply) {
     }
     if (remaining == 0) {
         return TsumeResult{TsumeStatus::Limit, {}, 0, 0};
+    }
+    if (!attack && ply > 0 && cached.move.is_valid()) {
+        const auto preferred = std::find_if(moves.begin(), moves.end(), [&](const Move& move) {
+            return pack_move(move) == pack_move(cached.move);
+        });
+        if (preferred != moves.end()) std::rotate(moves.begin(), preferred, preferred + 1);
     }
 
     // 小さい木は逐次処理。玉方の応手が少ない場合は次の攻方の王手で分割する。

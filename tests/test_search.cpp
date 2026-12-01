@@ -1,5 +1,6 @@
 // 探索窓の境界値、再探索、初手制限による置換表への影響を検証する。
 #include "search.h"
+#include "evaluation.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -62,6 +63,52 @@ void test_callback_lifetime(int threads) {
 }  // namespace
 
 int run_search_tests() {
+    // A late-finishing fail-low sibling can tie the alpha established by an
+    // exact winner, but it has not proved that it achieves that score.
+    CHECK(!prefer_root_score(200, ScoreBound::Upper, 200, ScoreBound::Exact));
+    CHECK(prefer_root_score(200, ScoreBound::Exact, 200, ScoreBound::Upper));
+    CHECK(prefer_root_score(300, ScoreBound::Lower, 200, ScoreBound::Exact));
+    CHECK(prefer_root_score(-100, ScoreBound::Upper, -200, ScoreBound::Upper));
+    // The mating gold move is quiet and occurs beyond depth two's frontier.
+    // A restricted first move disables the separate root mate precheck.
+    for (const int threads : {1, 4}) {
+        Position mate;
+        CHECK(mate.set_sfen("9/9/9/R8/4K4/9/1k2+S4/9/3+N5 b RG2b3g3s3n4l18p 1"));
+        CHECK(mate.apply_usi_move("G*9g"));
+        CHECK(mate.apply_usi_move("8g8h"));
+        Search search;
+        SearchOptions options;
+        options.threads = threads;
+        options.max_depth = 2;
+        options.restrict_searchmoves = true;
+        options.searchmoves = {"R*8g"};
+        std::atomic_bool stop{false};
+        CHECK(Search::set_hash_size_mb(1));
+        const auto result = search.find_best_move(mate, options, stop, [](const SearchInfo&) {});
+        CHECK(Search::mate_distance(result.score_cp) == 3);
+        CHECK(result.pv == "R*8g 8h9i 9g9h");
+        const auto repeated = search.find_best_move(mate, options, stop, [](const SearchInfo&) {});
+        CHECK(Search::mate_distance(repeated.score_cp) == 3);
+        CHECK(repeated.pv == "R*8g 8h9i 9g9h");
+    }
+    // Same board at a different move-limit horizon cannot reuse an exact score.
+    {
+        Search search;
+        SearchOptions options;
+        options.max_depth = 2;
+        options.restrict_searchmoves = true;
+        options.searchmoves = {"7g7f"};
+        std::atomic_bool stop{false};
+        Position opening, near_limit;
+        CHECK(near_limit.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 499"));
+        CHECK(Search::set_hash_size_mb(1));
+        search.find_best_move(opening, options, stop, [](const SearchInfo&) {});
+        const auto cached = search.find_best_move(near_limit, options, stop, [](const SearchInfo&) {});
+        CHECK(Search::set_hash_size_mb(1));
+        const auto fresh = search.find_best_move(near_limit, options, stop, [](const SearchInfo&) {});
+        CHECK(cached.completed_depth == 2 && fresh.completed_depth == 2);
+        CHECK(cached.score_cp == 0 && fresh.score_cp == 0);
+    }
     for (const int threads : {1, 4}) {
         test_callback_lifetime(threads);
         Position root;
@@ -128,6 +175,29 @@ int run_search_tests() {
         restricted.searchmoves.clear();
         const auto empty = search.find_best_move(root, restricted, stop, [](const SearchInfo&) {});
         CHECK(!empty.has_best_move);
+    }
+
+    // Evaluation revisions and strength-limit nonces have distinct namespaces.
+    // A first limited search after a model change must not read deep normal TT.
+    {
+        set_nnue_model(nullptr);
+        Search search;
+        SearchOptions normal;
+        normal.max_depth = 4;
+        normal.restrict_searchmoves = true;
+        normal.searchmoves = {"7g7f", "2g2f"};
+        SearchOptions limited = normal;
+        limited.limit_strength = true;
+        limited.strength = -9;
+        Position position;
+        std::atomic_bool stop{false};
+        search.find_best_move(position, normal, stop, [](const SearchInfo&) {});
+        const auto cached = search.find_best_move(position, limited, stop, [](const SearchInfo&) {});
+        CHECK(Search::set_hash_size_mb(1));
+        const auto fresh = search.find_best_move(position, limited, stop, [](const SearchInfo&) {});
+        CHECK(cached.score_cp == fresh.score_cp);
+        CHECK(cached.pv == fresh.pv);
+        CHECK(cached.nodes == fresh.nodes);
     }
 
     // 制限を切ったときは棋力値を無視し、明示的な探索上限は制限中も守る。

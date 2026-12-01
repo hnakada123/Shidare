@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <initializer_list>
 #include <limits>
 #include <sstream>
 
@@ -69,11 +68,6 @@ std::vector<std::string> split_tokens(const std::string& text) {
         tokens.push_back(token);
     }
     return tokens;
-}
-
-bool same_move(const Move& lhs, const Move& rhs) {
-    return lhs.from == rhs.from && lhs.to == rhs.to && lhs.piece == rhs.piece &&
-           lhs.promote == rhs.promote && lhs.drop == rhs.drop;
 }
 
 struct Tables {
@@ -270,85 +264,17 @@ inline Bitboard lance_attacks_from(const Tables& t, int from, Color color, const
     return ray_attack(t, from, color == Color::Black ? North : South, occupied);
 }
 
-bool piece_attacks_square_on_board(const std::array<int, kSquareCount>& board,
-                                   int from,
-                                   int target,
-                                   PieceType type,
-                                   Color color) {
-    const int sign = orientation(color);
-    const int from_row = square_row(from);
-    const int from_col = square_col(from);
-    const int to_row = square_row(target);
-    const int to_col = square_col(target);
-    const int dr = to_row - from_row;
-    const int dc = to_col - from_col;
 
-    auto matches_step = [&](const int directions[][2], int count) {
-        for (int i = 0; i < count; ++i) {
-            if (dr == directions[i][0] * sign && dc == directions[i][1] * sign) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    auto matches_slider = [&](const std::initializer_list<int>& directions) {
-        for (const int dir : directions) {
-            int row = from_row + kDirRow[dir];
-            int col = from_col + kDirCol[dir];
-            while (is_on_board(row, col)) {
-                const int square = make_square(row, col);
-                if (square == target) {
-                    return true;
-                }
-                if (!is_empty(board[square])) {
-                    break;
-                }
-                row += kDirRow[dir];
-                col += kDirCol[dir];
-            }
-        }
-        return false;
-    };
-
-    static constexpr int kPawn[][2] = {{-1, 0}};
-    static constexpr int kKnight[][2] = {{-2, -1}, {-2, 1}};
-    static constexpr int kSilver[][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {1, -1}, {1, 1}};
-    static constexpr int kGold[][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, 0}};
-    static constexpr int kRookStep[][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-    static constexpr int kBishopStep[][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
-
-    switch (type) {
-        case PieceType::Pawn:
-            return matches_step(kPawn, 1);
-        case PieceType::Lance:
-            return matches_slider({color == Color::Black ? North : South});
-        case PieceType::Knight:
-            return matches_step(kKnight, 2);
-        case PieceType::Silver:
-            return matches_step(kSilver, 5);
-        case PieceType::Gold:
-        case PieceType::ProPawn:
-        case PieceType::ProLance:
-        case PieceType::ProKnight:
-        case PieceType::ProSilver:
-            return matches_step(kGold, 6);
-        case PieceType::Bishop:
-            return matches_slider({NorthWest, NorthEast, SouthWest, SouthEast});
-        case PieceType::Rook:
-            return matches_slider({North, South, West, East});
-        case PieceType::King:
-            return std::max(std::abs(dr), std::abs(dc)) == 1;
-        case PieceType::Horse:
-            return matches_slider({NorthWest, NorthEast, SouthWest, SouthEast}) ||
-                   matches_step(kRookStep, 4);
-        case PieceType::Dragon:
-            return matches_slider({North, South, West, East}) || matches_step(kBishopStep, 4);
-        case PieceType::Empty:
-        default:
-            return false;
-    }
+int capture_value(PieceType type) {
+    return piece_value(type) + piece_value(unpromote(type));
 }
+
+std::uint64_t mix_context(std::uint64_t previous, std::uint64_t key) {
+    std::uint64_t state = previous ^ (key + 0x9E3779B97F4A7C15ULL);
+    return splitmix64(state);
+}
+
+constexpr std::uint64_t kNullHistorySeed = 0xD1B54A32D192ED03ULL;
 
 struct AttackerCandidate {
     int from = -1;
@@ -356,33 +282,30 @@ struct AttackerCandidate {
     int value = 0;
 };
 
-std::optional<AttackerCandidate> least_valuable_attacker_on_board(
-    const std::array<int, kSquareCount>& board, int target, Color color) {
+std::optional<AttackerCandidate> least_valuable_attacker(
+    const Position& position, int target, Color color,
+    const Bitboard& occupied, const Bitboard& remaining) {
     std::optional<AttackerCandidate> best;
-    for (int from = 0; from < kSquareCount; ++from) {
-        const int piece = board[from];
-        if (is_empty(piece) || piece_color(piece) != color) {
-            continue;
-        }
+    Bitboard candidates = position.attackers_to(target, color, occupied) & remaining;
+    while (candidates.any()) {
+        const int from = candidates.pop_lsb();
+        const PieceType type = piece_type(position.piece_at(from));
+        const int value = type == PieceType::King ? kInfinity : capture_value(type);
+        if (best && value >= best->value) continue;
 
-        const PieceType type = piece_type(piece);
-        if (type == PieceType::King) {
+        Bitboard next_occupied = occupied;
+        next_occupied.reset(from);
+        const int king = type == PieceType::King ? target : position.find_king(color);
+        // Remaining contains only original pieces still on their original squares.
+        // The piece on the exchange square is friendly after this capture, so it
+        // must not reappear as the originally captured enemy in attackers_to().
+        if (king >= 0 &&
+            (position.attackers_to(king, opposite(color), next_occupied) & remaining).any())
             continue;
-        }
-        if (!piece_attacks_square_on_board(board, from, target, type, color)) {
-            continue;
-        }
-
-        PieceType landing_type = type;
-        if (must_promote(type, color, square_row(target))) {
-            landing_type = promote(type);
-        }
-
-        const int value = piece_value(type);
-        if (!best.has_value() || value < best->value ||
-            (value == best->value && piece_value(landing_type) < piece_value(best->landing_type))) {
-            best = AttackerCandidate{from, landing_type, value};
-        }
+        const bool promotion_available = can_promote(type) &&
+            (is_in_promotion_zone(color, square_row(from)) ||
+             is_in_promotion_zone(color, square_row(target)));
+        best = AttackerCandidate{from, promotion_available ? promote(type) : type, value};
     }
     return best;
 }
@@ -412,6 +335,8 @@ void Position::clear() {
     position_key_ = 0;
     board_key_ = 0;
     history_.reset();
+    search_history_ = nullptr;
+    history_seed_ = 0;
 }
 
 void Position::clear_board() {
@@ -427,6 +352,8 @@ void Position::set_piece(int square, Color color, PieceType type) {
         add_piece(square, color, type);
     }
     history_.reset();
+    search_history_ = nullptr;
+    history_seed_ = 0;
 }
 
 bool Position::set_hand_count(Color color, PieceType type, int count) {
@@ -442,6 +369,8 @@ bool Position::set_hand_count(Color color, PieceType type, int count) {
         remove_hand_piece(color, type);
     }
     history_.reset();
+    search_history_ = nullptr;
+    history_seed_ = 0;
     return true;
 }
 
@@ -451,6 +380,8 @@ void Position::set_side_to_move(Color color) {
         position_key_ ^= zobrist().side_to_move;
         board_key_ ^= zobrist().side_to_move;
         history_.reset();
+        search_history_ = nullptr;
+        history_seed_ = 0;
     }
 }
 
@@ -683,15 +614,15 @@ void Position::unmake_move(const Move& move, const MoveUndo& undo) {
 }
 
 void Position::do_move_unchecked(const Move& move) {
+    materialize_search_history();
     MoveUndo undo;
     make_move(move, undo);
     append_history();
 }
 
 TerminalStatus Position::terminal_status() const {
-    if (is_perpetual_check_loss_for_opponent()) {
-        return TerminalStatus{TerminalOutcome::Win, TerminalReason::PerpetualCheck};
-    }
+    const TerminalStatus repetition = repetition_status();
+    if (repetition.is_terminal()) return repetition;
     if (rules_.entering_king_rule == EnteringKingRule::TryRule) {
         if (is_try_rule_win(Color::Black)) {
             return TerminalStatus{
@@ -705,9 +636,6 @@ TerminalStatus Position::terminal_status() const {
                 TerminalReason::TryRule,
             };
         }
-    }
-    if (is_repetition_draw()) {
-        return TerminalStatus{TerminalOutcome::Draw, TerminalReason::Repetition};
     }
     if (rules_.max_moves_to_draw > 0 && ply_count_ >= rules_.max_moves_to_draw &&
         !is_in_check(side_to_move_)) {
@@ -785,57 +713,43 @@ bool Position::gives_check(const Move& move) const {
 }
 
 int Position::static_exchange_eval(const Move& move) const {
-    if (move.drop || move.from < 0 || move.from >= kSquareCount) {
-        return 0;
-    }
-
-    const int moving_piece = board_[move.from];
-    if (is_empty(moving_piece)) {
-        return 0;
-    }
-
-    const int captured_piece = board_[move.to];
-    const PieceType moving_type = piece_type(moving_piece);
+    if (!move.is_valid() || move.to < 0 || move.to >= kSquareCount ||
+        (!move.drop && (move.from < 0 || move.from >= kSquareCount))) return 0;
+    const PieceType moving_type = move.drop ? move.piece : piece_type(board_[move.from]);
+    if (moving_type == PieceType::Empty) return 0;
     const PieceType landing_type = move.promote ? promote(moving_type) : moving_type;
-
-    if (is_empty(captured_piece)) {
-        return move.promote ? piece_value(landing_type) - piece_value(moving_type) : 0;
+    const int captured_piece = board_[move.to];
+    Bitboard occupied = occupied_;
+    Bitboard remaining = occupied_;
+    remaining.reset(move.to);
+    occupied.set(move.to);
+    if (!move.drop) {
+        remaining.reset(move.from);
+        occupied.reset(move.from);
     }
-
-    std::array<int, kSquareCount> board = board_;
     std::array<int, 64> gains{};
-
-    gains[0] = piece_value(piece_type(captured_piece));
-    board[move.from] = 0;
-    board[move.to] = encode_piece(side_to_move_, landing_type);
-
+    gains[0] = (captured_piece == 0 ? 0 : capture_value(piece_type(captured_piece))) +
+               piece_value(landing_type) - piece_value(moving_type);
     Color side = opposite(side_to_move_);
     PieceType occupant_type = landing_type;
     int depth = 0;
-
-    while (depth + 1 < static_cast<int>(gains.size())) {
-        const auto attacker = least_valuable_attacker_on_board(board, move.to, side);
-        if (!attacker.has_value()) {
-            break;
-        }
-
+    while (occupant_type != PieceType::King && depth + 1 < static_cast<int>(gains.size())) {
+        const auto attacker = least_valuable_attacker(*this, move.to, side, occupied, remaining);
+        if (!attacker) break;
+        const PieceType attacker_type = piece_type(board_[attacker->from]);
         ++depth;
-        gains[depth] = piece_value(occupant_type) - gains[depth - 1];
-        if (std::max(-gains[depth - 1], gains[depth]) < 0) {
-            break;
-        }
-
-        board[attacker->from] = 0;
-        board[move.to] = encode_piece(side, attacker->landing_type);
+        gains[depth] = capture_value(occupant_type) +
+                       piece_value(attacker->landing_type) - piece_value(attacker_type) -
+                       gains[depth - 1];
+        occupied.reset(attacker->from);
+        remaining.reset(attacker->from);
         occupant_type = attacker->landing_type;
         side = opposite(side);
     }
-
     while (depth > 0) {
         gains[depth - 1] = -std::max(-gains[depth - 1], gains[depth]);
         --depth;
     }
-
     return gains[0];
 }
 
@@ -844,6 +758,9 @@ Position Position::make_null_move() const {
     next.side_to_move_ = opposite(next.side_to_move_);
     next.position_key_ ^= zobrist().side_to_move;
     next.board_key_ ^= zobrist().side_to_move;
+    next.history_.reset();
+    next.search_history_ = nullptr;
+    next.history_seed_ = kNullHistorySeed;
     return next;
 }
 
@@ -1410,6 +1327,14 @@ void Position::generate_legal_moves(std::vector<Move>& moves) const {
     generate_moves(moves, true, true, MoveSelection::All);
 }
 
+void Position::generate_search_legal_moves(std::vector<Move>& moves) const {
+    generate_moves(moves, true, true, MoveSelection::All);
+}
+
+void Position::generate_quiescence_moves(std::vector<Move>& moves) const {
+    generate_moves(moves, true, true, MoveSelection::Tactical);
+}
+
 void Position::generate_checking_moves(std::vector<Move>& moves) const {
     generate_moves(moves, true, true, MoveSelection::Checking);
 }
@@ -1484,11 +1409,50 @@ bool Position::has_pawn_on_file(Color color, int col) const {
         .any();
 }
 
+bool Position::is_legal_move(const Move& move) const {
+    return is_legal_move(move, true);
+}
+
 bool Position::is_legal_move(const Move& move, bool enforce_pawn_drop_mate) const {
-    const auto legal_moves = generate_legal_moves(true, enforce_pawn_drop_mate);
-    return std::any_of(legal_moves.begin(), legal_moves.end(), [&](const Move& legal_move) {
-        return same_move(legal_move, move);
-    });
+    const int type = static_cast<int>(move.piece);
+    if (move.to < 0 || move.to >= kSquareCount || type < 1 || type > 14) return false;
+    const Color color = side_to_move_;
+    const Color enemy = opposite(color);
+    const int target = board_[move.to];
+    if (move.drop) {
+        if (move.from != -1 || move.promote || type >= kHandPieceKinds || target != 0 ||
+            hands_[color_index(color)][type] <= 0 ||
+            !tables().drop_masks[color_index(color)][type].test(move.to)) return false;
+        if (move.piece == PieceType::Pawn && has_pawn_on_file(color, square_col(move.to))) return false;
+    } else {
+        if (move.from < 0 || move.from >= kSquareCount || move.from == move.to) return false;
+        const int piece = board_[move.from];
+        if (piece == 0 || piece_color(piece) != color || piece_type(piece) != move.piece) return false;
+        if (target != 0 && (piece_color(target) == color || piece_type(target) == PieceType::King))
+            return false;
+        if (move.promote) {
+            if (!can_promote(move.piece) ||
+                !(is_in_promotion_zone(color, square_row(move.from)) ||
+                  is_in_promotion_zone(color, square_row(move.to)))) return false;
+        } else if (must_promote(move.piece, color, square_row(move.to))) {
+            return false;
+        }
+        if (!attacks_from(move.from, move.piece, color, occupied_).test(move.to)) return false;
+        if (move.piece == PieceType::King) {
+            if (move.from != find_king(color)) return false;
+            Bitboard without_king = occupied_;
+            without_king.reset(move.from);
+            return attackers_to(move.to, enemy, without_king).none();
+        }
+    }
+
+    GenState state;
+    prepare_gen_state(color, state);
+    if (state.checkers.more_than_one() || !state.move_mask.test(move.to)) return false;
+    if (!move.drop && state.pinned.test(move.from) && !state.pin_line(move.from).test(move.to))
+        return false;
+    return !(move.drop && move.piece == PieceType::Pawn && enforce_pawn_drop_mate &&
+             is_pawn_drop_mate(move));
 }
 
 // 歩を打った後に相手玉が王手を受けていて、打つ手以外の応手がない（打ち歩詰め）か。
@@ -1635,33 +1599,123 @@ bool Position::piece_attacks_square(int from, int target, PieceType type, Color 
     return attacks_from(from, type, color, occupied_).test(target);
 }
 
+std::uint64_t Position::history_context() const {
+    return search_history_ ? search_history_->context : (history_ ? history_->context : history_seed_);
+}
+
+std::uint64_t Position::transposition_key() const {
+    std::uint64_t context = mix_context(history_context(), position_key_);
+    context = mix_context(context, static_cast<std::uint64_t>(ply_count_));
+    context = mix_context(context, static_cast<std::uint64_t>(rules_.max_moves_to_draw));
+    return mix_context(context, static_cast<std::uint64_t>(rules_.entering_king_rule) * 2U +
+                                static_cast<unsigned>(rules_.generate_all_legal_moves));
+}
+
+void Position::make_search_move(const Move& move, SearchUndo& undo) {
+    undo.previous = search_history_;
+    const std::uint64_t previous_context = history_context();
+    make_move(move, undo.move);
+    undo.key = position_key_;
+    undo.context = mix_context(previous_context, undo.key);
+    undo.side_to_move = side_to_move_;
+    undo.side_in_check = is_in_check(side_to_move_);
+    undo.null_boundary = false;
+    search_history_ = &undo;
+}
+
+void Position::unmake_search_move(const Move& move, const SearchUndo& undo) {
+    search_history_ = undo.previous;
+    unmake_move(move, undo.move);
+}
+
+void Position::make_search_null_move(SearchUndo& undo) {
+    undo.previous = search_history_;
+    undo.move = MoveUndo{};
+    side_to_move_ = opposite(side_to_move_);
+    position_key_ ^= zobrist().side_to_move;
+    board_key_ ^= zobrist().side_to_move;
+    undo.key = position_key_;
+    undo.context = mix_context(kNullHistorySeed, position_key_);
+    undo.side_to_move = side_to_move_;
+    undo.side_in_check = is_in_check(side_to_move_);
+    undo.null_boundary = true;
+    search_history_ = &undo;
+}
+
+void Position::unmake_search_null_move(const SearchUndo& undo) {
+    search_history_ = undo.previous;
+    side_to_move_ = opposite(side_to_move_);
+    position_key_ ^= zobrist().side_to_move;
+    board_key_ ^= zobrist().side_to_move;
+}
+
 void Position::rebuild_history() {
-    history_ = std::make_shared<HistoryNode>(
-        HistoryNode{repetition_key(), side_to_move_, is_in_check(side_to_move_), nullptr});
+    search_history_ = nullptr;
+    history_seed_ = 0;
+    history_ = std::make_shared<HistoryNode>(HistoryNode{
+        repetition_key(), side_to_move_, is_in_check(side_to_move_),
+        mix_context(history_seed_, position_key_), nullptr});
+}
+
+void Position::materialize_search_history() {
+    if (!search_history_) return;
+    std::vector<const SearchUndo*> entries;
+    for (const SearchUndo* entry = search_history_; entry; entry = entry->previous) {
+        if (entry->null_boundary) {
+            history_.reset();
+            history_seed_ = entry->context;
+            break;
+        }
+        entries.push_back(entry);
+    }
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        const SearchUndo& entry = **it;
+        history_ = std::make_shared<HistoryNode>(HistoryNode{
+            entry.key, entry.side_to_move, entry.side_in_check, entry.context, history_});
+    }
+    search_history_ = nullptr;
 }
 
 void Position::append_history() {
-    history_ = std::make_shared<HistoryNode>(
-        HistoryNode{repetition_key(), side_to_move_, is_in_check(side_to_move_), history_});
+    history_ = std::make_shared<HistoryNode>(HistoryNode{
+        repetition_key(), side_to_move_, is_in_check(side_to_move_),
+        mix_context(history_context(), position_key_), history_});
 }
 
-std::uint64_t Position::repetition_key() const {
-    return position_key_;
-}
+std::uint64_t Position::repetition_key() const { return position_key_; }
 
-bool Position::is_repetition_draw() const {
-    if (history_ == nullptr) {
-        return false;
-    }
-
+TerminalStatus Position::repetition_status() const {
     int occurrences = 0;
-    // この Position が履歴全体を所有するため、走査中の参照カウント更新は不要。
-    for (const HistoryNode* node = history_.get(); node != nullptr; node = node->previous.get()) {
-        if (node->key == history_->key && ++occurrences >= 4) {
-            return true;
+    std::array<bool, 2> continuous_check = {true, true};
+    std::array<bool, 2> seen_move = {false, false};
+    const auto visit = [&](std::uint64_t key, Color turn, bool in_check) {
+        if (key == position_key_ && ++occurrences >= 4) return false;
+        const int mover = color_index(opposite(turn));
+        seen_move[mover] = true;
+        continuous_check[mover] = continuous_check[mover] && in_check;
+        return true;
+    };
+    bool use_game_history = true;
+    for (const SearchUndo* entry = search_history_; entry; entry = entry->previous) {
+        if (entry->null_boundary) { use_game_history = false; break; }
+        if (!visit(entry->key, entry->side_to_move, entry->side_in_check)) {
+            use_game_history = false;
+            break;
         }
     }
-    return false;
+    if (use_game_history) {
+        for (const HistoryNode* entry = history_.get(); entry; entry = entry->previous.get()) {
+            if (!visit(entry->key, entry->side_to_move, entry->side_in_check)) break;
+        }
+    }
+    if (occurrences < 4) return {};
+    const int opponent = color_index(opposite(side_to_move_));
+    const int own = color_index(side_to_move_);
+    if (seen_move[opponent] && continuous_check[opponent])
+        return {TerminalOutcome::Win, TerminalReason::PerpetualCheck};
+    if (seen_move[own] && continuous_check[own])
+        return {TerminalOutcome::Loss, TerminalReason::PerpetualCheck};
+    return {TerminalOutcome::Draw, TerminalReason::Repetition};
 }
 
 bool Position::is_try_rule_win(Color color) const {
@@ -1672,36 +1726,6 @@ bool Position::is_try_rule_win(Color color) const {
     return king_square == (color == Color::Black ? kBlackTrySquare : kWhiteTrySquare);
 }
 
-bool Position::is_perpetual_check_loss_for_opponent() const {
-    if (history_ == nullptr || !history_->side_in_check) {
-        return false;
-    }
-
-    int occurrences = 0;
-    const HistoryNode* earliest = nullptr;
-    for (const HistoryNode* node = history_.get(); node != nullptr; node = node->previous.get()) {
-        if (node->key == history_->key) {
-            ++occurrences;
-            earliest = node;
-            if (occurrences >= 4) {
-                break;
-            }
-        }
-    }
-    if (occurrences < 4 || earliest == nullptr) {
-        return false;
-    }
-
-    for (const HistoryNode* node = history_.get(); node != nullptr; node = node->previous.get()) {
-        if (node->side_to_move == side_to_move_ && !node->side_in_check) {
-            return false;
-        }
-        if (node == earliest) {
-            break;
-        }
-    }
-    return true;
-}
 
 int Position::handicap_entering_king_bonus(Color color) const {
     if (color != Color::White) {

@@ -43,6 +43,7 @@ private:
     PositionRules position_rules_{};
     bool pondering_ = false;
     bool ponderhit_ = false;
+    std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time_;
     bool suppress_bestmove_ = false;
     int minimum_thinking_time_ms_ = 0;
     int network_delay_ms_ = 0;

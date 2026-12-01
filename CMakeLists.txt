@@ -26,7 +26,7 @@ target_link_libraries(shidare_tsume PUBLIC Threads::Threads)
 set_target_properties(shidare_tsume PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 # 通常探索と評価を本体・単体テストで共有し、同じソースの二重コンパイルを避ける。
-add_library(shidare_search STATIC src/search.cpp src/evaluation.cpp)
+add_library(shidare_search STATIC src/search.cpp src/evaluation.cpp src/nnue.cpp)
 target_link_libraries(shidare_search PUBLIC shidare_tsume)
 set_target_properties(shidare_search PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
@@ -90,6 +90,9 @@ if(SHIDARE_BUILD_TESTS)
         tests/test_tsume.cpp
         tests/test_parallel.cpp
         tests/test_search.cpp
+        tests/test_transposition.cpp
+        tests/test_evaluation.cpp
+        tests/test_evaluation_weights.cpp
     )
     target_link_libraries(shidare_tests PRIVATE shidare_search)
     set_target_properties(shidare_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -107,6 +110,20 @@ if(SHIDARE_BUILD_TESTS)
                 --referee $<TARGET_FILE:shidare_match_referee>)
             add_test(NAME shidare_diagnose_book_tests COMMAND ${Python3_EXECUTABLE} -B
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diagnose_book.py)
+            add_test(NAME shidare_nnue_training_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nnue_training.py --engine $<TARGET_FILE:shidare>)
+            execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
+                RESULT_VARIABLE SHIDARE_HAVE_TUNING_PYTHON OUTPUT_QUIET ERROR_QUIET)
+            if(SHIDARE_HAVE_TUNING_PYTHON EQUAL 0)
+                add_test(NAME shidare_evaluation_tuning_tests COMMAND ${Python3_EXECUTABLE} -B
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tune_evaluation.py)
+            endif()
+            add_test(NAME shidare_match_search_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_match_search.py
+                --engine $<TARGET_FILE:shidare>
+                --referee $<TARGET_FILE:shidare_match_referee>)
+            add_test(NAME shidare_usi_tests COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_engine.py $<TARGET_FILE:shidare>)
             add_test(NAME shidare_search_regressions COMMAND ${Python3_EXECUTABLE} -B
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search_regressions.py
                 --engine $<TARGET_FILE:shidare>

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <random>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -113,10 +114,44 @@ void verify_position(const Position& position) {
                   std::equal(buffer.begin(), buffer.end(), legal.begin(), same_move),
               position.to_sfen());
 
+    // Single-candidate validation must agree with the complete generated list,
+    // including malformed encodings and alterations that may remain legal.
+    std::uint64_t candidate_seed = position.position_key();
+    const auto random_candidate = [&]() {
+        candidate_seed = candidate_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<unsigned>(candidate_seed >> 32);
+    };
+    for (int attempt = 0; attempt < 24; ++attempt) {
+        Move candidate;
+        if (attempt % 2 == 0 && !legal.empty()) {
+            candidate = legal[random_candidate() % legal.size()];
+            switch (random_candidate() % 5) {
+                case 0: candidate.from = static_cast<int>(random_candidate() % 85) - 2; break;
+                case 1: candidate.to = static_cast<int>(random_candidate() % 85) - 2; break;
+                case 2: candidate.piece = static_cast<PieceType>(static_cast<int>(random_candidate() % 18) - 1); break;
+                case 3: candidate.promote = !candidate.promote; break;
+                default: candidate.drop = !candidate.drop; break;
+            }
+        } else {
+            candidate = Move{static_cast<int>(random_candidate() % 85) - 2,
+                             static_cast<int>(random_candidate() % 85) - 2,
+                             static_cast<PieceType>(static_cast<int>(random_candidate() % 18) - 1),
+                             random_candidate() % 2 != 0, random_candidate() % 2 != 0};
+        }
+        const bool expected = std::any_of(legal.begin(), legal.end(), [&](const Move& move) {
+            return same_move(candidate, move);
+        });
+        CHECK_MSG(position.is_legal_move(candidate) == expected,
+                  position.to_sfen() + " from=" + std::to_string(candidate.from) +
+                  " to=" + std::to_string(candidate.to) + " type=" +
+                  std::to_string(static_cast<int>(candidate.piece)));
+    }
+
     // 合法手を指した後で自玉が取られないこと、make/unmake が局面を完全に戻すこと
     std::vector<Move> reference_checks;
     const std::string before = position.to_sfen();
     for (const Move& move : legal) {
+        CHECK_MSG(position.is_legal_move(move), describe(position, move));
         Position work = position;
         const std::uint64_t key = work.position_key();
         MoveUndo undo;
@@ -303,6 +338,7 @@ void test_special_rules() {
     Position position;
     // 打ち歩詰め: 1b に歩を打つと詰みなので合法手に含まれない
     CHECK(position.set_sfen("8k/6G2/7G1/9/9/9/9/9/9 b PR 1", true));
+    CHECK(!position.is_legal_move(Move{-1, make_square(1, 8), PieceType::Pawn, false, true}));
     for (const Move& move : position.generate_legal_moves()) {
         CHECK_MSG(position.move_to_usi(move) != "P*1b", "pawn drop mate must be excluded");
     }
@@ -350,9 +386,258 @@ void test_special_rules() {
     CHECK(position.generate_checking_moves().empty());
 }
 
+Move find_test_move(const Position& position, const std::string& text) {
+    for (const Move& move : position.generate_legal_moves())
+        if (position.move_to_usi(move) == text) return move;
+    CHECK_MSG(false, "missing legal move " + text + " in " + position.to_sfen());
+    return {};
+}
+
+// Independent slow SEE oracle: select legal least-valued captures using the
+// complete move generator, with full make_move updates instead of attack masks.
+int reference_exchange(Position position, const Move& first) {
+    const auto capture_cost = [](PieceType type) {
+        return piece_value(type) + piece_value(unpromote(type));
+    };
+    const auto gain = [&](const Move& move) {
+        const int captured = position.piece_at(move.to);
+        return (captured == 0 ? 0 : capture_cost(piece_type(captured))) +
+               (move.promote ? piece_value(promote(move.piece)) - piece_value(move.piece) : 0);
+    };
+    std::array<int, 64> gains{};
+    gains[0] = gain(first);
+    MoveUndo undo;
+    position.make_move(first, undo);
+    int depth = 0;
+    while (piece_type(position.piece_at(first.to)) != PieceType::King && depth < 63) {
+        Move chosen;
+        int cheapest = kInfinity + 1;
+        for (const Move& move : position.generate_legal_moves()) {
+            if (move.drop || move.to != first.to) continue;
+            const int cost = move.piece == PieceType::King ? kInfinity : capture_cost(move.piece);
+            if (cost < cheapest || (cost == cheapest && move.from < chosen.from) ||
+                (move.from == chosen.from && move.promote)) {
+                chosen = move;
+                cheapest = cost;
+            }
+        }
+        if (!chosen.is_valid()) break;
+        const int value = gain(chosen);
+        ++depth;
+        gains[depth] = value - gains[depth - 1];
+        position.make_move(chosen, undo);
+    }
+    while (depth > 0) {
+        gains[depth - 1] = -std::max(-gains[depth - 1], gains[depth]);
+        --depth;
+    }
+    return gains[0];
+}
+
+void test_single_move_validation() {
+    Position position;
+    const auto legal = position.generate_legal_moves();
+    const auto expected = [&](const Move& candidate) {
+        return std::any_of(legal.begin(), legal.end(), [&](const Move& move) {
+            return same_move(candidate, move);
+        });
+    };
+    for (int from = 0; from < kSquareCount; ++from) {
+        const int piece = position.piece_at(from);
+        if (!piece) continue;
+        for (int to = 0; to < kSquareCount; ++to) {
+            for (bool promote : {false, true}) {
+                const Move candidate{from, to, piece_type(piece), promote, false};
+                CHECK(position.is_legal_move(candidate) == expected(candidate));
+            }
+        }
+    }
+    const Move normal = find_test_move(position, "7g7f");
+    for (int invalid : {std::numeric_limits<int>::min(), -2, 81, 82, std::numeric_limits<int>::max()}) {
+        Move candidate = normal;
+        candidate.from = invalid;
+        CHECK(!position.is_legal_move(candidate));
+        candidate = normal;
+        candidate.to = invalid;
+        CHECK(!position.is_legal_move(candidate));
+        candidate = normal;
+        candidate.piece = static_cast<PieceType>(invalid);
+        CHECK(!position.is_legal_move(candidate));
+    }
+    CHECK(!position.is_legal_move(Move{}));
+    // A correctly located pawn cannot claim to be another type or to promote
+    // outside the promotion zone, and a drop must have the canonical from=-1.
+    Move altered = normal;
+    altered.piece = PieceType::Rook;
+    CHECK(!position.is_legal_move(altered));
+    altered = normal;
+    altered.promote = true;
+    CHECK(!position.is_legal_move(altered));
+    CHECK(position.set_sfen("8k/9/9/9/9/9/9/9/K8 b P 1"));
+    const Move drop{-1, make_square(4, 4), PieceType::Pawn, false, true};
+    CHECK(position.is_legal_move(drop));
+    altered = drop;
+    altered.from = 0;
+    CHECK(!position.is_legal_move(altered));
+    altered = drop;
+    altered.piece = PieceType::King;
+    CHECK(!position.is_legal_move(altered));
+    altered = drop;
+    altered.promote = true;
+    CHECK(!position.is_legal_move(altered));
+}
+
+void test_static_exchange() {
+    struct Case { const char* sfen; const char* move; int expected; };
+    const Case cases[] = {
+        // Promotion plus the captured piece in hand turns this apparent loss into a gain.
+        {"8k/5g3/4l4/4P4/9/9/9/9/K8 b - 1", "5d5c+", 400},
+        // The silver on 5c cannot recapture: it is pinned against its king by the rook.
+        {"4k4/9/4s4/5p3/6B2/9/9/9/K3R4 b - 1", "3e4d", 200},
+        // Capturing a promoted pawn adds a pawn, not a gold, to the hand.
+        {"8k/9/9/4+p4/4S4/9/9/9/K8 b - 1", "5e5d", 650},
+        // Legal king recaptures count, but capturing onto a protected square does not.
+        {"9/9/4k4/4p4/4R4/9/9/9/K8 b - 1", "5e5d", -1800},
+        {"9/9/4k4/4p4/4R4/9/7B1/9/K8 b - 1", "5e5d", 200},
+        // Quiet moves and drops must also account for losing the landing piece.
+        {"8k/9/9/9/4r4/9/9/9/K8 b G 1", "G*5f", -1100},
+    };
+    for (const auto& c : cases) {
+        Position position;
+        CHECK(position.set_sfen(c.sfen));
+        const Move move = find_test_move(position, c.move);
+        CHECK_MSG(position.static_exchange_eval(move) == c.expected,
+                  std::string(c.sfen) + " " + c.move + " actual=" +
+                      std::to_string(position.static_exchange_eval(move)));
+    }
+}
+
+void test_exchange_playouts() {
+    std::mt19937 rng(435);
+    for (int game = 0; game < 4; ++game) {
+        Position position;
+        for (int ply = 0; ply < 160; ++ply) {
+            const auto moves = position.generate_legal_moves();
+            if (moves.empty()) break;
+            for (const auto& move : moves) {
+                if (position.piece_at(move.to) == 0 && !move.promote) continue;
+                CHECK_MSG(position.static_exchange_eval(move) == reference_exchange(position, move),
+                          position.to_sfen() + " " + position.move_to_usi(move));
+            }
+            position.do_move(moves[rng() % moves.size()]);
+        }
+    }
+}
+
+void test_search_history() {
+    Position game;
+    const std::array<std::string, 4> cycle = {"5i5h", "5a5b", "5h5i", "5b5a"};
+    for (int i = 0; i < 8; ++i) CHECK(game.apply_usi_move(cycle[i % 4]));
+    Position search = game;
+    const auto original = search.to_sfen();
+    const auto original_key = search.transposition_key();
+    std::array<SearchUndo, 4> undos;
+    std::array<Move, 4> moves;
+    Position saved;
+    for (int i = 0; i < 4; ++i) {
+        moves[i] = find_test_move(search, cycle[i]);
+        search.make_search_move(moves[i], undos[i]);
+        CHECK(game.apply_usi_move(cycle[i]));
+        CHECK(search.to_sfen() == game.to_sfen());
+        CHECK(search.transposition_key() == game.transposition_key());
+        CHECK(search.terminal_status().outcome == game.terminal_status().outcome);
+        // A copied position can be made independent before the stack is unwound.
+        if (i == 2) { saved = search; CHECK(saved.apply_usi_move(cycle[3])); }
+    }
+    CHECK(search.terminal_status().reason == TerminalReason::Repetition);
+    for (int i = 3; i >= 0; --i) search.unmake_search_move(moves[i], undos[i]);
+    CHECK(search.to_sfen() == original);
+    CHECK(search.transposition_key() == original_key);
+    CHECK(!search.terminal_status().is_terminal());
+    CHECK(saved.terminal_status().reason == TerminalReason::Repetition);
+    CHECK(saved.transposition_key() == game.transposition_key());
+
+    // Same board and same SFEN move count, but different repetition histories.
+    Position fresh;
+    CHECK(fresh.set_sfen(search.to_sfen()));
+    CHECK(fresh.position_key() == search.position_key());
+    CHECK(fresh.transposition_key() != search.transposition_key());
+    auto rules = fresh.rules();
+    const auto before_rules = fresh.transposition_key();
+    rules.max_moves_to_draw += 1;
+    fresh.set_rules(rules);
+    CHECK(fresh.transposition_key() != before_rules);
+
+    // Null moves do not count as actual moves and cannot reuse game repetition history.
+    SearchUndo null1, null2;
+    search.make_search_null_move(null1);
+    search.make_search_null_move(null2);
+    CHECK(search.to_sfen() == original);
+    CHECK(search.transposition_key() != original_key);
+    for (int i = 0; i < 4; ++i) {
+        moves[i] = find_test_move(search, cycle[i]);
+        search.make_search_move(moves[i], undos[i]);
+    }
+    CHECK(!search.terminal_status().is_terminal());
+    for (int i = 3; i >= 0; --i) search.unmake_search_move(moves[i], undos[i]);
+    search.unmake_search_null_move(null2);
+    search.unmake_search_null_move(null1);
+    CHECK(search.transposition_key() == original_key);
+    CHECK(search.to_sfen() == original);
+
+    std::vector<Move> buffer;
+    search.generate_search_legal_moves(buffer);
+    const auto legal = search.generate_search_legal_moves();
+    CHECK(buffer.size() == legal.size() &&
+          std::equal(buffer.begin(), buffer.end(), legal.begin(), same_move));
+    search.generate_quiescence_moves(buffer);
+    const auto tactical = search.generate_quiescence_moves();
+    CHECK(buffer.size() == tactical.size() &&
+          std::equal(buffer.begin(), buffer.end(), tactical.begin(), same_move));
+}
+
+void test_perpetual_search_history() {
+    struct Case {
+        const char* sfen;
+        std::array<const char*, 4> moves;
+        TerminalOutcome outcome;
+    };
+    const Case cases[] = {
+        {"5k3/4R4/9/9/9/9/9/9/K8 b - 1",
+         {"5b4b", "4a5a", "4b5b", "5a4a"}, TerminalOutcome::Loss},
+        {"5k3/5R3/9/9/9/9/9/9/K8 w - 1",
+         {"4a5a", "4b5b", "5a4a", "5b4b"}, TerminalOutcome::Win},
+    };
+    for (const auto& c : cases) {
+        Position game;
+        CHECK(game.set_sfen(c.sfen));
+        Position search = game;
+        const auto key = search.transposition_key();
+        std::array<SearchUndo, 12> undos;
+        std::array<Move, 12> moves;
+        for (int i = 0; i < 12; ++i) {
+            moves[i] = find_test_move(search, c.moves[i % 4]);
+            search.make_search_move(moves[i], undos[i]);
+            CHECK(game.apply_usi_move(c.moves[i % 4]));
+            CHECK(search.terminal_status().outcome == game.terminal_status().outcome);
+            CHECK(search.transposition_key() == game.transposition_key());
+        }
+        CHECK(search.terminal_status().reason == TerminalReason::PerpetualCheck);
+        CHECK(search.terminal_status().outcome == c.outcome);
+        for (int i = 11; i >= 0; --i) search.unmake_search_move(moves[i], undos[i]);
+        CHECK(search.transposition_key() == key);
+        CHECK(!search.terminal_status().is_terminal());
+    }
+}
+
 }  // namespace
 
 int run_position_tests() {
+    test_single_move_validation();
+    test_static_exchange();
+    test_exchange_playouts();
+    test_search_history();
+    test_perpetual_search_history();
     test_perft();
     test_special_rules();
     test_startpos_playouts();

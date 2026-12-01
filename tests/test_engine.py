@@ -632,6 +632,21 @@ class EngineTests(unittest.TestCase):
         self.engine.send('stop')
         self.engine.until('bestmove ', timeout=3)
 
+    def test_increment_is_not_available_before_moving(self):
+        self.engine.send('debug on\nposition startpos\ngo btime 10 wtime 10 binc 1000 winc 1000 nodes 1')
+        lines = self.engine.until('bestmove ')
+        debug = next(line for line in lines if 'debug search time_limit_ms ' in line)
+        self.assertLessEqual(int(re.search(r' hard_time_limit_ms (\d+)', debug)[1]), 10)
+
+    def test_ponder_clock_starts_at_ponderhit(self):
+        self.engine.send('position startpos\ngo ponder movetime 100')
+        self.engine.until('info depth 1 ')
+        self.assert_no_result(0.2)
+        start = time.monotonic()
+        self.engine.send('ponderhit')
+        self.engine.until('bestmove ', timeout=3)
+        self.assertGreaterEqual(time.monotonic() - start, 0.05)
+
     def test_refutations_option_and_legal_replies(self):
         self.assertIn('option name USI_ShowRefutations type check default false', self.usi_lines)
         for threads in (1, 4):

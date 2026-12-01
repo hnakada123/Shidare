@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "source": "Hand-authored legal opening prefixes; functional and development suite, not independent held-out strength data",
+  "openings": [
+    {
+      "id": "startpos",
+      "group": "startpos",
+      "moves": []
+    },
+    {
+      "id": "double_pawn",
+      "group": "development",
+      "moves": [
+        "2g2f",
+        "8c8d",
+        "2f2e",
+        "8d8e"
+      ]
+    },
+    {
+      "id": "open_bishops",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "2g2f",
+        "8c8d"
+      ]
+    },
+    {
+      "id": "bishop_exchange",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "8h2b+",
+        "3a2b"
+      ]
+    },
+    {
+      "id": "rook_exchange",
+      "group": "development",
+      "moves": [
+        "2g2f",
+        "8c8d",
+        "2f2e",
+        "8d8e",
+        "2e2d",
+        "2c2d",
+        "2h2d",
+        "8e8f",
+        "8g8f",
+        "8b8f"
+      ]
+    },
+    {
+      "id": "closed_bishop",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "6g6f",
+        "8c8d",
+        "7i6h",
+        "5a6b"
+      ]
+    },
+    {
+      "id": "fourth_file",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "6g6f",
+        "8c8d",
+        "2h6h",
+        "5a6b"
+      ]
+    },
+    {
+      "id": "third_file",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "6g6f",
+        "8c8d",
+        "2h7h",
+        "5a6b"
+      ]
+    },
+    {
+      "id": "central_rook",
+      "group": "development",
+      "moves": [
+        "5g5f",
+        "8c8d",
+        "2h5h",
+        "3c3d",
+        "7g7f",
+        "5a6b"
+      ]
+    },
+    {
+      "id": "white_fourth_file",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "2g2f",
+        "4c4d",
+        "2f2e",
+        "8b4b"
+      ]
+    },
+    {
+      "id": "silver_development",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "8c8d",
+        "6i7h",
+        "3c3d",
+        "7i6h",
+        "7a6b",
+        "6h7g",
+        "6c6d"
+      ]
+    },
+    {
+      "id": "edge_pawns",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "1g1f",
+        "1c1d",
+        "9g9f",
+        "9c9d"
+      ]
+    },
+    {
+      "id": "side_pawn",
+      "group": "development",
+      "moves": [
+        "7g7f",
+        "3c3d",
+        "2g2f",
+        "8c8d",
+        "2f2e",
+        "8d8e",
+        "6i7h",
+        "4a3b",
+        "2e2d",
+        "2c2d",
+        "2h2d",
+        "8e8f",
+        "8g8f",
+        "8b8f"
+      ]
+    }
+  ]
+}

@@ -31,6 +31,18 @@ struct MoveUndo {
     int captured = 0;  // 取った駒（符号付き）。取っていなければ 0
 };
 
+// Stack-owned search history. Keep each undo alive until its matching unmake;
+// copies of a searching Position share these ancestors until do_move materializes them.
+struct SearchUndo {
+    MoveUndo move;
+    const SearchUndo* previous = nullptr;
+    std::uint64_t key = 0;
+    std::uint64_t context = 0;
+    Color side_to_move = Color::Black;
+    bool side_in_check = false;
+    bool null_boundary = false;
+};
+
 class Position {
 public:
     Position();
@@ -53,14 +65,25 @@ public:
     // 呼び出し側のバッファに生成する版（内容と並び順は上の関数と同じ）
     void generate_legal_moves(std::vector<Move>& moves) const;
     void generate_checking_moves(std::vector<Move>& moves) const;
+    void generate_search_legal_moves(std::vector<Move>& moves) const;
+    void generate_quiescence_moves(std::vector<Move>& moves) const;
     // generate_legal_moves().empty() の否定を、手を列挙せずに求める
     bool has_legal_move() const;
 
+    // Validate one candidate (e.g. a transposition-table move) without generating
+    // the full move list. Malformed encodings are rejected before indexing tables.
+    bool is_legal_move(const Move& move) const;
     bool do_move(const Move& move);
     // 履歴を更新しない軽量な着手と待った。千日手判定を伴わない探索用で、
     // unmake_move は対応する make_move の直後に同じ手で呼ぶこと。
     void make_move(const Move& move, MoveUndo& undo);
     void unmake_move(const Move& move, const MoveUndo& undo);
+    void make_search_move(const Move& move, SearchUndo& undo);
+    void unmake_search_move(const Move& move, const SearchUndo& undo);
+    void make_search_null_move(SearchUndo& undo);
+    void unmake_search_null_move(const SearchUndo& undo);
+    // Includes rule, move-limit and repetition history context; position_key remains a board key.
+    std::uint64_t transposition_key() const;
     TerminalStatus terminal_status() const;
     bool can_declare_win() const;
     bool gives_check(const Move& move) const;
@@ -100,6 +123,7 @@ private:
         std::uint64_t key = 0;
         Color side_to_move = Color::Black;
         bool side_in_check = false;
+        std::uint64_t context = 0;
         std::shared_ptr<const HistoryNode> previous;
     };
 
@@ -147,6 +171,8 @@ private:
     std::uint64_t position_key_ = 0;
     std::uint64_t board_key_ = 0;
     std::shared_ptr<const HistoryNode> history_;
+    const SearchUndo* search_history_ = nullptr;
+    std::uint64_t history_seed_ = 0;
     PositionRules rules_{};
 
     void clear();
@@ -206,13 +232,14 @@ private:
     bool is_square_attacked_after_king_move(int square, Color by, int king_from) const;
     void rebuild_history();
     void append_history();
+    void materialize_search_history();
+    std::uint64_t history_context() const;
+    TerminalStatus repetition_status() const;
     std::uint64_t repetition_key() const;
     std::vector<Move> generate_legal_moves(bool include_drops,
                                            bool enforce_pawn_drop_mate,
                                            MoveSelection selection) const;
-    bool is_repetition_draw() const;
     bool is_try_rule_win(Color color) const;
-    bool is_perpetual_check_loss_for_opponent() const;
     bool is_impasse_position() const;
     int handicap_entering_king_bonus(Color color) const;
     int declaration_threshold(Color color) const;

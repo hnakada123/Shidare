@@ -14,6 +14,7 @@
 
 #include "position.h"
 #include "parallel.h"
+#include "nnue.h"
 
 namespace shogi {
 
@@ -23,7 +24,11 @@ struct SearchOptions {
     static constexpr int kDefaultStrength = 1;
 
     int max_depth = kMaxDepth;
-    int time_limit_ms = 0;
+    int time_limit_ms = 0;  // soft allocation (movetime uses this as a hard limit)
+    int hard_time_limit_ms = 0;
+    bool adaptive_time = false;
+    // Zero until ponderhit; monotonic-clock nanoseconds afterwards.
+    std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time;
     bool infinite = false;
     bool ponder = false;
     std::uint64_t node_limit = 0;
@@ -43,6 +48,14 @@ struct SearchOptions {
 };
 
 enum class ScoreBound { Exact, Lower, Upper };
+
+// Completed root scouts may only bound a move from above. Such a result
+// cannot replace a sibling that actually improved the shared alpha.
+inline bool prefer_root_score(int score, ScoreBound bound, int best_score, ScoreBound best_bound) {
+    const bool proven = bound != ScoreBound::Upper;
+    const bool best_proven = best_bound != ScoreBound::Upper;
+    return (proven && !best_proven) || (proven == best_proven && score > best_score);
+}
 
 struct SearchInfo {
     int depth = 0;
@@ -80,6 +93,7 @@ public:
     static std::size_t hash_size_mb();
     static bool set_hash_size_mb(std::size_t hash_size_mb);
     static std::optional<int> mate_distance(int score);
+    void clear_learning();
 
     SearchResult find_best_move(const Position& root,
                                 const SearchOptions& options,
@@ -104,6 +118,7 @@ private:
         Move move;
         int order_score = 0;
         int score = -kInfinity;
+        ScoreBound bound = ScoreBound::Upper;
         std::string pv;
         std::size_t worker_index = 0;
     };
@@ -141,11 +156,25 @@ private:
     std::array<std::array<Move, 2>, kMaxDepth> killer_moves_{};
     std::array<std::array<std::array<int, kSquareCount>, kHistoryFromBuckets>, 2> history_{};
 
-    int negamax(const Position& position, int depth, int ply, int alpha, int beta);
-    int quiescence(const Position& position, int ply, int alpha, int beta, int qply = 0);
-    bool mate_in_one(const Position& position, Move* mating_move = nullptr);
+    class MovePicker;
+    std::array<std::vector<Move>, kMaxDepth + 1> move_buffers_;
+    std::array<std::vector<OrderedMove>, kMaxDepth + 1> bad_capture_buffers_;
+    std::array<std::vector<Move>, kMaxDepth + 1> tried_quiet_buffers_;
+    std::array<std::vector<OrderedMove>, kMaxDepth + 1> ordered_buffers_;
+    std::array<int, kMaxDepth + 1> static_evals_{};
+    std::array<std::int16_t, 32768> continuation_{};
+    std::shared_ptr<const NnueModel> nnue_model_;
+    std::array<NnueAccumulator, kMaxDepth + 1> accumulators_{};
+    int negamax(Position& position, int depth, int ply, int alpha, int beta,
+                bool allow_null = true);
+    int quiescence(Position& position, int ply, int alpha, int beta, int qply = 0);
+    bool mate_in_one(Position& position, Move* mating_move = nullptr);
     int evaluate(const Position& position) const;
+    int evaluate_at(const Position& position, int ply) const;
+    void update_accumulator(const Position& child, const Move& move, int captured, int ply);
+    int hard_time_limit() const;
     int elapsed_ms() const;
+    int thinking_ms() const;
     bool should_stop();
     int move_order_score(const Position& position,
                          const Move& move,
@@ -165,7 +194,11 @@ private:
     bool mate_search_attack(Position& position, int remaining_ply, std::vector<Move>* pv);
     bool mate_search_defense(Position& position, int remaining_ply, std::vector<Move>* pv);
     void record_killer(int ply, const Move& move);
-    void record_history(Color color, const Move& move, int depth);
+    void record_history(Color color, const Move& move, int bonus, int ply);
+    int continuation_score(const Move& move, int ply) const;
+    std::size_t continuation_index(const Move& move, int ply) const;
+    const std::vector<OrderedMove>& ordered_moves(const Position& position,
+        const std::vector<Move>& moves, int ply, const Move& tt_move);
     int history_score(Color color, const Move& move) const;
     void reset_state(const SearchOptions& options,
                      std::atomic_bool& stop,

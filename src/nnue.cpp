@@ -1,0 +1,228 @@
+#include "nnue.h"
+#include "position.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <utility>
+
+namespace shogi {
+namespace {
+constexpr char kMagic[] = "SHIDNN01";
+constexpr int kHandOffsets[] = {0, 0, 18, 22, 26, 30, 34, 36};
+constexpr int kHandLimits[] = {0, 18, 4, 4, 4, 4, 2, 2};
+constexpr std::uint32_t kPayloadSize = kNnueHidden * 4 + kNnueFeatureCount * kNnueHidden * 2 + kNnueHidden * 2 + 4;
+
+int oriented_square(int square, Color perspective) {
+    return square < 0 ? 81 : (perspective == Color::Black ? square : 80 - square);
+}
+int feature_base(int king, Color perspective) {
+    return oriented_square(king, perspective) * kNnueFeaturesPerKing;
+}
+int board_feature(int king, Color perspective, int piece, int square) {
+    const int type = static_cast<int>(piece_type(piece));
+    if (type == 0 || type == static_cast<int>(PieceType::King)) return -1;
+    const int kind = type <= 7 ? type - 1 : type - 2;
+    const int side = piece_color(piece) == perspective ? 0 : 1;
+    return feature_base(king, perspective) + (side * 13 + kind) * 81 + oriented_square(square, perspective);
+}
+int hand_feature(int king, Color perspective, Color owner, PieceType piece, int slot) {
+    const int type = static_cast<int>(unpromote(piece));
+    if (type < 1 || type > 7 || slot < 0 || slot >= kHandLimits[type]) return -1;
+    return feature_base(king, perspective) + 26 * 81 +
+           (owner == perspective ? 0 : 38) + kHandOffsets[type] + slot;
+}
+std::uint32_t crc32(const std::vector<std::uint8_t>& data) {
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> result{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            auto v = i;
+            for (int b = 0; b < 8; ++b) v = (v >> 1) ^ (0xedb88320U & (0U - (v & 1U)));
+            result[i] = v;
+        }
+        return result;
+    }();
+    std::uint32_t result = 0xffffffffU;
+    for (const auto b : data) result = table[(result ^ b) & 255U] ^ (result >> 8);
+    return result ^ 0xffffffffU;
+}
+void append32(std::vector<std::uint8_t>& data, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) data.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
+}
+void append16(std::vector<std::uint8_t>& data, std::int16_t value) {
+    const auto v = static_cast<std::uint16_t>(value);
+    data.push_back(static_cast<std::uint8_t>(v));
+    data.push_back(static_cast<std::uint8_t>(v >> 8));
+}
+std::uint32_t read32(const std::uint8_t* p) {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+std::int32_t signed32(std::uint32_t v) {
+    return v <= 0x7fffffffU ? static_cast<std::int32_t>(v) : -1 - static_cast<std::int32_t>(~v);
+}
+std::int16_t read16(const std::uint8_t* p) {
+    const int value = int(p[0]) | (int(p[1]) << 8);
+    return static_cast<std::int16_t>(value < 32768 ? value : value - 65536);
+}
+}  // namespace
+
+NnueModel::NnueModel(NnueParameters parameters) : parameters_(std::move(parameters)) {}
+
+std::shared_ptr<const NnueModel> NnueModel::create(NnueParameters parameters, std::string& error) {
+    error.clear();
+    if (parameters.input_weights.size() != static_cast<std::size_t>(kNnueFeatureCount * kNnueHidden)) {
+        error = "NNUE input dimension mismatch";
+        return {};
+    }
+    if (std::abs(static_cast<long long>(parameters.tempo)) > 1000 ||
+        std::any_of(parameters.bias.begin(), parameters.bias.end(), [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 1000000; }) ||
+        std::any_of(parameters.input_weights.begin(), parameters.input_weights.end(), [](std::int16_t x) { return std::abs(int(x)) > 4096; }) ||
+        std::any_of(parameters.output_weights.begin(), parameters.output_weights.end(), [](std::int16_t x) { return std::abs(int(x)) > 16384; })) {
+        error = "NNUE parameter outside supported range";
+        return {};
+    }
+    return std::shared_ptr<const NnueModel>(new NnueModel(std::move(parameters)));
+}
+
+std::shared_ptr<const NnueModel> NnueModel::load(const std::string& path, std::string& error) {
+    error.clear();
+    std::ifstream file(path, std::ios::binary);
+    std::array<std::uint8_t, 36> header{};
+    if (!file.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()))) {
+        error = "Cannot read NNUE header: " + path;
+        return {};
+    }
+    if (!std::equal(header.begin(), header.begin() + 8, kMagic) || read32(header.data() + 8) != 1 ||
+        read32(header.data() + 12) != kNnueFeatureCount || read32(header.data() + 16) != kNnueHidden ||
+        read32(header.data() + 20) != kNnueOutputScale || read32(header.data() + 24) != kNnueActivationMax ||
+        read32(header.data() + 28) != kPayloadSize) {
+        error = "Unsupported NNUE format, dimensions or quantization";
+        return {};
+    }
+    std::vector<std::uint8_t> payload(kPayloadSize);
+    if (!file.read(reinterpret_cast<char*>(payload.data()), kPayloadSize) || file.peek() != std::char_traits<char>::eof()) {
+        error = "NNUE payload size mismatch";
+        return {};
+    }
+    if (crc32(payload) != read32(header.data() + 32)) {
+        error = "NNUE checksum mismatch";
+        return {};
+    }
+    NnueParameters p;
+    p.input_weights.resize(kNnueFeatureCount * kNnueHidden);
+    std::size_t offset = 0;
+    for (auto& b : p.bias) { b = signed32(read32(payload.data() + offset)); offset += 4; }
+    for (auto& w : p.input_weights) { w = read16(payload.data() + offset); offset += 2; }
+    for (auto& w : p.output_weights) { w = read16(payload.data() + offset); offset += 2; }
+    p.tempo = signed32(read32(payload.data() + offset));
+    return create(std::move(p), error);
+}
+
+bool NnueModel::save(const std::string& path, std::string& error) const {
+    error.clear();
+    std::vector<std::uint8_t> payload;
+    payload.reserve(kPayloadSize);
+    for (auto b : parameters_.bias) append32(payload, static_cast<std::uint32_t>(b));
+    for (auto w : parameters_.input_weights) append16(payload, w);
+    for (auto w : parameters_.output_weights) append16(payload, w);
+    append32(payload, static_cast<std::uint32_t>(parameters_.tempo));
+    std::vector<std::uint8_t> header(kMagic, kMagic + 8);
+    for (const auto value : {1U, static_cast<unsigned>(kNnueFeatureCount), static_cast<unsigned>(kNnueHidden),
+                            static_cast<unsigned>(kNnueOutputScale), static_cast<unsigned>(kNnueActivationMax),
+                            kPayloadSize, crc32(payload)}) append32(header, value);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    file.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    file.close();
+    if (!file) { error = "Cannot write NNUE model: " + path; return false; }
+    return true;
+}
+
+std::vector<int> NnueModel::active_features(const Position& position, Color perspective) {
+    std::vector<int> features;
+    features.reserve(40);
+    const int king = position.find_king(perspective);
+    auto occupied = position.occupied();
+    while (occupied.any()) {
+        const int square = occupied.pop_lsb();
+        const int feature = board_feature(king, perspective, position.piece_at(square), square);
+        if (feature >= 0) features.push_back(feature);
+    }
+    for (const auto color : {Color::Black, Color::White}) {
+        for (int type = 1; type <= 7; ++type) {
+            const auto piece = static_cast<PieceType>(type);
+            const int count = std::min(position.hand_count(color, piece), kHandLimits[type]);
+            for (int slot = 0; slot < count; ++slot) features.push_back(hand_feature(king, perspective, color, piece, slot));
+        }
+    }
+    return features;
+}
+
+void NnueModel::add_feature(std::array<std::int32_t, kNnueHidden>& values, int feature, int sign) const {
+    if (feature < 0) return;
+    const auto offset = static_cast<std::size_t>(feature) * kNnueHidden;
+    for (int j = 0; j < kNnueHidden; ++j) values[j] += sign * parameters_.input_weights[offset + j];
+}
+
+void NnueModel::refresh_side(const Position& position, Color perspective, NnueAccumulator& accumulator) const {
+    const int side = static_cast<int>(perspective);
+    accumulator.values[side] = parameters_.bias;
+    accumulator.king_square[side] = position.find_king(perspective);
+    for (const int feature : active_features(position, perspective)) add_feature(accumulator.values[side], feature, 1);
+}
+
+void NnueModel::refresh(const Position& position, NnueAccumulator& accumulator) const {
+    refresh_side(position, Color::Black, accumulator);
+    refresh_side(position, Color::White, accumulator);
+    accumulator.position_key = position.position_key();
+}
+
+void NnueModel::update(const Position& before, const Move& move, const Position& after,
+                     const NnueAccumulator& parent, NnueAccumulator& child) const {
+    update(after, move, move.drop ? 0 : before.piece_at(move.to), parent, child);
+}
+
+void NnueModel::update(const Position& after, const Move& move, int captured_piece,
+                     const NnueAccumulator& parent, NnueAccumulator& child) const {
+    child = parent;
+    const Color mover = opposite(after.side_to_move());
+    for (const Color perspective : {Color::Black, Color::White}) {
+        const int side = static_cast<int>(perspective);
+        const int king = after.find_king(perspective);
+        if (parent.king_square[side] != king) {
+            refresh_side(after, perspective, child);
+            continue;
+        }
+        auto& values = child.values[side];
+        const int landed = after.piece_at(move.to);
+        add_feature(values, board_feature(king, perspective, landed, move.to), 1);
+        if (move.drop) {
+            add_feature(values, hand_feature(king, perspective, mover, move.piece,
+                        after.hand_count(mover, move.piece)), -1);
+        } else {
+            const PieceType old_type = move.promote ? unpromote(piece_type(landed)) : piece_type(landed);
+            add_feature(values, board_feature(king, perspective, encode_piece(mover, old_type), move.from), -1);
+            if (captured_piece != 0) {
+                add_feature(values, board_feature(king, perspective, captured_piece, move.to), -1);
+                const PieceType hand_type = unpromote(piece_type(captured_piece));
+                add_feature(values, hand_feature(king, perspective, mover, hand_type,
+                            after.hand_count(mover, hand_type) - 1), 1);
+            }
+        }
+    }
+    child.position_key = after.position_key();
+}
+
+int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumulator) const {
+    std::int64_t score = 0;
+    for (int j = 0; j < kNnueHidden; ++j) {
+        const int black = std::clamp(accumulator.values[0][j], 0, kNnueActivationMax);
+        const int white = std::clamp(accumulator.values[1][j], 0, kNnueActivationMax);
+        score += static_cast<std::int64_t>(black - white) * parameters_.output_weights[j];
+    }
+    const int black_score = static_cast<int>(score / kNnueOutputScale);
+    return (position.side_to_move() == Color::Black ? black_score : -black_score) + parameters_.tempo;
+}
+}  // namespace shogi

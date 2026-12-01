@@ -1,4 +1,6 @@
 #include "usi_engine.h"
+#include "evaluation.h"
+#include "nnue.h"
 #include "tsume.h"
 #include "version.h"
 
@@ -402,6 +404,8 @@ void UsiEngine::handle_line(const std::string& line) {
                          << " min " << SearchOptions::kMinStrength << " max " << SearchOptions::kMaxStrength
                          << std::endl;
         ProtocolOutput{} << "option name USI_AnalyseMode type check default false" << std::endl;
+        ProtocolOutput{} << "option name EvalFile type string default <empty>" << std::endl;
+        ProtocolOutput{} << "option name EvalWeights type string default <empty>" << std::endl;
         ProtocolOutput{} << "option name Threads type spin default " << kDefaultThreads << " min 1 max "
                   << kMaxThreads << std::endl;
         ProtocolOutput{} << "option name Hash type spin default " << Search::hash_size_mb() << " min "
@@ -436,6 +440,30 @@ void UsiEngine::handle_line(const std::string& line) {
         ProtocolOutput{} << "copyprotection checking\ncopyprotection ok\n";
         return;
     }
+    if (line == "eval features") {
+        stop_search();
+        const auto features = extract_evaluation_features(position_);
+        ProtocolOutput out;
+        out << "info string eval_features {\"perspective\":\"black\",\"names\":[";
+        for (std::size_t i = 0; i < features.size(); ++i) {
+            if (i) out << ',';
+            out << '\"' << kEvaluationFeatureNames[i] << '\"';
+        }
+        out << "],\"values\":[";
+        for (std::size_t i = 0; i < features.size(); ++i) {
+            if (i) out << ',';
+            out << features[i];
+        }
+        out << "],\"sfen\":\"" << position_.to_sfen() << "\"}" << std::endl;
+        return;
+    }
+    if (line == "eval") {
+        stop_search();
+        ProtocolOutput{} << "info string eval " << evaluate_position(position_)
+                         << " hce " << evaluate_handcrafted_position(position_)
+                         << " progress " << evaluation_progress(position_) << std::endl;
+        return;
+    }
     if (line == "isready") {
         if (!book_loaded_ && usi_own_book_ && book_file_ != "no_book") {
             namespace fs = std::filesystem;
@@ -459,6 +487,7 @@ void UsiEngine::handle_line(const std::string& line) {
     }
     if (line == "usinewgame") {
         stop_search();
+        search_.clear_learning();
         std::lock_guard<std::mutex> lock(mutex_);
         position_.set_startpos();
         position_valid_ = true;
@@ -501,6 +530,8 @@ void UsiEngine::handle_line(const std::string& line) {
         std::lock_guard<std::mutex> lock(search_state_mutex_);
         if (pondering_) {
             ponderhit_ = true;
+            if (ponder_hit_time_) ponder_hit_time_->store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
             search_state_cv_.notify_all();
         }
         return;
@@ -548,6 +579,30 @@ void UsiEngine::set_option(const std::string& line) {
     } else if (tokens[2] == "USI_Strength") {
         strength_ = std::clamp(parse_int(value_token, SearchOptions::kDefaultStrength),
                                SearchOptions::kMinStrength, SearchOptions::kMaxStrength);
+    } else if (tokens[2] == "EvalWeights") {
+        stop_search();
+        std::string error;
+        if (value_token.empty() || value_token == "<empty>") reset_evaluation_weights();
+        else load_evaluation_weights(value_token, error);
+        if (!error.empty()) {
+            ProtocolOutput{} << "info string EvalWeights load failed: " << error << std::endl;
+        } else {
+            Search::set_hash_size_mb(Search::hash_size_mb());
+            search_.clear_learning();
+            ProtocolOutput{} << "info string EvalWeights loaded" << std::endl;
+        }
+    } else if (tokens[2] == "EvalFile") {
+        stop_search();
+        std::string error;
+        auto model = value_token.empty() || value_token == "<empty>" ? nullptr : NnueModel::load(value_token, error);
+        if (!error.empty()) {
+            ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
+        } else {
+            set_nnue_model(std::move(model));
+            Search::set_hash_size_mb(Search::hash_size_mb());
+            search_.clear_learning();
+            ProtocolOutput{} << "info string evaluation " << (get_nnue_model() ? "NNUE" : "handcrafted") << std::endl;
+        }
     } else if (tokens[2] == "USI_AnalyseMode") {
         analyse_mode_ = parse_bool_option(value_token);
     } else if (tokens[2] == "MultiPV" || tokens[2] == "USI_MultiPV") {
@@ -636,9 +691,12 @@ void UsiEngine::start_search(const std::string& line) {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot = position_;
     }
-    const SearchOptions options = parse_go_options(line);
+    SearchOptions options = parse_go_options(line);
+    ponder_hit_time_ = options.ponder ? std::make_shared<std::atomic<std::int64_t>>(0) : nullptr;
+    options.ponder_hit_time = ponder_hit_time_;
     if (debug_.load()) {
         ProtocolOutput{} << "info string debug search time_limit_ms " << options.time_limit_ms
+            << " hard_time_limit_ms " << options.hard_time_limit_ms
             << " movestogo " << options.moves_to_go << " threads " << options.threads
             << " restricted " << options.restrict_searchmoves
             << " analyse_mode " << analyse_mode_ << " limit_strength " << options.limit_strength
@@ -1167,11 +1225,19 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
         const auto soft_target = std::max<std::int64_t>(
             0, slice * slow_mover_ / 100 + increment + safe_byoyomi - network_delay_ms_);
         const auto hard_cap = std::max<std::int64_t>(
-            0, remaining + increment + safe_byoyomi - network_delay2_ms_);
+            0, remaining + safe_byoyomi - network_delay2_ms_);
         const auto minimum_time = std::max<std::int64_t>(
             0, minimum_thinking_time_ms_ - network_delay_ms_ - network_delay2_ms_);
         options.time_limit_ms = static_cast<int>(std::clamp<std::int64_t>(
             std::min(std::max(soft_target, minimum_time), hard_cap),
+            1, std::numeric_limits<int>::max()));
+        options.adaptive_time = true;
+        // A hard deadline remains independent of the adaptive soft allocation.
+        // Keep a clock safety margin even when the GUI specifies no delay.
+        const auto reserve = std::min<std::int64_t>(20, hard_cap / 20);
+        options.hard_time_limit_ms = static_cast<int>(std::clamp<std::int64_t>(
+            std::min(std::max<std::int64_t>(options.time_limit_ms * 3LL,
+                                          options.time_limit_ms + 50LL), hard_cap - reserve),
             1, std::numeric_limits<int>::max()));
     }
 

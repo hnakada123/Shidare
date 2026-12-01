@@ -136,7 +136,9 @@ void test_limit_is_not_nomate() {
     // 攻方の持駒が多い不詰局面: 深さ内に詰みがないだけで不詰の証明ではない
     const Position many = load(kNoMateWithinFive);
     CHECK(solve(many, Color::Black, 3).status == TsumeStatus::Limit);
-    CHECK(solve(many, Color::Black, 5).status == TsumeStatus::Limit);
+    // This assertion tests the depth limit, not wall-clock performance. Keep
+    // it independent of sanitizer overhead; timeout/stop have separate tests.
+    CHECK(solve(many, Color::Black, 5, 0).status == TsumeStatus::Limit);
 
     // 王手が尽きる局面は不詰として確定し、深さ 1 では確定しない
     const Position gold_only = load("k8/9/9/9/9/9/9/9/9 b G 1");
