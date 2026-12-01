@@ -15,6 +15,7 @@
 
 #include "position.h"
 #include "parallel.h"
+#include "evaluation.h"
 #include "nnue.h"
 
 namespace shogi {
@@ -40,8 +41,8 @@ struct SearchOptions {
     std::vector<std::string> searchmoves;
     bool show_currline = false;
     bool show_refutations = false;
-    int aspiration_min_depth = 5;
-    int aspiration_window_cp = 50;
+    int aspiration_min_depth = 3;
+    int aspiration_window_cp = 30;
     bool use_move_hints = false;
     bool use_reverse_futility = true;
     bool use_null_move = true;
@@ -156,6 +157,7 @@ private:
         ScoreBound bound = ScoreBound::Upper;
         std::string pv;
         std::size_t worker_index = 0;
+        std::uint64_t nodes = 0;
     };
 
     struct OrderedMove {
@@ -165,6 +167,7 @@ private:
     };
 
     std::atomic_bool* stop_ = nullptr;
+    const std::atomic_bool* local_stop_ = nullptr;
     std::atomic<std::uint64_t>* shared_nodes_ = nullptr;
     SearchOptions options_{};
     std::chrono::steady_clock::time_point start_time_{};
@@ -184,6 +187,7 @@ private:
     std::array<Move, kMaxDepth + 1> current_path_{};
     std::shared_ptr<Progress> progress_;
     std::unique_ptr<ParallelTeam> team_;
+    std::vector<std::unique_ptr<Search>> workers_;
     const std::atomic_size_t* mate_cutoff_ = nullptr;
     std::size_t mate_index_ = 0;
     std::uint64_t mate_probe_node_limit_ = 0;
@@ -193,11 +197,28 @@ private:
 
     class MovePicker;
     std::array<std::vector<Move>, kMaxDepth + 1> move_buffers_;
+    std::array<std::vector<Move>, kMaxDepth + 1> check_buffers_;
     std::array<std::vector<OrderedMove>, kMaxDepth + 1> bad_capture_buffers_;
     std::array<std::vector<Move>, kMaxDepth + 1> tried_quiet_buffers_;
+    std::array<std::vector<std::pair<Move, int>>, kMaxDepth + 1> tried_capture_buffers_;
     std::array<std::vector<OrderedMove>, kMaxDepth + 1> ordered_buffers_;
     std::array<int, kMaxDepth + 1> static_evals_{};
     std::array<std::int16_t, 32768> continuation_{};
+    std::array<std::int16_t, 32768> followup_{};
+    std::array<std::array<std::array<Move, kSquareCount>, 15>, 2> countermoves_{};
+    std::array<std::array<std::array<std::int16_t, 15>, kSquareCount>, 15> capture_history_{};
+    bool repetition_hit_ = false;
+    struct EvalCacheEntry {
+        std::uint64_t key = 0;
+        std::int32_t score = 0;
+        std::uint32_t generation = 0;
+    };
+    static constexpr std::size_t kEvalCacheSize = 16384;
+    mutable std::vector<EvalCacheEntry> eval_cache_;
+    std::uint64_t eval_cache_eval_gen_ = 0;
+    std::uint32_t eval_cache_gen_ = 0;
+    EvaluationWeights eval_weights_{kDefaultEvaluationWeights};
+    bool default_eval_weights_ = true;
     std::shared_ptr<const NnueModel> nnue_model_;
     // Allocate only for NNUE; larger models must not enlarge each HCE worker's stack.
     std::vector<NnueAccumulator> accumulators_;
@@ -217,9 +238,10 @@ private:
     std::unique_ptr<SampleState> sample_state_;
     void sample_qsearch_position(const Position& position, int score, int ply);
     int negamax(Position& position, int depth, int ply, int alpha, int beta,
-                bool allow_null = true);
+                bool allow_null = true, bool cut_node = false, Move excluded_move = Move{});
     int quiescence(Position& position, int ply, int alpha, int beta, int qply = 0);
-    bool mate_in_one(Position& position, Move* mating_move = nullptr);
+    bool mate_in_one(Position& position, Move* mating_move = nullptr,
+                     std::vector<Move>* checks_buffer = nullptr);
     int evaluate(const Position& position) const;
     int evaluate_at(const Position& position, int ply) const;
     void update_accumulator(const Position& child, const Move& move, int captured, int ply);
@@ -241,14 +263,22 @@ private:
     bool has_non_pawn_material(const Position& position, Color color) const;
     bool find_forced_mate(const Position& position, int max_ply, std::vector<Move>& pv);
     bool find_forced_mate_parallel(const Position& position, int max_ply,
-                                  std::vector<Move>& pv, std::vector<Search>& workers);
+                                  std::vector<Move>& pv, std::size_t worker_count);
+    void run_smp_helper(const Position& root, const std::vector<Move>& legal_moves,
+                        Move initial_best, int max_depth);
     bool mate_search_attack(Position& position, int remaining_ply, std::vector<Move>* pv);
     bool mate_search_defense(Position& position, int remaining_ply, std::vector<Move>* pv);
     void record_killer(int ply, const Move& move);
+    void record_countermove(Color color, const Move& move, int ply);
+    Move countermove_for(Color color, int ply) const;
     void record_history(Color color, const Move& move, int bonus, int ply);
+    void record_capture_history(const Move& move, int captured, int bonus);
+    int capture_history_score(const Move& move, int captured) const;
     int continuation_score(const Move& move, int ply) const;
-    std::size_t continuation_index(const Move& move, int ply) const;
+    std::size_t continuation_index(const Move& move, int ply, int back) const;
     const std::vector<OrderedMove>& ordered_moves(const Position& position,
+        const std::vector<Move>& moves, int ply, const Move& tt_move);
+    std::vector<OrderedMove>& fill_scored_moves(const Position& position,
         const std::vector<Move>& moves, int ply, const Move& tt_move);
     int history_score(Color color, const Move& move) const;
     void reset_state(const SearchOptions& options,
@@ -267,6 +297,7 @@ private:
     int hashfull_permille() const;
     std::string format_pv(const Position& root, const std::vector<Move>& moves) const;
     std::string build_pv(const Position& root, const Move& root_move, int max_length) const;
+    std::uint64_t search_tt_key(const Position& position, bool repeated_in_history = false) const;
     void store_tt(std::uint64_t key,
                   int depth,
                   int ply,

@@ -42,6 +42,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             task_ = std::move(task);
+            per_worker_ = false;
             count_ = count;
             next_.store(0, std::memory_order_relaxed);
             failed_.store(false, std::memory_order_relaxed);
@@ -58,9 +59,37 @@ public:
         if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     }
 
+    // 各ワーカー（呼び出し元の 0 を含む）で task(worker_index) をちょうど 1 回ずつ実行する。
+    void run_all(std::function<void(std::size_t)> task) {
+        if (threads_.empty()) {
+            task(0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            per_worker_task_ = std::move(task);
+            per_worker_ = true;
+            failed_.store(false, std::memory_order_relaxed);
+            error_ = nullptr;
+            active_ = threads_.size();
+            ++generation_;
+        }
+        start_.notify_all();
+        execute(0);
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock, [this] { return active_ == 0; });
+        per_worker_task_ = {};
+        per_worker_ = false;
+        if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
+    }
+
 private:
     void execute(std::size_t worker) {
         try {
+            if (per_worker_) {
+                per_worker_task_(worker);
+                return;
+            }
             while (!failed_.load(std::memory_order_relaxed)) {
                 const std::size_t index = next_.fetch_add(1, std::memory_order_relaxed);
                 if (index >= count_) break;
@@ -100,6 +129,8 @@ private:
     std::condition_variable start_, done_;
     std::vector<std::thread> threads_;
     std::function<void(std::size_t, std::size_t)> task_;
+    std::function<void(std::size_t)> per_worker_task_;
+    bool per_worker_ = false;
     std::atomic_size_t next_{0};
     std::atomic_bool failed_{false};
     std::size_t count_ = 0, active_ = 0, generation_ = 0;

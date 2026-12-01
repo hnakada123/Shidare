@@ -1292,16 +1292,20 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
         options.time_limit_ms = movetime;
     } else if (!options.infinite && has_clock) {
         bool black_to_move = true;
+        int current_ply = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             black_to_move = position_.side_to_move() == Color::Black;
+            current_ply = position_.ply_count();
         }
         // 残り時間 0 は無制限ではない。加算・秒読みを含む計算は 64 ビットで行う。
         const std::int64_t remaining = std::max(0, black_to_move ? black_time : white_time);
         const std::int64_t increment = std::max(0, black_to_move ? black_inc : white_inc);
         const std::int64_t safe_byoyomi = std::max(0, byoyomi);
+        const int min_horizon = (increment > 0 || safe_byoyomi > 0) ? 20 : 24;
+        const int default_horizon = std::clamp(30 - std::max(0, current_ply - 16) / 6, min_horizon, 30);
         const auto slice = remaining > 0 ? std::max<std::int64_t>(
-            remaining / (options.moves_to_go > 0 ? options.moves_to_go : 30), 50) : 0;
+            remaining / (options.moves_to_go > 0 ? options.moves_to_go : default_horizon), 50) : 0;
         const auto soft_target = std::max<std::int64_t>(
             0, slice * slow_mover_ / 100 + increment + safe_byoyomi - network_delay_ms_);
         const auto hard_cap = std::max<std::int64_t>(

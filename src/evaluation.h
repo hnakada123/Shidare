@@ -29,6 +29,9 @@ void reset_evaluation_weights();
 // 手番側から見た静的評価。終局判定と確定スコアの値域への制限は探索側で行う。
 int evaluate_position(const Position& position);
 int evaluate_handcrafted_position(const Position& position);
+int evaluate_handcrafted_position(const Position& position,
+                                  const EvaluationWeights& weights,
+                                  bool default_weights = false);
 // 0: initial development, 256: close contact/endgame. Unlike material totals,
 // advancement and pieces in hand change during an ordinary shogi game.
 int evaluation_progress(const Position& position);

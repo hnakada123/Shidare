@@ -11,8 +11,13 @@ namespace bitboard_detail {
 inline int popcount(std::uint64_t bits) {
 #if defined(_MSC_VER)
     return static_cast<int>(__popcnt64(bits));
-#else
+#elif defined(__POPCNT__) || defined(__AVX__) || defined(__SSE4_2__) || defined(__aarch64__)
     return __builtin_popcountll(bits);
+#else
+    bits -= (bits >> 1) & 0x5555555555555555ULL;
+    bits = (bits & 0x3333333333333333ULL) + ((bits >> 2) & 0x3333333333333333ULL);
+    bits = (bits + (bits >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+    return static_cast<int>((bits * 0x0101010101010101ULL) >> 56);
 #endif
 }
 

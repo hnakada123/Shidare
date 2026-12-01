@@ -67,6 +67,7 @@ public:
     void generate_checking_moves(std::vector<Move>& moves) const;
     void generate_search_legal_moves(std::vector<Move>& moves) const;
     void generate_quiescence_moves(std::vector<Move>& moves) const;
+    void generate_quiet_moves(std::vector<Move>& moves) const;
     // generate_legal_moves().empty() の否定を、手を列挙せずに求める
     bool has_legal_move() const;
 
@@ -85,6 +86,10 @@ public:
     // Includes rule, move-limit and repetition history context; position_key remains a board key.
     std::uint64_t transposition_key() const;
     TerminalStatus terminal_status() const;
+    // Search-tree terminal check: also detects 2-fold repetition strictly inside
+    // the current search path (within search_ply moves of the root) and reports
+    // whether the current position already appeared earlier in the game/search.
+    TerminalStatus search_terminal_status(int search_ply, bool& repeated_in_history) const;
     bool can_declare_win() const;
     bool gives_check(const Move& move) const;
     int static_exchange_eval(const Move& move) const;
@@ -95,11 +100,14 @@ public:
     std::string to_sfen() const;
 
     Color side_to_move() const { return side_to_move_; }
+    int ply_count() const { return ply_count_; }
     int piece_at(int square) const { return board_[square]; }
     std::uint64_t position_key() const { return position_key_; }
     std::uint64_t board_key() const { return board_key_; }
     int hand_count(Color color, PieceType type) const;
     bool is_in_check(Color color) const;
+    bool side_to_move_in_check() const;
+    bool has_non_pawn_material(Color color) const;
     int find_king(Color color) const;
     bool is_square_attacked(int square, Color by) const;
     bool has_pawn_on_file(Color color, int col) const;
@@ -108,6 +116,7 @@ public:
     const Bitboard& piece_bb(Color color, PieceType type) const {
         return piece_bb_[static_cast<int>(color)][static_cast<int>(type)];
     }
+    Bitboard step_attacks_from(int from, PieceType type, Color color) const;
     Bitboard attacks_from(int from, PieceType type, Color color, const Bitboard& occupied) const;
     Bitboard attackers_to(int square, Color by) const;
     Bitboard attackers_to(int square, Color by, const Bitboard& occupied) const;
@@ -131,6 +140,7 @@ private:
         All = 0,
         Tactical,
         Checking,
+        Quiet,
     };
 
     // 手番側の合法手生成に共通する情報
@@ -173,6 +183,8 @@ private:
     std::shared_ptr<const HistoryNode> history_;
     const SearchUndo* search_history_ = nullptr;
     std::uint64_t history_seed_ = 0;
+    std::array<std::uint16_t, 256> rep_counts_{};
+    int null_depth_ = 0;
     PositionRules rules_{};
 
     void clear();

@@ -173,8 +173,14 @@ std::vector<int> NnueModel::active_features(const Position& position, Color pers
 
 void NnueModel::add_feature(std::array<std::int32_t, kNnueMaxHidden>& values, int feature, int sign) const {
     if (feature < 0) return;
-    const auto offset = static_cast<std::size_t>(feature) * hidden_size();
-    for (int j = 0; j < hidden_size(); ++j) values[j] += sign * parameters_.input_weights[offset + j];
+    const int hidden = hidden_size();
+    const std::int16_t* w = parameters_.input_weights.data() + static_cast<std::size_t>(feature) * hidden;
+    std::int32_t* dst = values.data();
+    if (sign > 0) {
+        for (int j = 0; j < hidden; ++j) dst[j] += w[j];
+    } else {
+        for (int j = 0; j < hidden; ++j) dst[j] -= w[j];
+    }
 }
 
 void NnueModel::refresh_side(const Position& position, Color perspective, NnueAccumulator& accumulator) const {
@@ -197,30 +203,62 @@ void NnueModel::update(const Position& before, const Move& move, const Position&
 
 void NnueModel::update(const Position& after, const Move& move, int captured_piece,
                      const NnueAccumulator& parent, NnueAccumulator& child) const {
-    copy_accumulator(parent, child);
+    const int hidden = hidden_size();
+    const std::int16_t* weights = parameters_.input_weights.data();
     const Color mover = opposite(after.side_to_move());
+    const int landed = after.piece_at(move.to);
+    const PieceType old_type = move.drop ? move.piece
+                                         : (move.promote ? unpromote(piece_type(landed)) : piece_type(landed));
     for (const Color perspective : {Color::Black, Color::White}) {
         const int side = static_cast<int>(perspective);
         const int king = after.find_king(perspective);
-        if (parent.king_square[side] != king) {
+        const int parent_king = parent.king_square[side];
+        if (parent_king != king) {
             refresh_side(after, perspective, child);
             continue;
         }
-        auto& values = child.values[side];
-        const int landed = after.piece_at(move.to);
-        add_feature(values, board_feature(king, perspective, landed, move.to), 1);
+        child.king_square[side] = king;
+        std::array<int, 2> added{};
+        std::array<int, 2> removed{};
+        int n_add = 0;
+        int n_sub = 0;
+        if (const int f = board_feature(king, perspective, landed, move.to); f >= 0) added[n_add++] = f;
         if (move.drop) {
-            add_feature(values, hand_feature(king, perspective, mover, move.piece,
-                        after.hand_count(mover, move.piece)), -1);
-        } else {
-            const PieceType old_type = move.promote ? unpromote(piece_type(landed)) : piece_type(landed);
-            add_feature(values, board_feature(king, perspective, encode_piece(mover, old_type), move.from), -1);
-            if (captured_piece != 0) {
-                add_feature(values, board_feature(king, perspective, captured_piece, move.to), -1);
-                const PieceType hand_type = unpromote(piece_type(captured_piece));
-                add_feature(values, hand_feature(king, perspective, mover, hand_type,
-                            after.hand_count(mover, hand_type) - 1), 1);
+            if (const int f = hand_feature(king, perspective, mover, move.piece,
+                                           after.hand_count(mover, move.piece)); f >= 0) {
+                removed[n_sub++] = f;
             }
+        } else {
+            if (const int f = board_feature(king, perspective, encode_piece(mover, old_type), move.from); f >= 0) {
+                removed[n_sub++] = f;
+            }
+            if (captured_piece != 0) {
+                if (const int f = board_feature(king, perspective, captured_piece, move.to); f >= 0) {
+                    removed[n_sub++] = f;
+                }
+                const PieceType hand_type = unpromote(piece_type(captured_piece));
+                if (const int f = hand_feature(king, perspective, mover, hand_type,
+                                               after.hand_count(mover, hand_type) - 1); f >= 0) {
+                    added[n_add++] = f;
+                }
+            }
+        }
+        const std::int32_t* src = parent.values[side].data();
+        std::int32_t* dst = child.values[side].data();
+        if (n_add == 1 && n_sub == 1) {
+            const std::int16_t* a0 = weights + static_cast<std::size_t>(added[0]) * hidden;
+            const std::int16_t* s0 = weights + static_cast<std::size_t>(removed[0]) * hidden;
+            for (int j = 0; j < hidden; ++j) dst[j] = src[j] + a0[j] - s0[j];
+        } else if (n_add == 2 && n_sub == 2) {
+            const std::int16_t* a0 = weights + static_cast<std::size_t>(added[0]) * hidden;
+            const std::int16_t* a1 = weights + static_cast<std::size_t>(added[1]) * hidden;
+            const std::int16_t* s0 = weights + static_cast<std::size_t>(removed[0]) * hidden;
+            const std::int16_t* s1 = weights + static_cast<std::size_t>(removed[1]) * hidden;
+            for (int j = 0; j < hidden; ++j) dst[j] = src[j] + a0[j] + a1[j] - s0[j] - s1[j];
+        } else {
+            if (dst != src) std::copy_n(src, hidden, dst);
+            for (int i = 0; i < n_add; ++i) add_feature(child.values[side], added[i], 1);
+            for (int i = 0; i < n_sub; ++i) add_feature(child.values[side], removed[i], -1);
         }
     }
     child.position_key = after.position_key();
