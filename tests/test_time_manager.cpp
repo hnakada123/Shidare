@@ -25,15 +25,15 @@ SearchOptions with_allocation(const TimeAllocation& allocation) {
 
 }  // namespace
 
-int run_time_manager_tests() {
+TEST_CASE(time_manager_allocation) {
     // 持ち時間 + 加算: 残り 60 秒を 20 手で割り、加算 1 秒を足す。上限は目標の 3 倍。
     {
         ClockInput clock;
         clock.remaining_ms = 60000;
         clock.increment_ms = 1000;
         const auto allocation = allocate_time(clock, TimeSettings{});
-        CHECK(allocation.soft_ms == 3000);
-        CHECK(allocation.hard_ms == 9000);
+        CHECK_EQ(allocation.soft_ms, 3000);
+        CHECK_EQ(allocation.hard_ms, 9000);
         CHECK(allocation.adaptive);
         CHECK(!allocation.byoyomi_only);
     }
@@ -45,8 +45,8 @@ int run_time_manager_tests() {
         const auto allocation = allocate_time(clock, TimeSettings{});
         CHECK(allocation.byoyomi_only);
         CHECK(!allocation.adaptive);
-        CHECK(allocation.soft_ms == 2960);
-        CHECK(allocation.hard_ms == 2960);
+        CHECK_EQ(allocation.soft_ms, 2960);
+        CHECK_EQ(allocation.hard_ms, 2960);
     }
     // movestogo、SlowMover、NetworkDelay を反映する。
     {
@@ -57,14 +57,14 @@ int run_time_manager_tests() {
         settings.slow_mover = 150;
         settings.network_delay_ms = 100;
         const auto allocation = allocate_time(clock, settings);
-        CHECK(allocation.soft_ms == 22400);
-        CHECK(allocation.hard_ms == 67200);
+        CHECK_EQ(allocation.soft_ms, 22400);
+        CHECK_EQ(allocation.hard_ms, 67200);
     }
     // 残り時間 0・秒読みなしでも 1ms は探索し、上限は残り時間を超えない。
     {
         const auto allocation = allocate_time(ClockInput{}, TimeSettings{});
-        CHECK(allocation.soft_ms == 1);
-        CHECK(allocation.hard_ms == 1);
+        CHECK_EQ(allocation.soft_ms, 1);
+        CHECK_EQ(allocation.hard_ms, 1);
     }
     // 最低思考時間は目標を押し上げるが、上限（残り時間）は超えない。
     {
@@ -73,7 +73,7 @@ int run_time_manager_tests() {
         TimeSettings settings;
         settings.minimum_thinking_time_ms = 5000;
         const auto allocation = allocate_time(clock, settings);
-        CHECK(allocation.soft_ms == 1000);
+        CHECK_EQ(allocation.soft_ms, 1000);
         CHECK(allocation.hard_ms <= 1000);
     }
 
@@ -81,7 +81,7 @@ int run_time_manager_tests() {
     {
         SearchOptions movetime;
         movetime.time_limit_ms = 300;
-        CHECK(started(movetime, 0).hard_limit_ms() == 300);
+        CHECK_EQ(started(movetime, 0).hard_limit_ms(), 300);
         CHECK(!started(movetime, 0).hard_limit_reached());
         CHECK(started(movetime, 400).hard_limit_reached());
         movetime.infinite = true;
@@ -127,9 +127,8 @@ int run_time_manager_tests() {
         iteration.depth = 8;
         iteration.single_legal_move = true;
         const TimeManager manager = started(options, 1000);
-        CHECK(manager.thinking_ms() == 0);
+        CHECK_EQ(manager.thinking_ms(), 0);
         CHECK(!manager.should_stop_after_iteration(iteration));
         CHECK(!manager.hard_limit_reached());
     }
-    return 0;
 }

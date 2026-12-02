@@ -23,14 +23,23 @@ find_package(Threads REQUIRED)
 # 詰み探索ライブラリ。GUI（ShogiBoardQ など）が詰み探索だけを組み込むための単位で、
 # 詰み探索が依存する局面実装（position.cpp）も含む。名前は組み込み側から見た役割を表す。
 add_library(shidare_tsume STATIC src/position.cpp src/tsume.cpp)
-target_include_directories(shidare_tsume SYSTEM PUBLIC src)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    target_include_directories(shidare_tsume PUBLIC src)
+else()
+    # 組み込み側の警告設定で Shidare のヘッダーが警告されないよう、system ヘッダーとして見せる。
+    target_include_directories(shidare_tsume SYSTEM PUBLIC src)
+endif()
 target_link_libraries(shidare_tsume PUBLIC Threads::Threads)
-set_target_properties(shidare_tsume PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 # 通常探索と評価を本体・単体テストで共有し、同じソースの二重コンパイルを避ける。
-add_library(shidare_search STATIC src/search.cpp src/time_manager.cpp src/evaluation.cpp src/nnue.cpp)
+add_library(shidare_search STATIC
+    src/search.cpp src/search_root.cpp src/search_worker.cpp src/search_eval.cpp
+    src/time_manager.cpp src/evaluation.cpp src/nnue.cpp)
 target_link_libraries(shidare_search PUBLIC shidare_tsume)
-set_target_properties(shidare_search PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
+# USI の字句・position コマンド・終局理由の表記。本体と対局審判（match_referee）で共有する。
+add_library(shidare_usi STATIC src/usi_protocol.cpp)
+target_link_libraries(shidare_usi PUBLIC shidare_tsume)
 
 add_executable(shidare
     src/main.cpp
@@ -40,12 +49,8 @@ add_executable(shidare
     src/usi_diagnostics.cpp
     src/usi_engine.cpp
     src/usi_options.cpp
-    src/usi_protocol.cpp
 )
-
-target_include_directories(shidare PRIVATE src)
-target_link_libraries(shidare PRIVATE shidare_search)
-set_target_properties(shidare PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(shidare PRIVATE shidare_search shidare_usi)
 
 # 実行ファイル・説明書・ライセンスの配置。定跡同梱物は出典確認付きのpackage_release.pyで作成する。
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -67,25 +72,19 @@ else()
 endif()
 option(SHIDARE_BUILD_TESTS "Shidare の単体テストをビルドする" ${SHIDARE_BUILD_TESTS_DEFAULT})
 
-set(SHIDARE_TARGETS shidare shidare_tsume shidare_search)
+set(SHIDARE_TARGETS shidare shidare_tsume shidare_search shidare_usi)
 option(SHIDARE_BUILD_BOOK_TOOLS "Build opening-book validation and match tools" ${SHIDARE_BUILD_TESTS_DEFAULT})
 if(SHIDARE_BUILD_BOOK_TOOLS)
     add_executable(shidare_book_positions tools/native/book_positions.cpp)
     target_link_libraries(shidare_book_positions PRIVATE shidare_tsume)
-    set_target_properties(shidare_book_positions PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    list(APPEND SHIDARE_TARGETS shidare_book_positions)
     add_executable(shidare_match_referee tools/native/match_referee.cpp)
-    target_link_libraries(shidare_match_referee PRIVATE shidare_tsume)
-    set_target_properties(shidare_match_referee PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    list(APPEND SHIDARE_TARGETS shidare_match_referee)
+    target_link_libraries(shidare_match_referee PRIVATE shidare_usi)
     add_executable(shidare_datagen tools/native/datagen.cpp)
     target_link_libraries(shidare_datagen PRIVATE shidare_search)
-    set_target_properties(shidare_datagen PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    list(APPEND SHIDARE_TARGETS shidare_datagen)
+    list(APPEND SHIDARE_TARGETS shidare_book_positions shidare_match_referee shidare_datagen)
     if(UNIX)
         add_library(shidare_sdata SHARED tools/native/sdata_loader.cpp)
         target_include_directories(shidare_sdata PRIVATE src)
-        set_target_properties(shidare_sdata PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
         list(APPEND SHIDARE_TARGETS shidare_sdata)
     endif()
 endif()
@@ -106,6 +105,7 @@ if(SHIDARE_BUILD_TESTS)
     enable_testing()
     add_executable(shidare_tests
         tests/test_main.cpp
+        tests/test_fixtures.cpp
         tests/test_position.cpp
         tests/test_tsume.cpp
         tests/test_parallel.cpp
@@ -113,62 +113,45 @@ if(SHIDARE_BUILD_TESTS)
         tests/test_transposition.cpp
         tests/test_evaluation.cpp
         tests/test_evaluation_weights.cpp
+        tests/test_nnue.cpp
         tests/test_time_manager.cpp
     )
     target_link_libraries(shidare_tests PRIVATE shidare_search)
-    set_target_properties(shidare_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_test(NAME shidare_tests COMMAND shidare_tests)
+    list(APPEND SHIDARE_TARGETS shidare_tests)
+
     if(SHIDARE_BUILD_BOOK_TOOLS)
         find_package(Python3 COMPONENTS Interpreter QUIET)
-        if(Python3_Interpreter_FOUND)
-            add_test(NAME shidare_book_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_book.py
-                --engine $<TARGET_FILE:shidare>
-                --validator $<TARGET_FILE:shidare_book_positions>)
-            add_test(NAME shidare_match_book_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_match_book.py
-                --engine $<TARGET_FILE:shidare>
-                --referee $<TARGET_FILE:shidare_match_referee>)
-            add_test(NAME shidare_diagnose_book_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diagnose_book.py)
-            add_test(NAME shidare_nnue_training_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nnue_training.py --engine $<TARGET_FILE:shidare>)
-            add_test(NAME shidare_strength_tools_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strength_tools.py
-                --engine $<TARGET_FILE:shidare> --referee $<TARGET_FILE:shidare_match_referee>)
-            add_test(NAME shidare_loss_analysis_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_loss_analysis.py)
-            add_test(NAME shidare_ablation_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ablate_search.py)
-            add_test(NAME shidare_leaf_teacher_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_leaf_teacher.py
-                --engine $<TARGET_FILE:shidare> --referee $<TARGET_FILE:shidare_match_referee>)
-            execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
-                RESULT_VARIABLE SHIDARE_HAVE_TUNING_PYTHON OUTPUT_QUIET ERROR_QUIET)
-            if(SHIDARE_HAVE_TUNING_PYTHON EQUAL 0)
-                add_test(NAME shidare_evaluation_tuning_tests COMMAND ${Python3_EXECUTABLE} -B
-                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tune_evaluation.py)
-            endif()
-            add_test(NAME shidare_match_search_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_match_search.py
-                --engine $<TARGET_FILE:shidare>
-                --referee $<TARGET_FILE:shidare_match_referee>)
-            add_test(NAME shidare_usi_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_engine.py $<TARGET_FILE:shidare>)
-            add_test(NAME shidare_search_regressions COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search_regressions.py
-                --engine $<TARGET_FILE:shidare>
-                --referee $<TARGET_FILE:shidare_match_referee>)
-            add_test(NAME shidare_compare_books_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_compare_books.py
-                --engine $<TARGET_FILE:shidare>
-                --referee $<TARGET_FILE:shidare_match_referee>)
-            add_test(NAME shidare_package_release_tests COMMAND ${Python3_EXECUTABLE} -B
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package_release.py
-                --engine $<TARGET_FILE:shidare>)
+    endif()
+    if(SHIDARE_BUILD_BOOK_TOOLS AND Python3_Interpreter_FOUND)
+        # tests/ の Python テストを登録する。残りの引数はスクリプトにそのまま渡す。
+        function(shidare_add_python_test name script)
+            add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/${script} ${ARGN})
+        endfunction()
+        set(ENGINE --engine $<TARGET_FILE:shidare>)
+        set(REFEREE --referee $<TARGET_FILE:shidare_match_referee>)
+
+        shidare_add_python_test(shidare_book_tests test_book.py
+            ${ENGINE} --validator $<TARGET_FILE:shidare_book_positions>)
+        shidare_add_python_test(shidare_match_book_tests test_match_book.py ${ENGINE} ${REFEREE})
+        shidare_add_python_test(shidare_diagnose_book_tests test_diagnose_book.py)
+        shidare_add_python_test(shidare_nnue_training_tests test_nnue_training.py ${ENGINE})
+        shidare_add_python_test(shidare_strength_tools_tests test_strength_tools.py ${ENGINE} ${REFEREE})
+        shidare_add_python_test(shidare_loss_analysis_tests test_loss_analysis.py)
+        shidare_add_python_test(shidare_ablation_tests test_ablate_search.py)
+        shidare_add_python_test(shidare_leaf_teacher_tests test_leaf_teacher.py ${ENGINE} ${REFEREE})
+        shidare_add_python_test(shidare_match_search_tests test_match_search.py ${ENGINE} ${REFEREE})
+        shidare_add_python_test(shidare_usi_tests test_engine.py $<TARGET_FILE:shidare>)
+        shidare_add_python_test(shidare_search_regressions test_search_regressions.py ${ENGINE} ${REFEREE})
+        shidare_add_python_test(shidare_compare_books_tests test_compare_books.py ${ENGINE} ${REFEREE})
+        shidare_add_python_test(shidare_package_release_tests test_package_release.py ${ENGINE})
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
+            RESULT_VARIABLE SHIDARE_HAVE_TUNING_PYTHON OUTPUT_QUIET ERROR_QUIET)
+        if(SHIDARE_HAVE_TUNING_PYTHON EQUAL 0)
+            shidare_add_python_test(shidare_evaluation_tuning_tests test_tune_evaluation.py)
         endif()
     endif()
-    list(APPEND SHIDARE_TARGETS shidare_tests)
 endif()
 
 set(SHIDARE_ARCH "portable" CACHE STRING
@@ -178,6 +161,8 @@ set_property(CACHE SHIDARE_ARCH PROPERTY STRINGS portable avx2 native)
 # Clang の -Wconversion は -Wsign-conversion を含む（GCC は含まない）。
 # 盤面や表を int で添字付けする設計なので、符号変換の警告は GCC と同じく無効にする。
 foreach(target IN LISTS SHIDARE_TARGETS)
+    # 組み込み側が Qt の自動生成を全体で有効にしていても、Shidare の対象には使わない。
+    set_target_properties(${target} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /utf-8)
         if(SHIDARE_ARCH STREQUAL "avx2" OR SHIDARE_ARCH STREQUAL "native")

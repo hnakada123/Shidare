@@ -29,9 +29,13 @@ std::uint64_t parse_uint64(const std::string& token, std::uint64_t fallback = 0)
 bool parse_bool_option(const std::string& token, bool fallback = false);
 std::optional<EnteringKingRule> parse_entering_king_rule(const std::string& token);
 
-// tokens[index] 以降の "startpos|sfen ... [moves ...]" を next に読み込む。
+struct PositionLoadOptions {
+    bool tsume = false;                  // 詰将棋の局面として読む（攻め方の玉がない局面も受け付ける）
+    bool reject_after_terminal = false;  // 終局した局面に続く手を不正とする
+};
+// tokens[index] 以降の "startpos|sfen ... [moves ...]" を next に読み込む。規則は next のものを使う。
 bool load_position_from_tokens(const std::vector<std::string>& tokens, std::size_t index, Position& next,
-                               bool tsume = false);
+                               const PositionLoadOptions& options = {});
 // "position ..." の 1 行を next に読み込む。
 bool load_position_from_command(const std::string& line, Position& next);
 

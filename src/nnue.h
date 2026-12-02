@@ -157,4 +157,30 @@ private:
     std::array<const std::int8_t*, kNnueV3Buckets> v3_fc1_ptr_{};
     std::array<const std::int8_t*, kNnueV3Buckets> v3_fc2_ptr_{};
 };
+
+// 探索の手順（ply ごと）に沿って accumulator を更新する作業領域。
+// v1/v2（着手ごとに差分更新）と v3/v4（評価時まで更新を遅延）の違いをここに閉じ込め、
+// 探索側は形式を知らずに push_move / push_null / evaluate を呼ぶ。
+class NnueStack {
+public:
+    // 次の探索で使うモデル。作業領域は初回だけ確保し、モデルを外しても容量は保つ。
+    void reset(std::shared_ptr<const NnueModel> model);
+    bool active() const { return model_ != nullptr; }
+
+    // ply の accumulator を局面から作り直す。
+    void refresh(const Position& position, int ply);
+    // 根局面 root から move で child（ply 1）へ進む。根の accumulator が古ければ作り直す。
+    void enter_root_child(const Position& root, const Position& child, const Move& move, int captured);
+    // ply の局面から move で child（ply + 1）へ進む。
+    void push_move(const Position& child, const Move& move, int captured, int ply);
+    // ply の局面から null move で ply + 1 へ進む。
+    void push_null(int ply);
+    // ply の局面の評価（手番側から見た値）。
+    int evaluate(const Position& position, int ply);
+
+private:
+    std::shared_ptr<const NnueModel> model_;
+    std::vector<NnueAccumulator> stack_;
+    std::unique_ptr<NnueFinnyCache> finny_;
+};
 }  // namespace shogi

@@ -261,7 +261,7 @@ void UsiEngine::run_tsume_bench(const std::vector<std::string>& tokens) {
         if (entry.moves[0] != '\0') {
             command += std::string(" moves ") + entry.moves;
         }
-        if (!load_position_from_tokens(split_tokens(command), 1, position, true)) {
+        if (!load_position_from_tokens(split_tokens(command), 1, position, {true})) {
             ProtocolOutput{} << "info string bench tsume setup_failed " << entry.name << std::endl;
             continue;
         }

@@ -2,8 +2,8 @@
 // Validate the entire game before returning any opening positions.
 #include "position.h"
 
-#include <algorithm>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +24,13 @@ std::string csa_move(const Position& pos, const Move& move) {
         (move.drop ? "00" : square(move.from)) + square(move.to) + names[static_cast<int>(piece)];
 }
 
+std::optional<Move> parse_csa_move(const Position& pos, const std::string& token) {
+    for (const Move& move : pos.generate_legal_moves()) {
+        if (csa_move(pos, move) == token) return move;
+    }
+    return std::nullopt;
+}
+
 std::string convert(const std::string& line, int max_ply) {
     std::istringstream in(line);
     std::string mode, token;
@@ -41,14 +48,11 @@ std::string convert(const std::string& line, int max_ply) {
     while (in >> token) {
         if (moves.size() >= 2048) return "error\tgame too long";
         if (pos.terminal_status().is_terminal()) return "error\tmove after terminal position";
-        const auto legal = pos.generate_legal_moves();
-        const auto it = std::find_if(legal.begin(), legal.end(), [&](const Move& move) {
-            return (mode == "csa" ? csa_move(pos, move) : pos.move_to_usi(move)) == token;
-        });
-        if (it == legal.end()) return "error\tillegal move at ply " + std::to_string(moves.size() + 1);
+        const auto move = mode == "csa" ? parse_csa_move(pos, token) : pos.parse_usi_move(token);
+        if (!move) return "error\tillegal move at ply " + std::to_string(moves.size() + 1);
         if (static_cast<int>(moves.size()) < max_ply) positions.push_back(pos.to_sfen());
-        moves.push_back(pos.move_to_usi(*it));
-        pos.do_move(*it);
+        moves.push_back(pos.move_to_usi(*move));
+        pos.do_move(*move);
     }
     if (moves.empty()) return "error\tempty game";
     std::string result = "ok\t";

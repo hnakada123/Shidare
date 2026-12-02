@@ -7,9 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,12 +15,11 @@
 #include "position.h"
 #include "parallel.h"
 #include "evaluation.h"
-#include "nnue.h"
-#include "search_histories.h"
 #include "time_manager.h"
-#include "transposition.h"
 
 namespace shogi {
+
+class SharedTranspositionTable;
 
 struct SearchOptions {
     static constexpr int kMinStrength = -15;
@@ -124,10 +121,18 @@ struct EvaluationSamples {
     std::uint64_t eligible_positions = 0;
 };
 
+class SearchWorker;
+
+// 通常探索の入口。設定（評価関数・置換表）と、探索をまたいで再利用するワーカー群を持つ。
+// 1 回の探索の段取りは search.cpp の Search::Run、ノード探索は search_worker.h の SearchWorker にある。
 class Search {
 public:
-    Search() = default;
-    explicit Search(Evaluator evaluator) : evaluator_(std::move(evaluator)) {}
+    Search();
+    explicit Search(Evaluator evaluator);
+    ~Search();
+    Search(const Search&) = delete;
+    Search& operator=(const Search&) = delete;
+
     // 次の探索から使う評価関数。探索中には呼ばない。
     void set_evaluator(Evaluator evaluator) { evaluator_ = std::move(evaluator); }
     const Evaluator& evaluator() const { return evaluator_; }
@@ -136,8 +141,12 @@ public:
     static bool set_hash_size_mb(std::size_t hash_size_mb);
     // 共有置換表を容量そのままで空にする。評価関数や探索設定の変更時に使う。
     static bool clear_hash();
+    // この探索器だけが使う置換表（0 なら共有の置換表に戻す）。
     bool set_private_hash_mb(std::size_t hash_size_mb);
+    // 詰みの評価値なら、詰みまでの手数（負なら詰まされる）。
     static std::optional<int> mate_distance(int score);
+    // 詰み・宣言勝ちなど、局面の評価ではなく勝敗が決まったことを表す評価値か。
+    static bool is_decisive_score(int score);
     void clear_learning();
     QsearchResult qsearch_leaf(const Position& root, const SearchOptions& options,
                               std::atomic_bool& stop, int max_qply = 12);
@@ -151,189 +160,19 @@ public:
                                 const std::function<void(const SearchInfo&)>& on_info);
 
 private:
-    struct Progress {
-        std::atomic_int next_ms{1000};
-        std::mutex mutex;
-        std::function<void(const SearchInfo&)> callback;
-        Position root;
-        int threads = 1;
-        double cpu_start = 0;
-        std::vector<std::string> lines;
-        std::vector<std::string> refutations;
-    };
+    class Run;
 
-    struct RootMove {
-        Move move;
-        int order_score = 0;
-        int score = -kInfinity;
-        ScoreBound bound = ScoreBound::Upper;
-        std::string pv;
-        std::size_t worker_index = 0;
-        std::uint64_t nodes = 0;
-    };
-
-    struct OrderedMove {
-        Move move;
-        int score = 0;
-        int see = 0;
-        int history = 0;
-    };
-
-    std::atomic_bool* stop_ = nullptr;
-    const std::atomic_bool* local_stop_ = nullptr;
-    std::atomic<std::uint64_t>* shared_nodes_ = nullptr;
-    SearchOptions options_{};
-    TimeManager time_;
-    std::uint64_t nodes_ = 0;
-    std::uint8_t tt_generation_ = 0;
-    std::uint64_t tt_key_salt_ = 0;
-    bool aborted_ = false;
-    std::uint64_t pending_nodes_ = 0;
-    std::uint64_t next_time_check_ = 0;
-    int seldepth_ = 0;
-    int iteration_depth_ = 0;
-    std::string current_move_;
-    int current_move_number_ = 0;
-    std::size_t worker_index_ = 0;
-    int current_ply_ = 0;
-    int next_line_ms_ = 0;
-    std::array<Move, kMaxDepth + 1> current_path_{};
-    std::array<bool, kMaxDepth + 1> current_quiet_{};
-    std::array<std::uint64_t, kMaxDepth + 1> pawn_keys_{};
-    std::shared_ptr<Progress> progress_;
-    std::unique_ptr<ParallelTeam> team_;
-    std::vector<std::unique_ptr<Search>> workers_;
-    std::unique_ptr<SharedTranspositionTable> own_tt_;
     SharedTranspositionTable& active_tt() const;
-    const std::atomic_size_t* mate_cutoff_ = nullptr;
-    std::size_t mate_index_ = 0;
-    std::uint64_t mate_probe_node_limit_ = 0;
-    int mate_probe_time_limit_ms_ = 0;
-    std::array<std::array<Move, 2>, kMaxDepth> killer_moves_{};
-    // 探索をまたいで引き継ぐ履歴・補正表（ワーカー間ではコピーで共有する）
-    SearchHistories hist_;
+    // ワーカーを count 個以上用意する（ワーカー 0 は主ワーカーとは別）。
+    void ensure_workers(std::size_t count);
 
-    class MovePicker;
-    std::array<std::vector<Move>, kMaxDepth + 1> move_buffers_;
-    std::array<std::vector<Move>, kMaxDepth + 1> check_buffers_;
-    std::vector<Move> mate3_checks_;
-    std::vector<Move> mate3_evasions_;
-    std::vector<Move> mate3_reply_checks_;
-    std::array<std::vector<OrderedMove>, kMaxDepth + 1> bad_capture_buffers_;
-    std::array<std::vector<Move>, kMaxDepth + 1> tried_quiet_buffers_;
-    std::array<std::vector<std::pair<Move, int>>, kMaxDepth + 1> tried_capture_buffers_;
-    std::array<std::vector<OrderedMove>, kMaxDepth + 1> ordered_buffers_;
-    std::array<int, kMaxDepth + 1> static_evals_{};
-    int smp_completed_depth_ = 0;
-    Move smp_best_move_{};
-    int smp_best_score_ = -kInfinity;
-    std::array<std::atomic_int, kMaxDepth + 1>* smp_depth_counts_ = nullptr;
-    std::size_t smp_worker_count_ = 1;
-    bool repetition_hit_ = false;
-    struct EvalCacheEntry {
-        std::uint64_t key = 0;
-        std::int32_t score = 0;
-        std::uint32_t generation = 0;
-    };
-    static constexpr std::size_t kEvalCacheSize = 16384;
-    mutable std::vector<EvalCacheEntry> eval_cache_;
-    std::uint64_t eval_cache_eval_gen_ = 0;
-    std::uint32_t eval_cache_gen_ = 0;
     Evaluator evaluator_;
-    // 探索開始時に evaluator_ から写す（ホットパスで参照する）。
-    EvaluationWeights eval_weights_{kDefaultEvaluationWeights};
-    bool default_eval_weights_ = true;
-    std::shared_ptr<const NnueModel> nnue_model_;
-    // Allocate only for NNUE; larger models must not enlarge each HCE worker's stack.
-    mutable std::vector<NnueAccumulator> accumulators_;
-    mutable std::unique_ptr<NnueFinnyCache> finny_cache_;
-    struct QsearchTrace {
-        std::array<std::vector<Move>, kMaxDepth + 1> pv;
-        bool horizon_reached = false;
-        int max_qply = 12;
-    };
-    // Allocated only for diagnostics. Ordinary search does not build qsearch PVs.
-    std::unique_ptr<QsearchTrace> qsearch_trace_;
-    struct SampleState {
-        Position root;
-        std::mt19937_64 rng;
-        std::size_t limit = 64;
-        EvaluationSamples result;
-    };
-    std::unique_ptr<SampleState> sample_state_;
-    void sample_qsearch_position(const Position& position, int score, int ply);
-    int negamax(Position& position, int depth, int ply, int alpha, int beta,
-                bool allow_null = true, bool cut_node = false, Move excluded_move = Move{});
-    int quiescence(Position& position, int ply, int alpha, int beta, int qply = 0);
-    bool mate_in_one(Position& position, Move* mating_move = nullptr,
-                     std::vector<Move>* checks_buffer = nullptr);
-    int mate_in_three(Position& position, int ply, Move* mating_move = nullptr);
-    int evaluate(const Position& position) const;
-    int evaluate_at(const Position& position, int ply) const;
-    void update_accumulator(const Position& child, const Move& move, int captured, int ply);
-    bool should_stop();
-    int move_order_score(const Position& position,
-                         const Move& move,
-                         int ply,
-                         const Move& tt_move,
-                         int* see_score = nullptr) const;
-    std::vector<OrderedMove> score_moves(const Position& position,
-                                         const std::vector<Move>& moves,
-                                         int ply,
-                                         const Move& tt_move) const;
-    bool has_non_pawn_material(const Position& position, Color color) const;
-    bool find_forced_mate(const Position& position, int max_ply, std::vector<Move>& pv);
-    bool find_forced_mate_parallel(const Position& position, int max_ply,
-                                  std::vector<Move>& pv, std::size_t worker_count);
-    void run_smp_helper(const Position& root, const std::vector<Move>& legal_moves,
-                        Move initial_best, int max_depth);
-    bool mate_search_attack(Position& position, int remaining_ply, std::vector<Move>* pv);
-    bool mate_search_defense(Position& position, int remaining_ply, std::vector<Move>* pv);
-    void record_killer(int ply, const Move& move);
-    void record_countermove(Color color, const Move& move, int ply);
-    Move countermove_for(Color color, int ply) const;
-    void record_history(Color color, std::uint64_t pawn_key, const Move& move, int bonus, int ply);
-    void record_capture_history(Color color, const Move& move, int captured, int bonus);
-    int capture_history_score(Color color, const Move& move, int captured) const;
-    int continuation_score(Color color, const Move& move, int ply) const;
-    std::size_t continuation_bucket(Color color, int ply, int back) const;
-    std::size_t continuation_index(Color color, const Move& move, int ply, int back) const;
-    std::size_t cont_corr_index(int ply) const;
-    int eval_correction(const Position& position, int ply) const;
-    void update_correction(const Position& position, int ply, int depth, int diff);
-    const std::vector<OrderedMove>& ordered_moves(const Position& position,
-        const std::vector<Move>& moves, int ply, const Move& tt_move);
-    std::vector<OrderedMove>& fill_scored_moves(const Position& position,
-        const std::vector<Move>& moves, int ply, const Move& tt_move);
-    std::vector<OrderedMove>& fill_quiescence_moves(const Position& position,
-        const std::vector<Move>& moves, int ply, const Move& tt_move, bool in_check);
-    int history_score(Color color, std::uint64_t pawn_key, const Move& move) const;
-    void reset_state(const SearchOptions& options,
-                     std::atomic_bool& stop,
-                     std::chrono::steady_clock::time_point start_time,
-                     std::atomic<std::uint64_t>* shared_nodes,
-                     std::uint8_t tt_generation);
-    void count_node();
-    void flush_nodes();
-    std::uint64_t current_nodes() const;
-    int search_root_move(const Position& root, const Move& root_move, int depth, int alpha, int beta);
-    void begin_root_move(const Position& root, const Move& move, std::size_t index);
-    void publish_line(bool idle = false);
-    void record_refutation(const Position& root, const Move& move, int depth, std::size_t index);
-    void emit_info(SearchInfo info, bool details = false);
-    int hashfull_permille() const;
-    std::string format_pv(const Position& root, const std::vector<Move>& moves) const;
-    std::string build_pv(const Position& root, const Move& root_move, int max_length) const;
-    std::uint64_t search_tt_key(const Position& position, bool repeated_in_history = false) const;
-    void store_tt(std::uint64_t key,
-                  int depth,
-                  int ply,
-                  int score,
-                  int alpha,
-                  int beta,
-                  const Move& best_move,
-                  int static_eval = 32767,
-                  bool tt_pv = false);
+    std::unique_ptr<SharedTranspositionTable> own_tt_;
+    // 単一スレッドの探索、Lazy SMP の主スレッド、診断を担う。履歴表は探索をまたいで引き継ぐ。
+    std::unique_ptr<SearchWorker> main_;
+    // 複数スレッド時のワーカー。根の手の分担（MultiPV など）では 0 番から、Lazy SMP では 1 番から使う。
+    std::vector<std::unique_ptr<SearchWorker>> workers_;
+    std::unique_ptr<ParallelTeam> team_;
 };
 
 }  // namespace shogi

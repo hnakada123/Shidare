@@ -228,6 +228,13 @@ struct Move {
     }
 };
 
+inline bool operator==(const Move& lhs, const Move& rhs) {
+    return lhs.from == rhs.from && lhs.to == rhs.to && lhs.piece == rhs.piece &&
+           lhs.promote == rhs.promote && lhs.drop == rhs.drop;
+}
+
+inline bool operator!=(const Move& lhs, const Move& rhs) { return !(lhs == rhs); }
+
 enum class TerminalOutcome : int {
     None = 0,
     Win,

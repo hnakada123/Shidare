@@ -469,18 +469,7 @@ int NnueModel::v3_hand_feature(int king_square, Color perspective, Color owner, 
 }
 
 int NnueModel::v3_bucket(const Position& position) {
-    int hand_total = 0;
-    for (int t = 1; t <= 7; ++t) {
-        const auto pt = static_cast<PieceType>(t);
-        hand_total += position.hand_count(Color::Black, pt) + position.hand_count(Color::White, pt);
-    }
-    Bitboard promoted;
-    for (int t = static_cast<int>(PieceType::ProPawn); t <= static_cast<int>(PieceType::Dragon); ++t) {
-        const auto pt = static_cast<PieceType>(t);
-        promoted |= position.piece_bb(Color::Black, pt);
-        promoted |= position.piece_bb(Color::White, pt);
-    }
-    return nnue_features::v3_bucket_from_material(hand_total, promoted.count());
+    return nnue_features::v3_bucket_of(position);
 }
 
 std::vector<int> NnueModel::active_features(const Position& position, Color perspective) {
@@ -1252,4 +1241,48 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
     const int black_score = static_cast<int>(score / kNnueOutputScale);
     return (position.side_to_move() == Color::Black ? black_score : -black_score) + parameters_.tempo;
 }
+void NnueStack::reset(std::shared_ptr<const NnueModel> model) {
+    model_ = std::move(model);
+    if (!model_) return;
+    if (stack_.empty()) stack_.resize(kMaxDepth + 1);
+    if (model_->is_v3() && !finny_) finny_ = std::make_unique<NnueFinnyCache>();
+}
+
+void NnueStack::refresh(const Position& position, int ply) {
+    model_->refresh(position, stack_[ply], finny_.get());
+}
+
+void NnueStack::enter_root_child(const Position& root, const Position& child, const Move& move, int captured) {
+    if (!model_->is_v3()) {
+        model_->refresh(child, stack_[1]);
+        return;
+    }
+    NnueAccumulator& root_acc = stack_[0];
+    if (!root_acc.v3_computed[0] || !root_acc.v3_computed[1] || root_acc.position_key != root.position_key()) {
+        model_->refresh(root, root_acc, finny_.get());
+    }
+    model_->mark_dirty(child, move, captured, stack_[1]);
+}
+
+void NnueStack::push_move(const Position& child, const Move& move, int captured, int ply) {
+    if (model_->is_v3()) {
+        model_->mark_dirty(child, move, captured, stack_[ply + 1]);
+    } else {
+        model_->update(child, move, captured, stack_[ply], stack_[ply + 1]);
+    }
+}
+
+void NnueStack::push_null(int ply) {
+    if (model_->is_v3()) {
+        model_->mark_null(stack_[ply], stack_[ply + 1]);
+    } else {
+        model_->copy_accumulator(stack_[ply], stack_[ply + 1]);
+    }
+}
+
+int NnueStack::evaluate(const Position& position, int ply) {
+    if (model_->is_v3()) model_->ensure_v3(position, stack_.data(), ply, finny_.get());
+    return model_->evaluate(position, stack_[ply]);
+}
+
 }  // namespace shogi

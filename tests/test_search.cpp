@@ -44,7 +44,7 @@ void test_callback_lifetime(int threads) {
         } catch (const std::runtime_error&) {
             caught = true;
         }
-        CHECK(caught == (exit == Exit::Exception));
+        CHECK_EQ(caught, (exit == Exit::Exception));
         if (exit == Exit::Normal || exit == Exit::Exception) CHECK(*captured > 0);
         // 同期呼び出しが戻った時点で通知先を解放し、探索器との循環参照も残さない。
         captured.reset();
@@ -60,7 +60,7 @@ void test_callback_lifetime(int threads) {
     }
 }
 
-void test_qsearch_diagnostics() {
+TEST_CASE(search_qsearch_diagnostics) {
     Search search;
     SearchOptions options;
     options.node_limit = 100000;
@@ -77,11 +77,11 @@ void test_qsearch_diagnostics() {
         CHECK(!result.pv.empty());
         Position replay = root;
         for (const auto& move : result.pv) CHECK(replay.apply_usi_move(move));
-        CHECK(replay.to_sfen() == result.leaf_sfen);
+        CHECK_EQ(replay.to_sfen(), result.leaf_sfen);
         CHECK(Evaluator{}.evaluate(replay) == result.leaf_score_cp);
         CHECK(result.score_cp == (result.pv.size() % 2 ? -1 : 1) * result.leaf_score_cp);
         CHECK(result.nodes > 0 && result.nodes <= options.node_limit);
-        CHECK(search.qsearch_leaf(root, options, stop, 0).reason == "horizon_limit");
+        CHECK_EQ(search.qsearch_leaf(root, options, stop, 0).reason, "horizon_limit");
     }
     Position root;
     stop = true;
@@ -92,7 +92,7 @@ void test_qsearch_diagnostics() {
     const auto terminal = search.qsearch_leaf(root, options, stop);
     CHECK(terminal.terminal && !terminal.complete && terminal.reason == "terminal");
     CHECK(root.set_sfen("4k4/9/9/9/9/9/9/9/9 b P 1", true));
-    CHECK(search.qsearch_leaf(root, options, stop).reason == "invalid_position");
+    CHECK_EQ(search.qsearch_leaf(root, options, stop).reason, "invalid_position");
     CHECK(search.sample_qsearch_positions(root, options, stop).positions.empty());
     root.set_startpos();
     options.node_limit = 3000;
@@ -102,18 +102,18 @@ void test_qsearch_diagnostics() {
     for (const auto& sample : samples.positions) {
         Position replay = root;
         for (const auto& move : sample.moves) CHECK(replay.apply_usi_move(move));
-        CHECK(replay.to_sfen() == sample.sfen);
+        CHECK_EQ(replay.to_sfen(), sample.sfen);
         CHECK(!replay.is_in_check(replay.side_to_move()));
         CHECK(Evaluator{}.evaluate(replay) == sample.score_cp);
     }
     const auto repeated = search.sample_qsearch_positions(root, options, stop, 8, 42);
-    CHECK(repeated.eligible_positions == samples.eligible_positions);
-    CHECK(repeated.positions.size() == samples.positions.size());
+    CHECK_EQ(repeated.eligible_positions, samples.eligible_positions);
+    CHECK_EQ(repeated.positions.size(), samples.positions.size());
     for (std::size_t i = 0; i < repeated.positions.size(); ++i)
-        CHECK(repeated.positions[i].sfen == samples.positions[i].sfen);
+        CHECK_EQ(repeated.positions[i].sfen, samples.positions[i].sfen);
 }
 
-void test_pruning_option_tt_isolation() {
+TEST_CASE(search_pruning_option_tt_isolation) {
     Position root;
     CHECK(root.apply_usi_move("7g7f"));
     CHECK(root.apply_usi_move("3c3d"));
@@ -133,23 +133,24 @@ void test_pruning_option_tt_isolation() {
         CHECK(Search::set_hash_size_mb(1));
         Search clean;
         const auto fresh = clean.find_best_move(root, changed, stop, [](const SearchInfo&) {});
-        CHECK(cached.score_cp == fresh.score_cp);
-        CHECK(cached.pv == fresh.pv);
-        CHECK(cached.nodes == fresh.nodes);
+        CHECK_EQ(cached.score_cp, fresh.score_cp);
+        CHECK_EQ(cached.pv, fresh.pv);
+        CHECK_EQ(cached.nodes, fresh.nodes);
     }
 }
 
 }  // namespace
 
-int run_search_tests() {
-    test_qsearch_diagnostics();
-    test_pruning_option_tt_isolation();
+TEST_CASE(search_prefer_root_score) {
     // A late-finishing fail-low sibling can tie the alpha established by an
     // exact winner, but it has not proved that it achieves that score.
     CHECK(!prefer_root_score(200, ScoreBound::Upper, 200, ScoreBound::Exact));
     CHECK(prefer_root_score(200, ScoreBound::Exact, 200, ScoreBound::Upper));
     CHECK(prefer_root_score(300, ScoreBound::Lower, 200, ScoreBound::Exact));
     CHECK(prefer_root_score(-100, ScoreBound::Upper, -200, ScoreBound::Upper));
+}
+
+TEST_CASE(search_quiet_mate_beyond_frontier) {
     // The mating gold move is quiet and occurs beyond depth two's frontier.
     // A restricted first move disables the separate root mate precheck.
     for (const int threads : {1, 4}) {
@@ -166,12 +167,15 @@ int run_search_tests() {
         std::atomic_bool stop{false};
         CHECK(Search::set_hash_size_mb(1));
         const auto result = search.find_best_move(mate, options, stop, [](const SearchInfo&) {});
-        CHECK(Search::mate_distance(result.score_cp) == 3);
-        CHECK(result.pv == "R*8g 8h9i 9g9h");
+        CHECK_EQ(Search::mate_distance(result.score_cp), 3);
+        CHECK_EQ(result.pv, "R*8g 8h9i 9g9h");
         const auto repeated = search.find_best_move(mate, options, stop, [](const SearchInfo&) {});
-        CHECK(Search::mate_distance(repeated.score_cp) == 3);
-        CHECK(repeated.pv == "R*8g 8h9i 9g9h");
+        CHECK_EQ(Search::mate_distance(repeated.score_cp), 3);
+        CHECK_EQ(repeated.pv, "R*8g 8h9i 9g9h");
     }
+}
+
+TEST_CASE(search_move_limit_horizon_isolation) {
     // Same board at a different move-limit horizon cannot reuse an exact score.
     {
         Search search;
@@ -191,6 +195,9 @@ int run_search_tests() {
         CHECK(cached.completed_depth == 2 && fresh.completed_depth == 2);
         CHECK(cached.score_cp == 0 && fresh.score_cp == 0);
     }
+}
+
+TEST_CASE(search_root_options_and_callbacks) {
     for (const int threads : {1, 4}) {
         test_callback_lifetime(threads);
         Position root;
@@ -207,7 +214,7 @@ int run_search_tests() {
         const auto result = search.find_best_move(root, options, stop, [&](const SearchInfo& info) {
             reports.push_back(info);
         });
-        CHECK(result.completed_depth == options.max_depth);
+        CHECK_EQ(result.completed_depth, options.max_depth);
         bool lower = false;
         bool upper = false;
         for (const auto& info : reports) {
@@ -250,7 +257,7 @@ int run_search_tests() {
             }
         });
         CHECK(interrupted_depth > 0);
-        CHECK(interrupted.completed_depth == interrupted_depth - 1);
+        CHECK_EQ(interrupted.completed_depth, interrupted_depth - 1);
         stop.store(false);
 
         // 制限した初手の評価を、制限なしの局面全体の確定値として再利用しない。
@@ -261,12 +268,15 @@ int run_search_tests() {
         const auto selected = search.find_best_move(root, restricted, stop, [](const SearchInfo&) {});
         CHECK(selected.has_best_move && root.move_to_usi(selected.best_move) == "9g9f");
         const auto unrestricted = search.find_best_move(root, full_window, stop, [](const SearchInfo&) {});
-        CHECK(unrestricted.score_cp == reference.score_cp);
+        CHECK_EQ(unrestricted.score_cp, reference.score_cp);
         restricted.searchmoves.clear();
         const auto empty = search.find_best_move(root, restricted, stop, [](const SearchInfo&) {});
         CHECK(!empty.has_best_move);
     }
 
+}
+
+TEST_CASE(search_evaluation_revision_isolation) {
     // Evaluation revisions and strength-limit nonces have distinct namespaces.
     // A first limited search after a model change must not read deep normal TT.
     {
@@ -286,11 +296,14 @@ int run_search_tests() {
         const auto cached = search.find_best_move(position, limited, stop, [](const SearchInfo&) {});
         CHECK(Search::set_hash_size_mb(1));
         const auto fresh = search.find_best_move(position, limited, stop, [](const SearchInfo&) {});
-        CHECK(cached.score_cp == fresh.score_cp);
-        CHECK(cached.pv == fresh.pv);
-        CHECK(cached.nodes == fresh.nodes);
+        CHECK_EQ(cached.score_cp, fresh.score_cp);
+        CHECK_EQ(cached.pv, fresh.pv);
+        CHECK_EQ(cached.nodes, fresh.nodes);
     }
 
+}
+
+TEST_CASE(search_strength_limit) {
     // 制限を切ったときは棋力値を無視し、明示的な探索上限は制限中も守る。
     SearchOptions limits;
     limits.strength = SearchOptions::kMinStrength;
@@ -323,10 +336,10 @@ int run_search_tests() {
     const auto fresh = search.find_best_move(root, weak, stop, [](const SearchInfo&) {});
     CHECK(fresh.has_best_move);
     for (const auto& result : {after_strong, repeated}) {
-        CHECK(result.score_cp == fresh.score_cp);
-        CHECK(result.pv == fresh.pv);
-        CHECK(result.completed_depth == fresh.completed_depth);
-        CHECK(result.nodes == fresh.nodes);
+        CHECK_EQ(result.score_cp, fresh.score_cp);
+        CHECK_EQ(result.pv, fresh.pv);
+        CHECK_EQ(result.completed_depth, fresh.completed_depth);
+        CHECK_EQ(result.nodes, fresh.nodes);
     }
     // 制限中の共有置換表からも複数手の合法な読み筋を再構成できる。
     CHECK(fresh.completed_depth >= 2);
@@ -343,7 +356,7 @@ int run_search_tests() {
             CHECK(info.nodes <= 256 + static_cast<std::uint64_t>(threads));
         });
         CHECK(limited.has_best_move);
-        CHECK(limited.completed_depth == 1);
+        CHECK_EQ(limited.completed_depth, 1);
         const auto move = root.move_to_usi(limited.best_move);
         CHECK(move == "7g7f" || move == "2g2f");
 
@@ -361,6 +374,9 @@ int run_search_tests() {
         CHECK(limited_mate.completed_depth <= 1);
     }
 
+}
+
+TEST_CASE(search_qsearch_drop_mate_in_one) {
     // Classic head-gold (Atamakin) drop mate in 1 inside quiescence::mate_in_one():
     // White playing 8i8h allows Black G*5b (defended by Black Pawn on 5c).
     {
@@ -374,7 +390,6 @@ int run_search_tests() {
         std::atomic_bool stop_flag{false};
         const auto res = s.find_best_move(drop_mate, opts, stop_flag, [](const SearchInfo&) {});
         CHECK(res.has_best_move && drop_mate.move_to_usi(res.best_move) == "8i8h");
-        CHECK(Search::mate_distance(res.score_cp) == -2);
+        CHECK_EQ(Search::mate_distance(res.score_cp), -2);
     }
-    return test_support::failure_count();
 }

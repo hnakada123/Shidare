@@ -1,16 +1,20 @@
 #include "sdata.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <random>
+#include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
 namespace {
+
+thread_local std::string last_error;
 
 struct MappedFile {
     int fd = -1;
@@ -38,24 +42,41 @@ struct SdataReader {
 
 extern "C" {
 
+// sdata_open が nullptr を返したときの理由。
+const char* sdata_last_error() {
+    return last_error.c_str();
+}
+
+// 1 つでも開けない・大きさが記録長の倍数でない・値域外の記録を含むファイルがあれば nullptr を返す。
 void* sdata_open(const char** paths, int num_paths, int is_val, int val_percent, std::uint64_t seed) {
+    last_error.clear();
     auto* reader = new SdataReader();
     reader->rng.seed(seed);
+    const auto fail = [&](const char* path, const std::string& reason) -> void* {
+        last_error = std::string(path ? path : "(null)") + ": " + reason;
+        delete reader;
+        return nullptr;
+    };
     std::uint64_t total_est = 0;
     for (int i = 0; i < num_paths; ++i) {
-        if (!paths[i]) continue;
+        if (!paths[i]) return fail(paths[i], "path is null");
         const int fd = open(paths[i], O_RDONLY);
-        if (fd < 0) continue;
+        if (fd < 0) return fail(paths[i], std::string("cannot open: ") + std::strerror(errno));
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(shogi::SdataRecord))) {
+        if (fstat(fd, &st) != 0) {
             close(fd);
-            continue;
+            return fail(paths[i], "cannot stat");
         }
         const std::size_t byte_size = static_cast<std::size_t>(st.st_size);
+        if (byte_size == 0 || byte_size % sizeof(shogi::SdataRecord) != 0) {
+            close(fd);
+            return fail(paths[i], "size " + std::to_string(byte_size) + " is not a positive multiple of " +
+                                      std::to_string(sizeof(shogi::SdataRecord)) + " bytes");
+        }
         void* ptr = mmap(nullptr, byte_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (ptr == MAP_FAILED) {
             close(fd);
-            continue;
+            return fail(paths[i], "mmap failed");
         }
         madvise(ptr, byte_size, MADV_WILLNEED);
         MappedFile mf;
@@ -63,8 +84,13 @@ void* sdata_open(const char** paths, int num_paths, int is_val, int val_percent,
         mf.data = reinterpret_cast<const shogi::SdataRecord*>(ptr);
         mf.byte_size = byte_size;
         mf.count = byte_size / sizeof(shogi::SdataRecord);
-        total_est += mf.count;
         reader->files.push_back(mf);
+        for (std::uint64_t ri = 0; ri < mf.count; ++ri) {
+            if (!shogi::sdata_record_valid(mf.data[ri])) {
+                return fail(paths[i], "record " + std::to_string(ri) + " has out-of-range fields (not .sdata?)");
+            }
+        }
+        total_est += mf.count;
     }
 
     reader->refs.reserve(static_cast<std::size_t>(
@@ -112,7 +138,6 @@ void sdata_shuffle(void* handle, std::uint64_t seed) {
 int sdata_next_batch(void* handle,
                      int batch_size,
                      int mirror_prob_pct,
-                     int include_factorizer,
                      std::int32_t* stm_indices,
                      std::int64_t* stm_offsets,
                      std::int32_t* nstm_indices,
@@ -135,7 +160,6 @@ int sdata_next_batch(void* handle,
     std::int32_t stm_pos = 0;
     std::int32_t nstm_pos = 0;
     std::int32_t tmp_buf[256];
-    const bool inc_fact = (include_factorizer != 0);
 
     for (int i = 0; i < n; ++i) {
         const std::uint64_t ref = reader->refs[reader->cursor++];
@@ -150,7 +174,7 @@ int sdata_next_batch(void* handle,
 
         stm_offsets[i] = stm_pos;
         int cnt = 0;
-        shogi::decode_sdata_perspective(rec, stm, mirror, inc_fact, tmp_buf, cnt);
+        shogi::decode_sdata_perspective(rec, stm, mirror, tmp_buf, cnt);
         if (stm_pos + cnt <= max_indices) {
             std::memcpy(stm_indices + stm_pos, tmp_buf, static_cast<std::size_t>(cnt) * sizeof(std::int32_t));
             stm_pos += cnt;
@@ -158,7 +182,7 @@ int sdata_next_batch(void* handle,
 
         nstm_offsets[i] = nstm_pos;
         cnt = 0;
-        shogi::decode_sdata_perspective(rec, nstm, mirror, inc_fact, tmp_buf, cnt);
+        shogi::decode_sdata_perspective(rec, nstm, mirror, tmp_buf, cnt);
         if (nstm_pos + cnt <= max_indices) {
             std::memcpy(nstm_indices + nstm_pos, tmp_buf, static_cast<std::size_t>(cnt) * sizeof(std::int32_t));
             nstm_pos += cnt;

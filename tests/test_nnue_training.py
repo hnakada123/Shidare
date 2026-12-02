@@ -312,6 +312,21 @@ class TrainingTests(unittest.TestCase):
                 train.reset()
                 self.assertIsNotNone(train.next_batch())
 
+            # 途中で切れたファイルや別形式のファイルは、理由付きで開くこと自体を拒否する。
+            truncated = Path(temp) / 'truncated.sdata'
+            truncated.write_bytes(out.read_bytes()[:-1])
+            other = Path(temp) / 'other.sdata'
+            other.write_bytes(b'\xff' * 112)
+            for bad, reason in ((truncated, 'multiple of 112'), (other, 'out-of-range')):
+                with self.assertRaisesRegex(sdata.SdataError, reason):
+                    sdata.SdataReader(lib, [out, bad], 16, False, 20, 0, 1)
+            appended = subprocess.run([
+                str(datagen), '--output', str(truncated), '--append', '--positions', '8',
+                '--threads', '1', '--nodes', '200', '--depth', '4', '--seed', '5',
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            self.assertNotEqual(appended.returncode, 0)
+            self.assertIn('not a multiple of 112', appended.stderr)
+
 
 def v3_features(position, perspective):
     """HalfKA_hm の有効特徴量（src/nnue_features.h と同じ定義）。perspective は 0=先手, 1=後手。"""

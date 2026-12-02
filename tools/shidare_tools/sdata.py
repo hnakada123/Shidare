@@ -37,13 +37,19 @@ def load_library(path=None):
     lib.sdata_reset.restype = None
     lib.sdata_shuffle.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
     lib.sdata_shuffle.restype = None
-    # handle, batch_size, mirror_prob_pct, include_factorizer, stm_idx, stm_off, nstm_idx, nstm_off,
+    lib.sdata_last_error.argtypes = []
+    lib.sdata_last_error.restype = ctypes.c_char_p
+    # handle, batch_size, mirror_prob_pct, stm_idx, stm_off, nstm_idx, nstm_off,
     # max_indices, out_stm_len, out_nstm_len, buckets, scores, wdls
-    lib.sdata_next_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    lib.sdata_next_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                      _i32p, _i64p, _i32p, _i64p, ctypes.c_int32, _i32p, _i32p,
                                      _i64p, _f32p, _f32p]
     lib.sdata_next_batch.restype = ctypes.c_int
     return lib
+
+
+class SdataError(ValueError):
+    """ローダーが .sdata を開けなかった（開けない、112 バイトの倍数でない、値域外の記録がある）。"""
 
 
 class SdataReader:
@@ -54,6 +60,8 @@ class SdataReader:
         encoded = [str(path).encode('utf-8') for path in paths]
         self.handle = lib.sdata_open((ctypes.c_char_p * len(encoded))(*encoded), len(encoded),
                                      int(validation), val_percent, seed)
+        if not self.handle:
+            raise SdataError(lib.sdata_last_error().decode('utf-8', 'replace'))
         self.count = int(lib.sdata_count(self.handle))
         self.batch_size = batch_size
         self.mirror_prob_pct = mirror_prob_pct
@@ -87,7 +95,7 @@ class SdataReader:
         wdls = np.empty(self.batch_size, dtype=np.float32)
         stm_len, nstm_len = ctypes.c_int32(0), ctypes.c_int32(0)
         n = self.lib.sdata_next_batch(
-            self.handle, self.batch_size, self.mirror_prob_pct, 0,  # include_factorizer: 未使用（常に 0）
+            self.handle, self.batch_size, self.mirror_prob_pct,
             stm_idx.ctypes.data_as(_i32p), stm_off.ctypes.data_as(_i64p),
             nstm_idx.ctypes.data_as(_i32p), nstm_off.ctypes.data_as(_i64p), self.max_indices,
             ctypes.byref(stm_len), ctypes.byref(nstm_len),

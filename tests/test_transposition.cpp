@@ -4,18 +4,18 @@
 #include <thread>
 #include <vector>
 
-int run_transposition_tests() {
+TEST_CASE(transposition_table) {
     shogi::SharedTranspositionTable table;
     CHECK(table.resize_mb(1));
     // Histories that transpose share only the ordering hint, never a bound.
     shogi::Position a, b;
     for (const auto* move : {"7g7f", "3c3d", "2g2f", "8c8d"}) CHECK(a.apply_usi_move(move));
     for (const auto* move : {"2g2f", "8c8d", "7g7f", "3c3d"}) CHECK(b.apply_usi_move(move));
-    CHECK(a.position_key() == b.position_key());
+    CHECK_EQ(a.position_key(), b.position_key());
     CHECK(a.transposition_key() != b.transposition_key());
     const auto move = a.generate_legal_moves().front();
     table.store_move(a.position_key(), move, 4, 1);
-    CHECK(b.move_to_usi(table.probe_move(b.position_key())) == a.move_to_usi(move));
+    CHECK_EQ(b.move_to_usi(table.probe_move(b.position_key())), a.move_to_usi(move));
     shogi::TTEntry absent;
     CHECK(!table.probe(a.position_key(), absent));
     CHECK(!table.probe(b.transposition_key(), absent));
@@ -77,6 +77,5 @@ int run_transposition_tests() {
     start.store(true, std::memory_order_release);
     for (auto& worker : workers) worker.join();
     CHECK(hits.load() > 0);
-    CHECK(mismatches.load() == 0);
-    return test_support::failure_count();
+    CHECK_EQ(mismatches.load(), 0);
 }

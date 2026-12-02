@@ -71,7 +71,7 @@ std::optional<EnteringKingRule> parse_entering_king_rule(const std::string& toke
 
 bool load_position_from_tokens(const std::vector<std::string>& tokens,
                                std::size_t index,
-                               Position& next, bool tsume) {
+                               Position& next, const PositionLoadOptions& options) {
     if (tokens.size() <= index) {
         return false;
     }
@@ -86,7 +86,7 @@ bool load_position_from_tokens(const std::vector<std::string>& tokens,
         const std::string sfen =
             tokens[index + 1] + " " + tokens[index + 2] + " " + tokens[index + 3] + " " +
             tokens[index + 4];
-        if (!next.set_sfen(sfen, tsume)) {
+        if (!next.set_sfen(sfen, options.tsume)) {
             return false;
         }
         index += 5;
@@ -98,9 +98,8 @@ bool load_position_from_tokens(const std::vector<std::string>& tokens,
         if (tokens[index] != "moves") return false;
         ++index;
         for (; index < tokens.size(); ++index) {
-            if (!next.apply_usi_move(tokens[index])) {
-                return false;
-            }
+            if (options.reject_after_terminal && next.terminal_status().is_terminal()) return false;
+            if (!next.apply_usi_move(tokens[index])) return false;
         }
     }
 

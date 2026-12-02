@@ -578,12 +578,12 @@ bool UsiEngine::set_position(const std::string& line) {
 
     Position next;
     apply_position_rules(next);
-    const bool valid = load_position_from_tokens(tokens, 1, next, tsume_mode_);
+    const bool valid = load_position_from_tokens(tokens, 1, next, {tsume_mode_});
     if (!valid) {
         // 標準 go mate は専用オプションなしで攻方玉のない局面を受け取れる。
         next = Position{};
         apply_position_rules(next);
-        if (!load_position_from_tokens(tokens, 1, next, true)) return false;
+        if (!load_position_from_tokens(tokens, 1, next, {true})) return false;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

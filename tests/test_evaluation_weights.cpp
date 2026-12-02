@@ -1,5 +1,6 @@
 #include "evaluation.h"
 #include "position.h"
+#include "test_fixtures.h"
 #include "test_support.h"
 
 #include <cmath>
@@ -13,7 +14,7 @@
 
 using namespace shogi;
 
-int run_evaluation_weights_tests() {
+TEST_CASE(evaluation_weights) {
     Evaluator evaluator;
     Position position;
     std::mt19937 random(714);
@@ -34,10 +35,10 @@ int run_evaluation_weights_tests() {
     CHECK(evaluator.set_weights(weights, &error));
     CHECK(error.empty());
     CHECK(evaluator.id() != id);
-    CHECK(evaluator.evaluate_handcrafted(position) == 24);
-    CHECK(evaluator.evaluate(position) == 24);
+    CHECK_EQ(evaluator.evaluate_handcrafted(position), 24);
+    CHECK_EQ(evaluator.evaluate(position), 24);
     // 他の Evaluator と既定の手作り評価には影響しない。
-    CHECK(evaluate_handcrafted_position(position) == 12);
+    CHECK_EQ(evaluate_handcrafted_position(position), 12);
     CHECK(Evaluator{}.evaluate(position) == 12);
     const auto valid_id = evaluator.id();
     for (double invalid : {-1.0, 4.01, std::numeric_limits<double>::quiet_NaN(),
@@ -46,11 +47,11 @@ int run_evaluation_weights_tests() {
         bad[0] = invalid;
         CHECK(!evaluator.set_weights(bad, &error));
         CHECK(!error.empty());
-        CHECK(evaluator.weights() == weights);
-        CHECK(evaluator.id() == valid_id);
+        CHECK_EQ(evaluator.weights(), weights);
+        CHECK_EQ(evaluator.id(), valid_id);
     }
-    const auto path = std::filesystem::temp_directory_path() /
-        ("shidare-hce-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const test_fixtures::TempPath temp(".hce");
+    const auto& path = temp.path();
     std::ostringstream contents;
     contents << "SHIDARE_HCE 1\n";
     for (std::size_t i = 0; i < weights.size(); ++i)
@@ -59,7 +60,7 @@ int run_evaluation_weights_tests() {
     write(contents.str());
     Evaluator loaded;
     CHECK(loaded.load_weights(path.string(), error));
-    CHECK(loaded.weights() == weights);
+    CHECK_EQ(loaded.weights(), weights);
     const auto loaded_id = loaded.id();
     CHECK(loaded_id != 0);
     for (const auto& invalid : {std::string("SHIDARE_HCE 2\n"), std::string("SHIDARE_HCE 1\nmaterial nan\n"),
@@ -67,14 +68,13 @@ int run_evaluation_weights_tests() {
         write(invalid);
         CHECK(!loaded.load_weights(path.string(), error));
         CHECK(!error.empty());
-        CHECK(loaded.weights() == weights);
-        CHECK(loaded.id() == loaded_id);
+        CHECK_EQ(loaded.weights(), weights);
+        CHECK_EQ(loaded.id(), loaded_id);
     }
     std::filesystem::remove(path);
     CHECK(!loaded.load_weights(path.string(), error));
-    CHECK(loaded.id() == loaded_id);
+    CHECK_EQ(loaded.id(), loaded_id);
     loaded.reset_weights();
     CHECK(loaded.default_weights());
     CHECK(loaded.id() != loaded_id);
-    return test_support::failure_count();
 }

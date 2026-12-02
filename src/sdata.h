@@ -24,7 +24,7 @@ struct SdataRecord {
     std::uint8_t piece_count = 0;    // number of board pieces (<= 40)
     std::uint8_t stm = 0;            // 0=Black, 1=White
     std::uint8_t wdl = 1;            // 0=loss, 1=draw, 2=win (STM perspective)
-    std::uint8_t bucket = 0;         // nnue_features::v3_bucket_from_material in 0..7
+    std::uint8_t bucket = 0;         // nnue_features::v3_bucket_of in 0..7
     std::int16_t score_cp = 0;       // Search evaluation (STM perspective)
     std::uint16_t ply = 0;           // Game ply
     std::uint64_t game_id = 0;       // Unique game ID for leakage-free train/val split
@@ -32,6 +32,17 @@ struct SdataRecord {
 
 static_assert(sizeof(SdataRecord) == 112, "SdataRecord must be exactly 112 bytes");
 
+// ファイルにはヘッダーがない（--append や連結で記録を足せるようにするため）。
+// 代わりに読み込み側で各記録の欄が値域内かを確かめ、別形式や壊れたファイルを弾く。
+inline bool sdata_record_valid(const SdataRecord& rec) {
+    if (rec.piece_count > 40 || rec.stm > 1 || rec.wdl > 2 || rec.bucket > 7) return false;
+    for (const int king : rec.king_sq) {
+        if (king < -1 || king >= kSquareCount) return false;
+    }
+    return true;
+}
+
+// 記録した駒から位相バケットを数え直す（v3_bucket_of と同じ定義。bucket 欄のない古い記録にも使える）。
 inline int sdata_v3_bucket(const SdataRecord& rec) {
     int hand_total = 0;
     for (int c = 0; c < 2; ++c) {
@@ -47,10 +58,10 @@ inline int sdata_v3_bucket(const SdataRecord& rec) {
     return nnue_features::v3_bucket_from_material(hand_total, promoted);
 }
 
+// perspective から見た v3 特徴量の番号を out に書き、個数を count に返す（最大 38 + 40 個）。
 inline void decode_sdata_perspective(const SdataRecord& rec,
                                      Color perspective,
                                      bool mirror_board,
-                                     bool include_factorizer,
                                      std::int32_t* out,
                                      int& count) {
     count = 0;
@@ -66,12 +77,7 @@ inline void decode_sdata_perspective(const SdataRecord& rec,
         if (mirror_board) sq = nnue_features::mirror_square(sq);
         const int piece = code <= 14 ? code : -(code - 14);
         const int f = nnue_features::v3_board_feature(king, perspective, piece, sq);
-        if (f >= 0) {
-            out[count++] = f;
-            if (include_factorizer) {
-                out[count++] = kNnueV3FeatureCount + (f % kNnueV3FeaturesPerKing);
-            }
-        }
+        if (f >= 0) out[count++] = f;
     }
     for (int c = 0; c < 2; ++c) {
         const Color owner = static_cast<Color>(c);
@@ -80,12 +86,7 @@ inline void decode_sdata_perspective(const SdataRecord& rec,
             const auto pt = static_cast<PieceType>(t + 1);
             for (int slot = 0; slot < cnt; ++slot) {
                 const int f = nnue_features::v3_hand_feature(king, perspective, owner, pt, slot);
-                if (f >= 0) {
-                    out[count++] = f;
-                    if (include_factorizer) {
-                        out[count++] = kNnueV3FeatureCount + (f % kNnueV3FeaturesPerKing);
-                    }
-                }
+                if (f >= 0) out[count++] = f;
             }
         }
     }

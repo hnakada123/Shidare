@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <thread>
 
-int run_parallel_tests() {
+TEST_CASE(parallel_team) {
     shogi::ParallelTeam team(4);
     std::atomic_int entered{0};
     std::array<bool, 4> ran{};
@@ -55,6 +55,5 @@ int run_parallel_tests() {
     int single = 0;
     team.run(0, [&](std::size_t, std::size_t) { ++single; });
     team.run(1, [&](std::size_t, std::size_t) { ++single; });
-    CHECK(single == 1);
-    return test_support::failure_count();
+    CHECK_EQ(single, 1);
 }

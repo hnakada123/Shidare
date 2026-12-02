@@ -1,20 +1,29 @@
+// NNUE 学習用の .sdata を自己対局で作る。
+//   教師（Teacher）: 内蔵の探索（既定）か、--usi-teacher で指定した外部 USI エンジン
+//   対局: 開始局面 → ランダムな数手 → 教師の手で終局・判定まで指し、静かな局面を記録する
+//   --convert-jsonl: 外部で作った JSONL の教師データを .sdata に変換して終わる
+
 #include "evaluation.h"
 #include "nnue.h"
 #include "position.h"
 #include "sdata_encode.h"
 #include "search.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -42,7 +51,7 @@ struct DatagenConfig {
     int threads = 8;
     std::uint64_t nodes = 5000;
     int max_depth = 12;
-    int usi_depth = 0;  // If > 0 in --usi-teacher mode, send "go depth D" instead of "go nodes N".
+    int usi_depth = 0;  // > 0 なら --usi-teacher に "go nodes N" ではなく "go depth D" を送る
     std::size_t hash_mb = 4;
     int min_random_plies = 8;
     int max_random_plies = 12;
@@ -60,29 +69,620 @@ struct DatagenConfig {
     std::uint64_t seed = 20260101ULL;
 };
 
-void print_usage(const char* prog) {
-    std::cerr << "Usage: " << prog << " --output PATH [options]\n"
-              << "  --positions N            Target training positions (default 100000)\n"
-              << "  --threads T              Worker threads (default 8)\n"
-              << "  --nodes N                Nodes per search move (default 5000)\n"
-              << "  --depth D                Max search depth for native mode (default 12)\n"
-              << "  --hash-mb M              Private TT size per thread in MB (default 4)\n"
-              << "  --eval-file PATH         NNUE file (v1/v2/v3); HCE if omitted\n"
-              << "  --usi-teacher PATH       Optional external USI engine for Gen 0 bootstrap\n"
-              << "  --usi-option NAME=VALUE  Extra USI option for --usi-teacher (repeatable)\n"
-              << "  --opening-sfens PATH     Optional file with opening SFENs (one per line)\n"
-              << "  --min-random-plies N     Min random opening plies (default 8)\n"
-              << "  --max-random-plies N     Max random opening plies (default 12)\n"
-              << "  --min-record-ply N       Min ply to record positions (default 8)\n"
-              << "  --max-plies N            Max plies per game (default 280)\n"
-              << "  --score-limit C          Max |score_cp| recorded (default 3500)\n"
-              << "  --adjudicate-cp C        Adjudicate win threshold (default 2500)\n"
-              << "  --adjudicate-count K     Consecutive plies for adjudication (default 5)\n"
-              << "  --random-move-prob P     Midgame exploration move probability (default 0.0)\n"
-              << "  --seed S                 RNG seed (default 20260101)\n"
-              << "  --append                 Append to existing output .sdata file\n"
-              << "  --convert-jsonl PATH     Convert JSONL teacher dataset to .sdata and exit\n";
+// ---------------------------------------------------------------------------
+// コマンドライン
+
+struct OptionSpec {
+    const char* name;
+    const char* value;  // 値を取らないフラグなら nullptr
+    const char* help;
+    std::function<bool(DatagenConfig&, const std::string&)> apply;
+};
+
+template <typename T, typename Parse>
+std::function<bool(DatagenConfig&, const std::string&)> set_value(T DatagenConfig::*field, Parse parse) {
+    return [field, parse](DatagenConfig& cfg, const std::string& text) {
+        cfg.*field = parse(text);
+        return true;
+    };
 }
+
+std::function<bool(DatagenConfig&, const std::string&)> set_string(std::string DatagenConfig::*field) {
+    return set_value(field, [](const std::string& text) { return text; });
+}
+
+std::function<bool(DatagenConfig&, const std::string&)> set_int_at_least(int DatagenConfig::*field, int minimum) {
+    return set_value(field, [minimum](const std::string& text) { return std::max(minimum, std::stoi(text)); });
+}
+
+const std::vector<OptionSpec>& option_table() {
+    static const std::vector<OptionSpec> table = {
+        {"--output", "PATH", "Output .sdata file (required)", set_string(&DatagenConfig::output_path)},
+        {"--positions", "N", "Target training positions (default 100000)",
+         set_value(&DatagenConfig::target_positions, [](const std::string& t) { return std::stoull(t); })},
+        {"--threads", "T", "Worker threads (default 8)", set_int_at_least(&DatagenConfig::threads, 1)},
+        {"--nodes", "N", "Nodes per search move (default 5000)",
+         set_value(&DatagenConfig::nodes, [](const std::string& t) { return std::stoull(t); })},
+        {"--depth", "D", "Max search depth for native mode (default 12)",
+         set_int_at_least(&DatagenConfig::max_depth, 1)},
+        {"--hash-mb", "M", "Private TT size per thread in MB (default 4)",
+         set_value(&DatagenConfig::hash_mb,
+                   [](const std::string& t) { return std::max<std::size_t>(1, std::stoull(t)); })},
+        {"--eval-file", "PATH", "NNUE file for native mode; HCE if omitted", set_string(&DatagenConfig::eval_file)},
+        {"--usi-teacher", "PATH", "External USI engine as teacher (POSIX only)",
+         set_string(&DatagenConfig::usi_teacher_path)},
+        {"--usi-option", "NAME=VALUE", "Extra USI option for --usi-teacher (repeatable)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             const auto eq = text.find('=');
+             if (eq == std::string::npos || eq == 0) {
+                 std::cerr << "Invalid --usi-option (expected NAME=VALUE): " << text << "\n";
+                 return false;
+             }
+             cfg.usi_options.emplace_back(text.substr(0, eq), text.substr(eq + 1));
+             return true;
+         }},
+        {"--usi-depth", "D", "Send \"go depth D\" to --usi-teacher instead of \"go nodes N\"",
+         set_int_at_least(&DatagenConfig::usi_depth, 0)},
+        {"--opening-sfens", "PATH", "File with opening SFENs, one per line ('#' comments)",
+         set_string(&DatagenConfig::opening_sfens_path)},
+        {"--min-random-plies", "N", "Min random opening plies (default 8)",
+         set_int_at_least(&DatagenConfig::min_random_plies, 0)},
+        {"--max-random-plies", "N", "Max random opening plies (default 12)",
+         set_int_at_least(&DatagenConfig::max_random_plies, 0)},
+        {"--opening-eval-limit", "C", "Reject openings whose |score| exceeds C (default 1000)",
+         set_int_at_least(&DatagenConfig::opening_eval_limit, 100)},
+        {"--min-record-ply", "N", "Min ply to record positions (default 8)",
+         set_int_at_least(&DatagenConfig::min_record_ply, 0)},
+        {"--max-plies", "N", "Max plies per game (default 280)", set_int_at_least(&DatagenConfig::max_plies, 20)},
+        {"--score-limit", "C", "Max |score_cp| recorded (default 3500)",
+         set_int_at_least(&DatagenConfig::score_limit, 100)},
+        {"--record-prob", "P", "Probability of recording an eligible position (default 1.0)",
+         set_value(&DatagenConfig::record_prob,
+                   [](const std::string& t) { return std::clamp(std::stod(t), 0.01, 1.0); })},
+        {"--adjudicate-cp", "C", "Adjudicate a win at |score| >= C (default 2500)",
+         set_int_at_least(&DatagenConfig::adjudicate_cp, 200)},
+        {"--adjudicate-count", "K", "Consecutive plies for win adjudication (default 5)",
+         set_int_at_least(&DatagenConfig::adjudicate_count, 1)},
+        {"--draw-adjudicate-ply", "N", "Earliest ply for draw adjudication (default 100)",
+         set_int_at_least(&DatagenConfig::draw_adjudicate_ply, 0)},
+        {"--draw-adjudicate-cp", "C", "Adjudicate a draw at |score| <= C (default 15)",
+         set_int_at_least(&DatagenConfig::draw_adjudicate_cp, 0)},
+        {"--draw-adjudicate-count", "K", "Consecutive plies for draw adjudication (default 12)",
+         set_int_at_least(&DatagenConfig::draw_adjudicate_count, 1)},
+        {"--random-move-prob", "P", "Exploration move probability before --min-record-ply (default 0.0)",
+         set_value(&DatagenConfig::random_move_prob, [](const std::string& t) { return std::stod(t); })},
+        {"--seed", "S", "RNG seed (default 20260101)",
+         set_value(&DatagenConfig::seed, [](const std::string& t) { return std::stoull(t); })},
+        {"--append", nullptr, "Append to an existing output .sdata file",
+         [](DatagenConfig& cfg, const std::string&) { return cfg.append = true; }},
+        {"--convert-jsonl", "PATH",
+         "Convert a JSONL teacher dataset to .sdata and exit. Keys: sfen,\n"
+         "score_cp, wdl (1=win, 0.5=draw, 0=loss), optional perspective\n"
+         "(\"black\" or side to move) and source_game",
+         set_string(&DatagenConfig::convert_jsonl_path)},
+    };
+    return table;
+}
+
+void print_usage(const char* prog) {
+    constexpr int kColumn = 25;
+    std::cerr << "Usage: " << prog << " --output PATH [options]\n";
+    for (const auto& option : option_table()) {
+        const std::string head = std::string(option.name) + (option.value ? std::string(" ") + option.value : "");
+        std::cerr << "  " << std::left << std::setw(kColumn) << head << ' ';
+        for (const char c : std::string(option.help)) {
+            std::cerr << c;
+            if (c == '\n') std::cerr << std::string(kColumn + 3, ' ');
+        }
+        std::cerr << "\n";
+    }
+}
+
+// 0: 成功、1: --help、2: 引数の誤り
+int parse_args(int argc, char** argv, DatagenConfig& cfg) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") return 1;
+        const auto& table = option_table();
+        const auto it = std::find_if(table.begin(), table.end(),
+                                     [&](const OptionSpec& option) { return arg == option.name; });
+        if (it == table.end()) {
+            std::cerr << "Unknown option: " << arg << "\n";
+            return 2;
+        }
+        std::string value;
+        if (it->value) {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << arg << "\n";
+                return 2;
+            }
+            value = argv[++i];
+        }
+        try {
+            if (!it->apply(cfg, value)) return 2;
+        } catch (const std::exception&) {
+            std::cerr << "Invalid value for " << arg << ": " << value << "\n";
+            return 2;
+        }
+    }
+    if (cfg.output_path.empty()) return 2;
+    cfg.max_random_plies = std::max(cfg.max_random_plies, cfg.min_random_plies);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 教師
+
+// 教師が 1 局面について返したもの。手がなければ terminal がその理由（不明なら手番側の負け）。
+struct TeacherResult {
+    bool has_move = false;
+    shogi::Move move;
+    int score_cp = 0;          // 手番側から見た値
+    bool exact = false;        // 局面の評価としての値
+    bool decisive = false;     // 詰み・宣言勝ちなど勝敗が決まった値
+    shogi::TerminalStatus terminal;
+};
+
+class Teacher {
+public:
+    virtual ~Teacher() = default;
+    virtual void new_game() = 0;
+    // quick は開始局面の確認に使う浅い探索。position_command は同じ局面の USI の position コマンド。
+    virtual TeacherResult analyze(const shogi::Position& position, const std::string& position_command,
+                                  bool quick) = 0;
+};
+
+class NativeTeacher final : public Teacher {
+public:
+    NativeTeacher(const shogi::Evaluator& evaluator, const DatagenConfig& cfg) : search_(evaluator) {
+        search_.set_private_hash_mb(cfg.hash_mb);
+        play_.threads = 1;
+        play_.node_limit = cfg.nodes;
+        play_.max_depth = cfg.max_depth;
+        quick_.threads = 1;
+        quick_.node_limit = std::min<std::uint64_t>(cfg.nodes, 1500);
+        quick_.max_depth = 5;
+    }
+
+    void new_game() override { search_.clear_learning(); }
+
+    TeacherResult analyze(const shogi::Position& position, const std::string&, bool quick) override {
+        stop_.store(false, std::memory_order_relaxed);
+        const auto found = search_.find_best_move(position, quick ? quick_ : play_, stop_,
+                                                  [](const shogi::SearchInfo&) {});
+        TeacherResult result;
+        result.has_move = found.has_best_move;
+        result.move = found.best_move;
+        result.score_cp = found.score_cp;
+        result.decisive = shogi::Search::is_decisive_score(found.score_cp);
+        result.exact = result.has_move && !result.decisive;
+        result.terminal = found.terminal;
+        return result;
+    }
+
+private:
+    shogi::Search search_;
+    shogi::SearchOptions play_;
+    shogi::SearchOptions quick_;
+    std::atomic_bool stop_{false};
+};
+
+#if !defined(_WIN32)
+// 子プロセスとして動かす USI エンジン。
+class UsiTeacher final : public Teacher {
+public:
+    explicit UsiTeacher(const DatagenConfig& cfg) : cfg_(cfg) {}
+    ~UsiTeacher() override { close_process(); }
+    UsiTeacher(const UsiTeacher&) = delete;
+    UsiTeacher& operator=(const UsiTeacher&) = delete;
+
+    bool start() {
+        int in_pipe[2]{-1, -1};
+        int out_pipe[2]{-1, -1};
+        if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) return false;
+        const pid_t pid = fork();
+        if (pid < 0) return false;
+        if (pid == 0) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            execl(cfg_.usi_teacher_path.c_str(), cfg_.usi_teacher_path.c_str(), nullptr);
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        pid_ = pid;
+        to_child_ = fdopen(in_pipe[1], "w");
+        from_child_ = fdopen(out_pipe[0], "r");
+        if (!to_child_ || !from_child_) return false;
+
+        send("usi");
+        std::string line;
+        bool has_usi_hash = false;
+        bool has_hash = false;
+        bool has_book_file = false;
+        bool has_own_book = false;
+        while (read_line(line)) {
+            if (line.find("option name USI_Hash ") == 0) has_usi_hash = true;
+            if (line.find("option name Hash ") == 0) has_hash = true;
+            if (line.find("option name BookFile ") == 0) has_book_file = true;
+            if (line.find("option name USI_OwnBook ") == 0) has_own_book = true;
+            if (line == "usiok") break;
+        }
+        send("setoption name Threads value 1");
+        if (has_hash) send("setoption name Hash value " + std::to_string(cfg_.hash_mb));
+        else if (has_usi_hash) send("setoption name USI_Hash value " + std::to_string(cfg_.hash_mb));
+        if (has_own_book) send("setoption name USI_OwnBook value false");
+        if (has_book_file) send("setoption name BookFile value no_book");
+        send("setoption name EnteringKingRule value CSARule24");
+        send("setoption name ResignValue value 99999");
+        send("setoption name MaxMovesToDraw value 0");
+        for (const auto& [name, value] : cfg_.usi_options) send("setoption name " + name + " value " + value);
+        return wait_ready();
+    }
+
+    void new_game() override {
+        send("usinewgame");
+        wait_ready();
+    }
+
+    TeacherResult analyze(const shogi::Position& position, const std::string& position_command,
+                          bool quick) override {
+        TeacherResult result;
+        send(position_command);
+        if (cfg_.usi_depth > 0) {
+            send("go depth " + std::to_string(quick ? std::min(cfg_.usi_depth, 5) : cfg_.usi_depth));
+        } else {
+            send("go nodes " + std::to_string(quick ? std::min<std::uint64_t>(cfg_.nodes, 1500) : cfg_.nodes));
+        }
+        std::string best;
+        std::string line;
+        bool answered = false;
+        while (!answered && read_line(line)) {
+            if (line.rfind("info ", 0) == 0) {
+                if (line.find("lowerbound") != std::string::npos || line.find("upperbound") != std::string::npos) {
+                    continue;
+                }
+                if (const auto cp = line.find(" score cp "); cp != std::string::npos) {
+                    result.score_cp = std::atoi(line.c_str() + cp + 10);
+                    result.exact = true;
+                    result.decisive = false;
+                } else if (const auto mate = line.find(" score mate "); mate != std::string::npos) {
+                    result.score_cp = line[mate + 12] == '-' ? -kMateScoreCp : kMateScoreCp;
+                    result.exact = false;
+                    result.decisive = true;
+                }
+            } else if (line.rfind("bestmove ", 0) == 0) {
+                std::istringstream fields(line);
+                std::string token;
+                fields >> token >> best;
+                answered = true;
+            }
+        }
+        if (!answered) return TeacherResult{};  // エンジンが応答しない: 手番側の負けとして扱う
+        if (best == "win") {
+            result.terminal = {shogi::TerminalOutcome::Win, shogi::TerminalReason::DeclarationWin};
+        } else if (best.empty() || best == "resign") {
+            result.terminal.outcome = shogi::TerminalOutcome::Loss;
+        } else if (const auto move = position.parse_usi_move(best)) {
+            result.has_move = true;
+            result.move = *move;
+        }
+        return result;
+    }
+
+private:
+    // "score mate" を記録しない決着の値として扱うときの大きさ
+    static constexpr int kMateScoreCp = 29000;
+
+    bool wait_ready() {
+        send("isready");
+        std::string line;
+        while (read_line(line)) {
+            if (line == "readyok") return true;
+        }
+        return false;
+    }
+
+    void send(const std::string& command) {
+        if (!to_child_) return;
+        std::fputs(command.c_str(), to_child_);
+        std::fputc('\n', to_child_);
+        std::fflush(to_child_);
+    }
+
+    bool read_line(std::string& out) {
+        if (!from_child_) return false;
+        out.clear();
+        char buf[1024];
+        while (std::fgets(buf, sizeof(buf), from_child_)) {
+            out.append(buf);
+            if (!out.empty() && out.back() == '\n') {
+                while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+                return true;
+            }
+        }
+        return !out.empty();
+    }
+
+    void close_process() {
+        if (to_child_) {
+            send("quit");
+            std::fclose(to_child_);
+            to_child_ = nullptr;
+        }
+        if (from_child_) {
+            std::fclose(from_child_);
+            from_child_ = nullptr;
+        }
+        if (pid_ > 0) {
+            int status = 0;
+            waitpid(pid_, &status, 0);
+            pid_ = -1;
+        }
+    }
+
+    const DatagenConfig& cfg_;
+    pid_t pid_ = -1;
+    FILE* to_child_ = nullptr;
+    FILE* from_child_ = nullptr;
+};
+#endif
+
+std::unique_ptr<Teacher> make_teacher(const DatagenConfig& cfg, const shogi::Evaluator& evaluator) {
+    if (cfg.usi_teacher_path.empty()) return std::make_unique<NativeTeacher>(evaluator, cfg);
+#if !defined(_WIN32)
+    auto teacher = std::make_unique<UsiTeacher>(cfg);
+    if (!teacher->start()) return nullptr;
+    return teacher;
+#else
+    return nullptr;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 対局
+
+// 対局中の局面と、それを教師に伝える USI の position コマンド。
+class GameLine {
+public:
+    void start(const std::string& sfen) {
+        command_ = sfen.empty() ? "position startpos" : "position sfen " + sfen;
+        has_moves_ = false;
+    }
+    void push(const std::string& move) {
+        if (!has_moves_) {
+            command_ += " moves";
+            has_moves_ = true;
+        }
+        command_ += ' ';
+        command_ += move;
+    }
+    const std::string& command() const { return command_; }
+
+private:
+    std::string command_;
+    bool has_moves_ = false;
+};
+
+// 先手から見た勝敗（0=負, 1=分, 2=勝）。status は stm 側から見た終局。
+int black_wdl_of(const shogi::TerminalStatus& status, shogi::Color stm) {
+    const bool black = stm == shogi::Color::Black;
+    switch (status.outcome) {
+        case shogi::TerminalOutcome::Win: return black ? 2 : 0;
+        case shogi::TerminalOutcome::Loss: return black ? 0 : 2;
+        default: return 1;
+    }
+}
+
+// 評価値が続けて一方に大きく傾いたら勝ち、終盤に互角が続いたら引き分けとする。
+class Adjudicator {
+public:
+    explicit Adjudicator(const DatagenConfig& cfg) : cfg_(cfg) {}
+
+    // 判定がついたら先手から見た勝敗を返す。
+    std::optional<int> observe(int black_score, int ply, int stm_score) {
+        if (black_score >= cfg_.adjudicate_cp) {
+            ++black_streak_;
+            white_streak_ = draw_streak_ = 0;
+            if (black_streak_ >= cfg_.adjudicate_count) return 2;
+        } else if (black_score <= -cfg_.adjudicate_cp) {
+            ++white_streak_;
+            black_streak_ = draw_streak_ = 0;
+            if (white_streak_ >= cfg_.adjudicate_count) return 0;
+        } else {
+            black_streak_ = white_streak_ = 0;
+            if (ply >= cfg_.draw_adjudicate_ply && std::abs(stm_score) <= cfg_.draw_adjudicate_cp) {
+                if (++draw_streak_ >= cfg_.draw_adjudicate_count) return 1;
+            } else {
+                draw_streak_ = 0;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    const DatagenConfig& cfg_;
+    int black_streak_ = 0;
+    int white_streak_ = 0;
+    int draw_streak_ = 0;
+};
+
+struct Totals {
+    std::mutex out_mutex;
+    std::ofstream* out = nullptr;
+    std::atomic<std::uint64_t> positions{0};
+    std::atomic<std::uint64_t> games{0};
+    std::atomic<std::uint64_t> black_wins{0};
+    std::atomic<std::uint64_t> draws{0};
+    std::atomic<std::uint64_t> white_wins{0};
+    std::atomic<std::uint64_t> next_game_id{0};
+    std::chrono::steady_clock::time_point start;
+};
+
+class GameWorker {
+public:
+    GameWorker(const DatagenConfig& cfg, const std::vector<std::string>& openings, Teacher& teacher,
+               Totals& totals, int tid)
+        : cfg_(cfg), openings_(openings), teacher_(teacher), totals_(totals),
+          rng_(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL)) {
+        rules_.max_moves_to_draw = cfg.max_plies;
+        rules_.entering_king_rule = shogi::EnteringKingRule::CSARule24;
+        rules_.generate_all_legal_moves = true;
+        records_.reserve(256);
+    }
+
+    void run() {
+        while (totals_.positions.load(std::memory_order_relaxed) < cfg_.target_positions) {
+            const std::uint64_t game_id = totals_.next_game_id.fetch_add(1, std::memory_order_relaxed);
+            shogi::Position pos;
+            pos.set_rules(rules_);
+            GameLine line;
+            if (!choose_opening(pos, line)) continue;
+            teacher_.new_game();
+            const int black_wdl = play(pos, line, game_id);
+            finish_game(black_wdl);
+        }
+    }
+
+private:
+    // 開始局面からランダムに数手進め、教師の浅い探索で互角に近い局面を選ぶ（8 回まで）。
+    bool choose_opening(shogi::Position& pos, GameLine& line) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            std::string sfen;
+            if (!openings_.empty()) sfen = openings_[rng_() % openings_.size()];
+            if (sfen.empty() || !pos.set_sfen(sfen)) {
+                sfen.clear();
+                pos.set_startpos();
+            }
+            line.start(sfen);
+            pos.set_rules(rules_);
+            const int span = cfg_.max_random_plies - cfg_.min_random_plies + 1;
+            const int random_plies = cfg_.min_random_plies + static_cast<int>(rng_() % static_cast<std::uint64_t>(span));
+            bool ok = true;
+            for (int r = 0; r < random_plies && ok; ++r) {
+                const auto legal = pos.terminal_status().is_terminal() ? std::vector<shogi::Move>{}
+                                                                      : pos.generate_legal_moves();
+                if (legal.empty()) {
+                    ok = false;
+                    break;
+                }
+                const auto& move = legal[rng_() % legal.size()];
+                const std::string usi = pos.move_to_usi(move);
+                ok = pos.do_move(move);
+                if (ok) line.push(usi);
+            }
+            if (!ok || pos.terminal_status().is_terminal()) continue;
+            const auto check = teacher_.analyze(pos, line.command(), true);
+            if (check.has_move && check.exact && !check.decisive &&
+                std::abs(check.score_cp) <= cfg_.opening_eval_limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 終局・判定まで指し、先手から見た勝敗を返す。記録する局面は records_ に集める。
+    int play(shogi::Position& pos, GameLine& line, std::uint64_t game_id) {
+        records_.clear();
+        Adjudicator adjudicator(cfg_);
+        for (int ply = 0; ply < cfg_.max_plies; ++ply) {
+            const auto terminal = pos.terminal_status();
+            if (terminal.is_terminal()) return black_wdl_of(terminal, pos.side_to_move());
+
+            const auto result = teacher_.analyze(pos, line.command(), false);
+            if (!result.has_move) {
+                // 手がなく終局の理由も分からなければ、手番側の負けとする。
+                return result.terminal.is_terminal()
+                    ? black_wdl_of(result.terminal, pos.side_to_move())
+                    : black_wdl_of({shogi::TerminalOutcome::Loss, shogi::TerminalReason::None},
+                                   pos.side_to_move());
+            }
+
+            shogi::Move played = result.move;
+            bool random_move = false;
+            if (cfg_.random_move_prob > 0.0 && pos.ply_count() < cfg_.min_record_ply &&
+                !pos.is_in_check(pos.side_to_move()) && uniform_(rng_) < cfg_.random_move_prob) {
+                const auto legal = pos.generate_legal_moves();
+                if (!legal.empty()) {
+                    played = legal[rng_() % legal.size()];
+                    random_move = true;
+                }
+            }
+            if (!random_move) record(pos, result, game_id);
+
+            if (result.exact || result.decisive) {
+                const int black_score = pos.side_to_move() == shogi::Color::Black ? result.score_cp : -result.score_cp;
+                if (const auto verdict = adjudicator.observe(black_score, pos.ply_count(), result.score_cp)) {
+                    return *verdict;
+                }
+            }
+
+            const std::string usi = pos.move_to_usi(played);
+            if (!pos.do_move(played)) break;
+            line.push(usi);
+        }
+        return 1;
+    }
+
+    // 王手がかかっていない、静かな手（駒取り・成り・王手以外）が最善の局面だけを記録する。
+    void record(const shogi::Position& pos, const TeacherResult& result, std::uint64_t game_id) {
+        const shogi::Move& best = result.move;
+        const bool tactical = (!best.drop && pos.piece_at(best.to) != 0) || best.promote || pos.gives_check(best);
+        if (!result.exact || result.decisive || pos.ply_count() < cfg_.min_record_ply ||
+            pos.is_in_check(pos.side_to_move()) || tactical || std::abs(result.score_cp) > cfg_.score_limit) {
+            return;
+        }
+        if (cfg_.record_prob < 0.9999 && uniform_(rng_) >= cfg_.record_prob) return;
+        shogi::SdataRecord rec;
+        if (shogi::encode_sdata(pos, result.score_cp, 1, static_cast<std::uint16_t>(pos.ply_count()), game_id, rec)) {
+            records_.push_back(rec);
+        }
+    }
+
+    void finish_game(int black_wdl) {
+        for (auto& rec : records_) rec.wdl = static_cast<std::uint8_t>(rec.stm == 0 ? black_wdl : 2 - black_wdl);
+        if (black_wdl == 2) totals_.black_wins.fetch_add(1, std::memory_order_relaxed);
+        else if (black_wdl == 0) totals_.white_wins.fetch_add(1, std::memory_order_relaxed);
+        else totals_.draws.fetch_add(1, std::memory_order_relaxed);
+
+        const auto games = totals_.games.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (records_.empty()) return;
+        std::lock_guard<std::mutex> lock(totals_.out_mutex);
+        const std::uint64_t current = totals_.positions.load(std::memory_order_relaxed);
+        if (current >= cfg_.target_positions) return;
+        const std::uint64_t take = std::min<std::uint64_t>(records_.size(), cfg_.target_positions - current);
+        totals_.out->write(reinterpret_cast<const char*>(records_.data()),
+                           static_cast<std::streamsize>(take * sizeof(shogi::SdataRecord)));
+        const std::uint64_t after = current + take;
+        totals_.positions.store(after, std::memory_order_relaxed);
+        if (games % 50 == 0 || after >= cfg_.target_positions) {
+            const double elapsed = std::max(
+                1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals_.start).count());
+            std::cerr << "[datagen] games=" << games << " pos=" << after << "/" << cfg_.target_positions
+                      << " (" << std::fixed << std::setprecision(1) << (static_cast<double>(after) / elapsed)
+                      << " pos/s)"
+                      << " B/D/W=" << totals_.black_wins.load(std::memory_order_relaxed) << "/"
+                      << totals_.draws.load(std::memory_order_relaxed) << "/"
+                      << totals_.white_wins.load(std::memory_order_relaxed) << "\n";
+        }
+    }
+
+    const DatagenConfig& cfg_;
+    const std::vector<std::string>& openings_;
+    Teacher& teacher_;
+    Totals& totals_;
+    std::mt19937_64 rng_;
+    std::uniform_real_distribution<double> uniform_{0.0, 1.0};
+    shogi::PositionRules rules_;
+    std::vector<shogi::SdataRecord> records_;
+};
+
+// ---------------------------------------------------------------------------
+// JSONL の変換
 
 bool extract_json_string(const std::string& line, const std::string& key, std::string& out) {
     const std::string needle = "\"" + key + "\"";
@@ -130,170 +730,24 @@ std::uint64_t fnv1a_64(const std::string& s) {
     return h;
 }
 
-#if !defined(_WIN32)
-class UsiSubprocess {
-public:
-    UsiSubprocess() = default;
-    ~UsiSubprocess() { close_process(); }
-    UsiSubprocess(const UsiSubprocess&) = delete;
-    UsiSubprocess& operator=(const UsiSubprocess&) = delete;
-
-    bool start(const std::string& path,
-               std::size_t hash_mb,
-               const std::vector<std::pair<std::string, std::string>>& extra_opts) {
-        int in_pipe[2]{-1, -1};
-        int out_pipe[2]{-1, -1};
-        if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) return false;
-        const pid_t pid = fork();
-        if (pid < 0) return false;
-        if (pid == 0) {
-            dup2(in_pipe[0], STDIN_FILENO);
-            dup2(out_pipe[1], STDOUT_FILENO);
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-            close(out_pipe[0]);
-            close(out_pipe[1]);
-            execl(path.c_str(), path.c_str(), nullptr);
-            _exit(127);
+// 出力を開く。--append では既存ファイルが記録の途中で切れていないことを先に確かめる。
+bool open_output(const DatagenConfig& cfg, std::ofstream& out) {
+    if (cfg.append) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(cfg.output_path, ec);
+        if (!ec && size % sizeof(shogi::SdataRecord) != 0) {
+            std::cerr << "Cannot append to " << cfg.output_path << ": size " << size << " is not a multiple of "
+                      << sizeof(shogi::SdataRecord) << " bytes\n";
+            return false;
         }
-        close(in_pipe[0]);
-        close(out_pipe[1]);
-        pid_ = pid;
-        to_child_ = fdopen(in_pipe[1], "w");
-        from_child_ = fdopen(out_pipe[0], "r");
-        if (!to_child_ || !from_child_) return false;
-
-        send("usi");
-        std::string line;
-        bool has_usi_hash = false;
-        bool has_hash = false;
-        bool has_book_file = false;
-        bool has_own_book = false;
-        while (read_line(line)) {
-            if (line.find("option name USI_Hash ") == 0) has_usi_hash = true;
-            if (line.find("option name Hash ") == 0) has_hash = true;
-            if (line.find("option name BookFile ") == 0) has_book_file = true;
-            if (line.find("option name USI_OwnBook ") == 0) has_own_book = true;
-            if (line == "usiok") break;
-        }
-        send("setoption name Threads value 1");
-        if (has_hash) send("setoption name Hash value " + std::to_string(hash_mb));
-        else if (has_usi_hash) send("setoption name USI_Hash value " + std::to_string(hash_mb));
-        if (has_own_book) send("setoption name USI_OwnBook value false");
-        if (has_book_file) send("setoption name BookFile value no_book");
-        send("setoption name EnteringKingRule value CSARule24");
-        send("setoption name ResignValue value 99999");
-        send("setoption name MaxMovesToDraw value 0");
-        for (const auto& kv : extra_opts) {
-            send("setoption name " + kv.first + " value " + kv.second);
-        }
-        send("isready");
-        while (read_line(line)) {
-            if (line == "readyok") return true;
-        }
+    }
+    out.open(cfg.output_path, std::ios::binary | (cfg.append ? std::ios::app : std::ios::trunc));
+    if (!out) {
+        std::cerr << "Cannot open output file: " << cfg.output_path << "\n";
         return false;
     }
-
-    void new_game() {
-        send("usinewgame");
-        send("isready");
-        std::string line;
-        while (read_line(line)) {
-            if (line == "readyok") break;
-        }
-    }
-
-    bool analyze(const std::string& pos_cmd,
-                 std::uint64_t nodes,
-                 int fixed_depth,
-                 std::string& best_move_str,
-                 int& score_cp,
-                 bool& has_cp,
-                 bool& is_mate) {
-        send(pos_cmd);
-        if (fixed_depth > 0) {
-            send("go depth " + std::to_string(fixed_depth));
-        } else {
-            send("go nodes " + std::to_string(nodes));
-        }
-        best_move_str.clear();
-        score_cp = 0;
-        has_cp = false;
-        is_mate = false;
-        std::string line;
-        while (read_line(line)) {
-            if (line.rfind("info ", 0) == 0) {
-                const bool is_bound = (line.find("lowerbound") != std::string::npos) ||
-                                      (line.find("upperbound") != std::string::npos);
-                if (is_bound) continue;
-                const auto cp_pos = line.find(" score cp ");
-                if (cp_pos != std::string::npos) {
-                    score_cp = std::atoi(line.c_str() + cp_pos + 10);
-                    has_cp = true;
-                    is_mate = false;
-                } else {
-                    const auto mate_pos = line.find(" score mate ");
-                    if (mate_pos != std::string::npos) {
-                        const char* p = line.c_str() + mate_pos + 12;
-                        is_mate = true;
-                        has_cp = false;
-                        score_cp = (*p == '-') ? -29000 : 29000;
-                    }
-                }
-            } else if (line.rfind("bestmove ", 0) == 0) {
-                std::istringstream iss(line);
-                std::string tok;
-                iss >> tok >> best_move_str;
-                return true;
-            }
-        }
-        return false;
-    }
-
-private:
-    void send(const std::string& cmd) {
-        if (!to_child_) return;
-        std::fputs(cmd.c_str(), to_child_);
-        std::fputc('\n', to_child_);
-        std::fflush(to_child_);
-    }
-
-    bool read_line(std::string& out) {
-        if (!from_child_) return false;
-        out.clear();
-        char buf[1024];
-        while (std::fgets(buf, sizeof(buf), from_child_)) {
-            out.append(buf);
-            if (!out.empty() && out.back() == '\n') {
-                while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-                return true;
-            }
-        }
-        return !out.empty();
-    }
-
-    void close_process() {
-        if (to_child_) {
-            send("quit");
-            std::fclose(to_child_);
-            to_child_ = nullptr;
-        }
-        if (from_child_) {
-            std::fclose(from_child_);
-            from_child_ = nullptr;
-        }
-        if (pid_ > 0) {
-            int status = 0;
-            waitpid(pid_, &status, 0);
-            pid_ = -1;
-        }
-    }
-
-    pid_t pid_ = -1;
-    FILE* to_child_ = nullptr;
-    FILE* from_child_ = nullptr;
-};
-#endif
+    return true;
+}
 
 int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
     std::ifstream in(cfg.convert_jsonl_path);
@@ -301,12 +755,8 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
         std::cerr << "Cannot open input JSONL: " << cfg.convert_jsonl_path << "\n";
         return 1;
     }
-    std::ofstream out(cfg.output_path,
-                      std::ios::binary | (cfg.append ? std::ios::app : std::ios::trunc));
-    if (!out) {
-        std::cerr << "Cannot open output sdata: " << cfg.output_path << "\n";
-        return 1;
-    }
+    std::ofstream out;
+    if (!open_output(cfg, out)) return 1;
     std::string line;
     std::uint64_t written = 0;
     std::uint64_t skipped = 0;
@@ -316,8 +766,7 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
         if (line.empty()) continue;
         std::string sfen;
         double score_d = 0.0;
-        if (!extract_json_string(line, "sfen", sfen) ||
-            !extract_json_number(line, "score_cp", score_d)) {
+        if (!extract_json_string(line, "sfen", sfen) || !extract_json_number(line, "score_cp", score_d)) {
             ++skipped;
             continue;
         }
@@ -326,22 +775,21 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
             ++skipped;
             continue;
         }
+        // score_cp と wdl は同じ視点。先手視点なら後手番の局面で手番側の視点に直す。
         std::string perspective;
-        if (extract_json_string(line, "perspective", perspective) && perspective == "black" &&
-            pos.side_to_move() == shogi::Color::White) {
-            score_d = -score_d;
-        }
+        const bool flip = extract_json_string(line, "perspective", perspective) && perspective == "black" &&
+                          pos.side_to_move() == shogi::Color::White;
+        if (flip) score_d = -score_d;
         const int score_cp = static_cast<int>(std::llround(score_d));
         if (std::abs(score_cp) > cfg.score_limit) {
             ++skipped;
             continue;
         }
         std::uint8_t wdl = 1;
-        double wdl_d = 0.0;
+        double wdl_d = 0.5;
         if (extract_json_number(line, "wdl", wdl_d)) {
-            if (wdl_d > 1.5 || wdl_d > 0.75) wdl = 2;
-            else if (wdl_d < 0.25) wdl = 0;
-            else wdl = 1;
+            wdl = wdl_d > 0.75 ? 2 : (wdl_d < 0.25 ? 0 : 1);
+            if (flip) wdl = static_cast<std::uint8_t>(2 - wdl);
         }
         std::string source_game;
         const std::uint64_t game_id = extract_json_string(line, "source_game", source_game)
@@ -361,462 +809,89 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
     return 0;
 }
 
-bool find_move_from_usi(const shogi::Position& pos, const std::string& usi_str, shogi::Move& out_move) {
-    const auto legal = pos.generate_legal_moves();
-    for (const auto& mv : legal) {
-        if (pos.move_to_usi(mv) == usi_str) {
-            out_move = mv;
-            return true;
-        }
+bool load_openings(const std::string& path, std::vector<std::string>& openings) {
+    if (path.empty()) return true;
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "Cannot open opening sfens file: " << path << "\n";
+        return false;
     }
-    return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line[0] != '#') openings.push_back(line);
+    }
+    std::cerr << "[datagen] loaded " << openings.size() << " opening SFENs\n";
+    return true;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     DatagenConfig cfg;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        auto need = [&](const char* name) -> std::string {
-            if (i + 1 >= argc) {
-                std::cerr << "Missing value for " << name << "\n";
-                std::exit(2);
-            }
-            return argv[++i];
-        };
-        if (arg == "--output") cfg.output_path = need("--output");
-        else if (arg == "--eval-file") cfg.eval_file = need("--eval-file");
-        else if (arg == "--usi-teacher") cfg.usi_teacher_path = need("--usi-teacher");
-        else if (arg == "--usi-option") {
-            const std::string kv = need("--usi-option");
-            const auto eq = kv.find('=');
-            if (eq == std::string::npos || eq == 0) {
-                std::cerr << "Invalid --usi-option (expected NAME=VALUE): " << kv << "\n";
-                return 2;
-            }
-            cfg.usi_options.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
-        }
-        else if (arg == "--opening-sfens") cfg.opening_sfens_path = need("--opening-sfens");
-        else if (arg == "--convert-jsonl") cfg.convert_jsonl_path = need("--convert-jsonl");
-        else if (arg == "--append") cfg.append = true;
-        else if (arg == "--positions") cfg.target_positions = std::stoull(need("--positions"));
-        else if (arg == "--threads") cfg.threads = std::max(1, std::stoi(need("--threads")));
-        else if (arg == "--nodes") cfg.nodes = std::stoull(need("--nodes"));
-        else if (arg == "--depth") cfg.max_depth = std::max(1, std::stoi(need("--depth")));
-        else if (arg == "--usi-depth") cfg.usi_depth = std::max(0, std::stoi(need("--usi-depth")));
-        else if (arg == "--hash-mb") cfg.hash_mb = std::max<std::size_t>(1, std::stoull(need("--hash-mb")));
-        else if (arg == "--min-random-plies") cfg.min_random_plies = std::max(0, std::stoi(need("--min-random-plies")));
-        else if (arg == "--max-random-plies") cfg.max_random_plies = std::max(0, std::stoi(need("--max-random-plies")));
-        else if (arg == "--min-record-ply") cfg.min_record_ply = std::max(0, std::stoi(need("--min-record-ply")));
-        else if (arg == "--max-plies") cfg.max_plies = std::max(20, std::stoi(need("--max-plies")));
-        else if (arg == "--score-limit") cfg.score_limit = std::max(100, std::stoi(need("--score-limit")));
-        else if (arg == "--opening-eval-limit") cfg.opening_eval_limit = std::max(100, std::stoi(need("--opening-eval-limit")));
-        else if (arg == "--adjudicate-cp") cfg.adjudicate_cp = std::max(200, std::stoi(need("--adjudicate-cp")));
-        else if (arg == "--adjudicate-count") cfg.adjudicate_count = std::max(1, std::stoi(need("--adjudicate-count")));
-        else if (arg == "--random-move-prob") cfg.random_move_prob = std::stod(need("--random-move-prob"));
-        else if (arg == "--record-prob") cfg.record_prob = std::clamp(std::stod(need("--record-prob")), 0.01, 1.0);
-        else if (arg == "--seed") cfg.seed = std::stoull(need("--seed"));
-        else if (arg == "-h" || arg == "--help") {
-            print_usage(argv[0]);
-            return 0;
-        } else {
-            std::cerr << "Unknown option: " << arg << "\n";
-            print_usage(argv[0]);
-            return 2;
-        }
-    }
-    if (cfg.output_path.empty()) {
+    const int parsed = parse_args(argc, argv, cfg);
+    if (parsed != 0) {
         print_usage(argv[0]);
-        return 2;
+        return parsed == 1 ? 0 : 2;
     }
-    if (cfg.max_random_plies < cfg.min_random_plies) {
-        cfg.max_random_plies = cfg.min_random_plies;
-    }
-    if (!cfg.convert_jsonl_path.empty()) {
-        return convert_jsonl_to_sdata(cfg);
-    }
+    if (!cfg.convert_jsonl_path.empty()) return convert_jsonl_to_sdata(cfg);
 
-    const bool use_usi_teacher = !cfg.usi_teacher_path.empty();
+    const bool usi_teacher = !cfg.usi_teacher_path.empty();
 #if defined(_WIN32)
-    if (use_usi_teacher) {
+    if (usi_teacher) {
         std::cerr << "--usi-teacher is only supported on POSIX systems\n";
         return 1;
     }
 #endif
 
     shogi::Evaluator evaluator;
-    if (!use_usi_teacher) {
-        if (!cfg.eval_file.empty()) {
-            std::string error;
-            auto model = shogi::NnueModel::load(cfg.eval_file, error);
-            if (!model) {
-                std::cerr << "Failed to load eval file '" << cfg.eval_file << "': " << error << "\n";
-                return 1;
-            }
-            evaluator.set_nnue_model(std::move(model));
-            std::cerr << "[datagen] native mode loaded NNUE: " << cfg.eval_file << "\n";
-        } else {
-            std::cerr << "[datagen] native mode using default HCE\n";
-        }
-    } else {
-        std::cerr << "[datagen] USI teacher mode: " << cfg.usi_teacher_path
-                  << " threads=" << cfg.threads << " nodes=" << cfg.nodes << "\n";
-    }
-
-    std::vector<std::string> opening_sfens;
-    if (!cfg.opening_sfens_path.empty()) {
-        std::ifstream sf_in(cfg.opening_sfens_path);
-        if (!sf_in) {
-            std::cerr << "Cannot open opening sfens file: " << cfg.opening_sfens_path << "\n";
+    if (usi_teacher) {
+        std::cerr << "[datagen] USI teacher mode: " << cfg.usi_teacher_path << " threads=" << cfg.threads
+                  << " nodes=" << cfg.nodes << "\n";
+    } else if (!cfg.eval_file.empty()) {
+        std::string error;
+        auto model = shogi::NnueModel::load(cfg.eval_file, error);
+        if (!model) {
+            std::cerr << "Failed to load eval file '" << cfg.eval_file << "': " << error << "\n";
             return 1;
         }
-        std::string line;
-        while (std::getline(sf_in, line)) {
-            if (!line.empty() && line[0] != '#') opening_sfens.push_back(line);
-        }
-        std::cerr << "[datagen] loaded " << opening_sfens.size() << " opening SFENs\n";
+        evaluator.set_nnue_model(std::move(model));
+        std::cerr << "[datagen] native mode loaded NNUE: " << cfg.eval_file << "\n";
+    } else {
+        std::cerr << "[datagen] native mode using default HCE\n";
     }
 
-    std::ofstream out(cfg.output_path,
-                      std::ios::binary | (cfg.append ? std::ios::app : std::ios::trunc));
-    if (!out) {
-        std::cerr << "Cannot open output file: " << cfg.output_path << "\n";
-        return 1;
-    }
+    std::vector<std::string> openings;
+    if (!load_openings(cfg.opening_sfens_path, openings)) return 1;
 
-    std::mutex out_mutex;
-    std::atomic<std::uint64_t> total_positions{0};
-    std::atomic<std::uint64_t> total_games{0};
-    std::atomic<std::uint64_t> black_wins{0};
-    std::atomic<std::uint64_t> draws{0};
-    std::atomic<std::uint64_t> white_wins{0};
-    std::atomic<std::uint64_t> next_game_id{cfg.seed * 1000003ULL + 1ULL};
-    const auto t_start = std::chrono::steady_clock::now();
+    std::ofstream out;
+    if (!open_output(cfg, out)) return 1;
 
-    auto worker_fn = [&](int tid) {
-        std::mt19937_64 rng(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL));
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-
-        shogi::Search search(evaluator);
-        if (!use_usi_teacher) search.set_private_hash_mb(cfg.hash_mb);
-        std::atomic_bool stop{false};
-
-#if !defined(_WIN32)
-        std::unique_ptr<UsiSubprocess> usi_proc;
-        if (use_usi_teacher) {
-            usi_proc = std::make_unique<UsiSubprocess>();
-            if (!usi_proc->start(cfg.usi_teacher_path, cfg.hash_mb, cfg.usi_options)) {
-                std::lock_guard<std::mutex> lock(out_mutex);
-                std::cerr << "[datagen] worker " << tid << " failed to start USI teacher\n";
-                return;
-            }
-        }
-#endif
-
-        shogi::PositionRules rules;
-        rules.max_moves_to_draw = cfg.max_plies;
-        rules.entering_king_rule = shogi::EnteringKingRule::CSARule24;
-        rules.generate_all_legal_moves = true;
-
-        shogi::SearchOptions play_opts;
-        play_opts.threads = 1;
-        play_opts.node_limit = cfg.nodes;
-        play_opts.max_depth = cfg.max_depth;
-
-        shogi::SearchOptions check_opts;
-        check_opts.threads = 1;
-        check_opts.node_limit = std::min<std::uint64_t>(cfg.nodes, 1500);
-        check_opts.max_depth = 5;
-
-        const auto noop_info = [](const shogi::SearchInfo&) {};
-        std::vector<shogi::SdataRecord> game_records;
-        game_records.reserve(256);
-        std::string pos_cmd;
-        pos_cmd.reserve(2048);
-
-        auto run_search = [&](const shogi::Position& pos,
-                              const std::string& usi_pos_cmd,
-                              std::uint64_t node_budget,
-                              bool is_opening_check,
-                              shogi::Move& best_move,
-                              int& score_cp,
-                              bool& has_move,
-                              bool& has_exact_cp,
-                              bool& is_mate_score,
-                              shogi::TerminalStatus& term_out) {
-            has_move = false;
-            has_exact_cp = false;
-            is_mate_score = false;
-            score_cp = 0;
-            term_out = shogi::TerminalStatus{};
-            if (!use_usi_teacher) {
-                stop.store(false, std::memory_order_relaxed);
-                const auto res = search.find_best_move(pos, is_opening_check ? check_opts : play_opts, stop, noop_info);
-                has_move = res.has_best_move;
-                best_move = res.best_move;
-                score_cp = res.score_cp;
-                is_mate_score = std::abs(score_cp) > 25000;
-                has_exact_cp = has_move && !is_mate_score;
-                term_out = res.terminal;
-                return;
-            }
-#if !defined(_WIN32)
-            std::string mv_str;
-            const int fixed_d = cfg.usi_depth > 0 ? (is_opening_check ? std::min(cfg.usi_depth, 5) : cfg.usi_depth) : 0;
-            if (!usi_proc->analyze(usi_pos_cmd, node_budget, fixed_d, mv_str, score_cp, has_exact_cp, is_mate_score)) {
-                return;
-            }
-            if (mv_str == "win") {
-                term_out.outcome = shogi::TerminalOutcome::Win;
-                term_out.reason = shogi::TerminalReason::DeclarationWin;
-                return;
-            }
-            if (mv_str.empty() || mv_str == "resign") {
-                term_out.outcome = shogi::TerminalOutcome::Loss;
-                return;
-            }
-            if (find_move_from_usi(pos, mv_str, best_move)) {
-                has_move = true;
-            }
-#else
-            (void)usi_pos_cmd;
-            (void)node_budget;
-#endif
-        };
-
-        while (total_positions.load(std::memory_order_relaxed) < cfg.target_positions) {
-            const std::uint64_t game_id = next_game_id.fetch_add(1, std::memory_order_relaxed);
-            shogi::Position pos;
-            pos.set_rules(rules);
-
-            bool opening_ok = false;
-            for (int attempt = 0; attempt < 8 && !opening_ok; ++attempt) {
-                pos_cmd.clear();
-                if (!opening_sfens.empty()) {
-                    const auto& sfen = opening_sfens[rng() % opening_sfens.size()];
-                    if (pos.set_sfen(sfen)) {
-                        pos_cmd = "position sfen " + sfen;
-                    } else {
-                        pos.set_startpos();
-                        pos_cmd = "position startpos";
-                    }
-                } else {
-                    pos.set_startpos();
-                    pos_cmd = "position startpos";
-                }
-                pos.set_rules(rules);
-                const int rand_span = cfg.max_random_plies - cfg.min_random_plies + 1;
-                const int n_rand = cfg.min_random_plies + static_cast<int>(rng() % static_cast<std::uint64_t>(rand_span));
-                bool aborted_open = false;
-                bool has_moves_prefix = false;
-                for (int r = 0; r < n_rand; ++r) {
-                    if (pos.terminal_status().is_terminal()) {
-                        aborted_open = true;
-                        break;
-                    }
-                    const auto legal = pos.generate_legal_moves();
-                    if (legal.empty()) {
-                        aborted_open = true;
-                        break;
-                    }
-                    const auto& mv = legal[rng() % legal.size()];
-                    const std::string mv_usi = pos.move_to_usi(mv);
-                    if (!pos.do_move(mv)) {
-                        aborted_open = true;
-                        break;
-                    }
-                    if (!has_moves_prefix) {
-                        pos_cmd += " moves";
-                        has_moves_prefix = true;
-                    }
-                    pos_cmd += ' ';
-                    pos_cmd += mv_usi;
-                }
-                if (aborted_open || pos.terminal_status().is_terminal()) continue;
-                shogi::Move check_mv;
-                int check_cp = 0;
-                bool check_has = false;
-                bool check_has_cp = false;
-                bool check_mate = false;
-                shogi::TerminalStatus check_term;
-                run_search(pos, pos_cmd, std::min<std::uint64_t>(cfg.nodes, 1500), true,
-                           check_mv, check_cp, check_has, check_has_cp, check_mate, check_term);
-                if (!check_has || !check_has_cp || check_mate) continue;
-                if (std::abs(check_cp) <= cfg.opening_eval_limit) {
-                    opening_ok = true;
-                }
-            }
-            if (!opening_ok) continue;
-
-#if !defined(_WIN32)
-            if (use_usi_teacher) usi_proc->new_game();
-#endif
-            if (!use_usi_teacher) search.clear_learning();
-
-            game_records.clear();
-            int black_wdl = 1;
-            int win_streak_black = 0;
-            int win_streak_white = 0;
-            int draw_streak = 0;
-            bool has_moves_prefix = (pos_cmd.find(" moves") != std::string::npos);
-
-            for (int ply = 0; ply < cfg.max_plies; ++ply) {
-                const auto term = pos.terminal_status();
-                if (term.is_terminal()) {
-                    if (term.outcome == shogi::TerminalOutcome::Win) {
-                        black_wdl = (pos.side_to_move() == shogi::Color::Black) ? 2 : 0;
-                    } else if (term.outcome == shogi::TerminalOutcome::Loss) {
-                        black_wdl = (pos.side_to_move() == shogi::Color::Black) ? 0 : 2;
-                    } else {
-                        black_wdl = 1;
-                    }
-                    break;
-                }
-
-                shogi::Move best_move;
-                int score_cp = 0;
-                bool has_best_move = false;
-                bool has_exact_cp = false;
-                bool is_mate_score = false;
-                shogi::TerminalStatus res_term;
-                run_search(pos, pos_cmd, cfg.nodes, false,
-                           best_move, score_cp, has_best_move, has_exact_cp, is_mate_score, res_term);
-                if (!has_best_move) {
-                    if (res_term.is_terminal()) {
-                        if (res_term.outcome == shogi::TerminalOutcome::Win) {
-                            black_wdl = (pos.side_to_move() == shogi::Color::Black) ? 2 : 0;
-                        } else if (res_term.outcome == shogi::TerminalOutcome::Loss) {
-                            black_wdl = (pos.side_to_move() == shogi::Color::Black) ? 0 : 2;
-                        } else {
-                            black_wdl = 1;
-                        }
-                    } else {
-                        black_wdl = (pos.side_to_move() == shogi::Color::Black) ? 0 : 2;
-                    }
-                    break;
-                }
-
-                shogi::Move played = best_move;
-                bool is_random_move = false;
-                if (cfg.random_move_prob > 0.0 && pos.ply_count() < cfg.min_record_ply &&
-                    !pos.is_in_check(pos.side_to_move()) && uni(rng) < cfg.random_move_prob) {
-                    const auto legal = pos.generate_legal_moves();
-                    if (!legal.empty()) {
-                        played = legal[rng() % legal.size()];
-                        is_random_move = true;
-                    }
-                }
-
-                const bool in_check = pos.is_in_check(pos.side_to_move());
-                const bool tactical = (!best_move.drop && pos.piece_at(best_move.to) != 0) ||
-                                      best_move.promote || pos.gives_check(best_move);
-                if (!is_random_move &&
-                    has_exact_cp &&
-                    !is_mate_score &&
-                    pos.ply_count() >= cfg.min_record_ply &&
-                    !in_check &&
-                    !tactical &&
-                    std::abs(score_cp) <= cfg.score_limit &&
-                    (cfg.record_prob >= 0.9999 || uni(rng) < cfg.record_prob)) {
-                    shogi::SdataRecord rec;
-                    if (shogi::encode_sdata(pos, score_cp, 1,
-                                            static_cast<std::uint16_t>(pos.ply_count()), game_id, rec)) {
-                        game_records.push_back(rec);
-                    }
-                }
-
-                if (has_exact_cp || is_mate_score) {
-                    const int black_score = (pos.side_to_move() == shogi::Color::Black) ? score_cp : -score_cp;
-                    if (black_score >= cfg.adjudicate_cp) {
-                        ++win_streak_black;
-                        win_streak_white = 0;
-                        draw_streak = 0;
-                        if (win_streak_black >= cfg.adjudicate_count) {
-                            black_wdl = 2;
-                            break;
-                        }
-                    } else if (black_score <= -cfg.adjudicate_cp) {
-                        ++win_streak_white;
-                        win_streak_black = 0;
-                        draw_streak = 0;
-                        if (win_streak_white >= cfg.adjudicate_count) {
-                            black_wdl = 0;
-                            break;
-                        }
-                    } else {
-                        win_streak_black = 0;
-                        win_streak_white = 0;
-                        if (pos.ply_count() >= cfg.draw_adjudicate_ply &&
-                            std::abs(score_cp) <= cfg.draw_adjudicate_cp) {
-                            ++draw_streak;
-                            if (draw_streak >= cfg.draw_adjudicate_count) {
-                                black_wdl = 1;
-                                break;
-                            }
-                        } else {
-                            draw_streak = 0;
-                        }
-                    }
-                }
-
-                const std::string played_usi = pos.move_to_usi(played);
-                if (!pos.do_move(played)) break;
-                if (!has_moves_prefix) {
-                    pos_cmd += " moves";
-                    has_moves_prefix = true;
-                }
-                pos_cmd += ' ';
-                pos_cmd += played_usi;
-            }
-
-            for (auto& rec : game_records) {
-                rec.wdl = static_cast<std::uint8_t>(rec.stm == 0 ? black_wdl : (2 - black_wdl));
-            }
-            if (black_wdl == 2) black_wins.fetch_add(1, std::memory_order_relaxed);
-            else if (black_wdl == 0) white_wins.fetch_add(1, std::memory_order_relaxed);
-            else draws.fetch_add(1, std::memory_order_relaxed);
-
-            const auto g = total_games.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (!game_records.empty()) {
-                std::lock_guard<std::mutex> lock(out_mutex);
-                const std::uint64_t cur = total_positions.load(std::memory_order_relaxed);
-                if (cur < cfg.target_positions) {
-                    const std::uint64_t take =
-                        std::min<std::uint64_t>(game_records.size(), cfg.target_positions - cur);
-                    out.write(reinterpret_cast<const char*>(game_records.data()),
-                              static_cast<std::streamsize>(take * sizeof(shogi::SdataRecord)));
-                    const std::uint64_t after = cur + take;
-                    total_positions.store(after, std::memory_order_relaxed);
-                    if (g % 50 == 0 || after >= cfg.target_positions) {
-                        const double elapsed = std::max(
-                            1e-3,
-                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
-                        std::cerr << "[datagen] games=" << g
-                                  << " pos=" << after << "/" << cfg.target_positions
-                                  << " (" << std::fixed << std::setprecision(1)
-                                  << (static_cast<double>(after) / elapsed) << " pos/s)"
-                                  << " B/D/W=" << black_wins.load(std::memory_order_relaxed)
-                                  << "/" << draws.load(std::memory_order_relaxed)
-                                  << "/" << white_wins.load(std::memory_order_relaxed) << "\n";
-                    }
-                }
-            }
-        }
-    };
+    Totals totals;
+    totals.out = &out;
+    totals.next_game_id.store(cfg.seed * 1000003ULL + 1ULL);
+    totals.start = std::chrono::steady_clock::now();
 
     std::vector<std::thread> threads;
     threads.reserve(static_cast<std::size_t>(cfg.threads));
-    for (int t = 0; t < cfg.threads; ++t) threads.emplace_back(worker_fn, t);
-    for (auto& th : threads) th.join();
+    for (int tid = 0; tid < cfg.threads; ++tid) {
+        threads.emplace_back([&, tid] {
+            const auto teacher = make_teacher(cfg, evaluator);
+            if (!teacher) {
+                std::lock_guard<std::mutex> lock(totals.out_mutex);
+                std::cerr << "[datagen] worker " << tid << " failed to start USI teacher\n";
+                return;
+            }
+            GameWorker(cfg, openings, *teacher, totals, tid).run();
+        });
+    }
+    for (auto& thread : threads) thread.join();
     out.flush();
     out.close();
 
-    const double elapsed = std::max(
-        1e-3,
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
-    std::cerr << "[datagen] DONE: " << total_positions.load() << " positions from "
-              << total_games.load() << " games in " << std::fixed << std::setprecision(2)
-              << elapsed << "s (" << (static_cast<double>(total_positions.load()) / elapsed) << " pos/s)\n";
+    const double elapsed =
+        std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals.start).count());
+    std::cerr << "[datagen] DONE: " << totals.positions.load() << " positions from " << totals.games.load()
+              << " games in " << std::fixed << std::setprecision(2) << elapsed << "s ("
+              << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s)\n";
     return 0;
 }

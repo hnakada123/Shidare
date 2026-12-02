@@ -11,20 +11,6 @@
 
 namespace shogi {
 
-// NnueModel::v3_bucket と同じ定義（nnue_features::v3_bucket_from_material）で位相バケットを求める。
-inline int sdata_bucket_of(const Position& position) {
-    int hand_total = 0;
-    int promoted = 0;
-    for (int c = 0; c < 2; ++c) {
-        const Color color = static_cast<Color>(c);
-        for (int t = 1; t <= 7; ++t) hand_total += position.hand_count(color, static_cast<PieceType>(t));
-        for (int t = static_cast<int>(PieceType::ProPawn); t <= static_cast<int>(PieceType::Dragon); ++t) {
-            promoted += position.piece_bb(color, static_cast<PieceType>(t)).count();
-        }
-    }
-    return nnue_features::v3_bucket_from_material(hand_total, promoted);
-}
-
 inline bool encode_sdata(const Position& position,
                          int score_cp,
                          std::uint8_t wdl,
@@ -52,7 +38,7 @@ inline bool encode_sdata(const Position& position,
     }
     out.stm = static_cast<std::uint8_t>(position.side_to_move());
     out.wdl = wdl;
-    out.bucket = static_cast<std::uint8_t>(sdata_bucket_of(position));
+    out.bucket = static_cast<std::uint8_t>(nnue_features::v3_bucket_of(position));
     out.score_cp = static_cast<std::int16_t>(std::clamp(score_cp, -32000, 32000));
     out.ply = ply;
     out.game_id = game_id;

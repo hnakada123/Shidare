@@ -89,11 +89,6 @@ std::string describe(const Position& position, const Move& move) {
     return position.to_sfen() + " " + position.move_to_usi(move);
 }
 
-bool same_move(const Move& lhs, const Move& rhs) {
-    return lhs.from == rhs.from && lhs.to == rhs.to && lhs.piece == rhs.piece &&
-           lhs.promote == rhs.promote && lhs.drop == rhs.drop;
-}
-
 std::string move_list(const Position& position, const std::vector<Move>& moves) {
     std::string text;
     for (const Move& move : moves) text += position.move_to_usi(move) + " ";
@@ -111,7 +106,7 @@ void verify_position(const Position& position) {
     std::vector<Move> buffer;
     position.generate_legal_moves(buffer);
     CHECK_MSG(buffer.size() == legal.size() &&
-                  std::equal(buffer.begin(), buffer.end(), legal.begin(), same_move),
+                  std::equal(buffer.begin(), buffer.end(), legal.begin()),
               position.to_sfen());
 
     // Tactical + Quiet must match an exact partition of legal moves.
@@ -127,10 +122,10 @@ void verify_position(const Position& position) {
         else exp_quiet.push_back(m);
     }
     CHECK_MSG(tactical.size() == exp_tactical.size() &&
-                  std::equal(tactical.begin(), tactical.end(), exp_tactical.begin(), same_move),
+                  std::equal(tactical.begin(), tactical.end(), exp_tactical.begin()),
               position.to_sfen() + " tactical mismatch");
     CHECK_MSG(quiet.size() == exp_quiet.size() &&
-                  std::equal(quiet.begin(), quiet.end(), exp_quiet.begin(), same_move),
+                  std::equal(quiet.begin(), quiet.end(), exp_quiet.begin()),
               position.to_sfen() + " quiet mismatch");
 
     // Single-candidate validation must agree with the complete generated list,
@@ -158,7 +153,7 @@ void verify_position(const Position& position) {
                              random_candidate() % 2 != 0, random_candidate() % 2 != 0};
         }
         const bool expected = std::any_of(legal.begin(), legal.end(), [&](const Move& move) {
-            return same_move(candidate, move);
+            return candidate == move;
         });
         CHECK_MSG(position.is_legal_move(candidate) == expected,
                   position.to_sfen() + " from=" + std::to_string(candidate.from) +
@@ -168,8 +163,8 @@ void verify_position(const Position& position) {
 
     // 合法手を指した後で自玉が取られないこと、make/unmake が局面を完全に戻すこと
     std::vector<Move> reference_checks;
-    Position::FastCheckInfo fast_check_info;
-    position.prepare_fast_check_info(fast_check_info);
+    Position::CheckInfo fast_check_info;
+    position.prepare_check_info(fast_check_info);
     const std::string before = position.to_sfen();
     for (const Move& move : legal) {
         CHECK_MSG(position.is_legal_move(move), describe(position, move));
@@ -181,7 +176,7 @@ void verify_position(const Position& position) {
         CHECK_MSG(work.side_to_move() == enemy, describe(position, move));
         const bool gives_check = reference_in_check(work, enemy);
         CHECK_MSG(position.gives_check(move) == gives_check, describe(position, move));
-        CHECK_MSG(position.gives_check_fast(move, fast_check_info) == gives_check, describe(position, move));
+        CHECK_MSG(position.gives_check(move, fast_check_info) == gives_check, describe(position, move));
         if (gives_check) reference_checks.push_back(move);
         // do_move と同じ局面になること
         Position copied = position;
@@ -201,12 +196,12 @@ void verify_position(const Position& position) {
     // 王手生成は「合法手のうち王手になるもの」と一致し、順序も同じ
     std::vector<Move> checks = position.generate_checking_moves();
     CHECK_MSG(checks.size() == reference_checks.size() &&
-                  std::equal(checks.begin(), checks.end(), reference_checks.begin(), same_move),
+                  std::equal(checks.begin(), checks.end(), reference_checks.begin()),
               position.to_sfen() + "\n  got: " + move_list(position, checks) +
                   "\n  ref: " + move_list(position, reference_checks));
     position.generate_checking_moves(buffer);
     CHECK_MSG(buffer.size() == checks.size() &&
-                  std::equal(buffer.begin(), buffer.end(), checks.begin(), same_move),
+                  std::equal(buffer.begin(), buffer.end(), checks.begin()),
               position.to_sfen());
 }
 
@@ -287,7 +282,7 @@ struct RandomPositions {
     }
 };
 
-void test_random_positions() {
+TEST_CASE(position_random_positions) {
     RandomPositions generator;
     int verified = 0;
     for (int i = 0; i < 1500; ++i) {
@@ -312,7 +307,7 @@ void test_random_positions() {
     CHECK(verified > 3000);
 }
 
-void test_startpos_playouts() {
+TEST_CASE(position_startpos_playouts) {
     std::mt19937_64 rng{7};
     for (int game = 0; game < 40; ++game) {
         Position position;
@@ -340,23 +335,23 @@ std::uint64_t perft(Position& position, int depth) {
     return nodes;
 }
 
-void test_perft() {
+TEST_CASE(position_perft) {
     Position position;
     position.set_startpos();
-    CHECK(perft(position, 1) == 30);
-    CHECK(perft(position, 2) == 900);
-    CHECK(perft(position, 3) == 25470);
-    CHECK(perft(position, 4) == 719731);
+    CHECK_EQ(perft(position, 1), 30);
+    CHECK_EQ(perft(position, 2), 900);
+    CHECK_EQ(perft(position, 3), 25470);
+    CHECK_EQ(perft(position, 4), 719731);
     CHECK(position.set_sfen(kStartposSfen));
     CHECK(position.apply_usi_move("7g7f") && position.apply_usi_move("3c3d") &&
           position.apply_usi_move("8h2b+") && position.apply_usi_move("3a2b") &&
           position.apply_usi_move("2g2f"));
-    CHECK(perft(position, 3) == 277202);
+    CHECK_EQ(perft(position, 3), 277202);
     CHECK(position.set_sfen("4k4/9/9/9/4R4/9/9/9/4K4 w G2P 1"));
-    CHECK(perft(position, 3) == 2702);
+    CHECK_EQ(perft(position, 3), 2702);
 }
 
-void test_special_rules() {
+TEST_CASE(position_special_rules) {
     Position position;
     // 打ち歩詰め: 1b に歩を打つと詰みなので合法手に含まれない
     CHECK(position.set_sfen("8k/6G2/7G1/9/9/9/9/9/9 b PR 1", true));
@@ -409,8 +404,7 @@ void test_special_rules() {
 }
 
 Move find_test_move(const Position& position, const std::string& text) {
-    for (const Move& move : position.generate_legal_moves())
-        if (position.move_to_usi(move) == text) return move;
+    if (const auto move = position.parse_usi_move(text)) return *move;
     CHECK_MSG(false, "missing legal move " + text + " in " + position.to_sfen());
     return {};
 }
@@ -456,12 +450,12 @@ int reference_exchange(Position position, const Move& first) {
     return gains[0];
 }
 
-void test_single_move_validation() {
+TEST_CASE(position_single_move_validation) {
     Position position;
     const auto legal = position.generate_legal_moves();
     const auto expected = [&](const Move& candidate) {
         return std::any_of(legal.begin(), legal.end(), [&](const Move& move) {
-            return same_move(candidate, move);
+            return candidate == move;
         });
     };
     for (int from = 0; from < kSquareCount; ++from) {
@@ -470,7 +464,7 @@ void test_single_move_validation() {
         for (int to = 0; to < kSquareCount; ++to) {
             for (bool promote : {false, true}) {
                 const Move candidate{from, to, piece_type(piece), promote, false};
-                CHECK(position.is_legal_move(candidate) == expected(candidate));
+                CHECK_EQ(position.is_legal_move(candidate), expected(candidate));
             }
         }
     }
@@ -509,7 +503,7 @@ void test_single_move_validation() {
     CHECK(!position.is_legal_move(altered));
 }
 
-void test_static_exchange() {
+TEST_CASE(position_static_exchange) {
     struct Case { const char* sfen; const char* move; int expected; };
     const Case cases[] = {
         // Promotion plus the captured piece in hand turns this apparent loss into a gain.
@@ -534,7 +528,7 @@ void test_static_exchange() {
     }
 }
 
-void test_exchange_playouts() {
+TEST_CASE(position_exchange_playouts) {
     std::mt19937 rng(435);
     for (int game = 0; game < 4; ++game) {
         Position position;
@@ -551,38 +545,38 @@ void test_exchange_playouts() {
     }
 }
 
-void test_search_history() {
+TEST_CASE(position_search_history) {
     Position game;
     const std::array<std::string, 4> cycle = {"5i5h", "5a5b", "5h5i", "5b5a"};
     for (int i = 0; i < 8; ++i) CHECK(game.apply_usi_move(cycle[i % 4]));
     Position search = game;
     const auto original = search.to_sfen();
     const auto original_key = search.transposition_key();
-    std::array<SearchUndo, 4> undos;
+    std::array<MoveUndo, 4> undos;
     std::array<Move, 4> moves;
     Position saved;
     for (int i = 0; i < 4; ++i) {
         moves[i] = find_test_move(search, cycle[i]);
         search.make_search_move(moves[i], undos[i]);
         CHECK(game.apply_usi_move(cycle[i]));
-        CHECK(search.to_sfen() == game.to_sfen());
-        CHECK(search.transposition_key() == game.transposition_key());
-        CHECK(search.terminal_status().outcome == game.terminal_status().outcome);
+        CHECK_EQ(search.to_sfen(), game.to_sfen());
+        CHECK_EQ(search.transposition_key(), game.transposition_key());
+        CHECK_EQ(search.terminal_status().outcome, game.terminal_status().outcome);
         // A copied position can be made independent before the stack is unwound.
         if (i == 2) { saved = search; CHECK(saved.apply_usi_move(cycle[3])); }
     }
-    CHECK(search.terminal_status().reason == TerminalReason::Repetition);
+    CHECK_EQ(search.terminal_status().reason, TerminalReason::Repetition);
     for (int i = 3; i >= 0; --i) search.unmake_search_move(moves[i], undos[i]);
-    CHECK(search.to_sfen() == original);
-    CHECK(search.transposition_key() == original_key);
+    CHECK_EQ(search.to_sfen(), original);
+    CHECK_EQ(search.transposition_key(), original_key);
     CHECK(!search.terminal_status().is_terminal());
-    CHECK(saved.terminal_status().reason == TerminalReason::Repetition);
-    CHECK(saved.transposition_key() == game.transposition_key());
+    CHECK_EQ(saved.terminal_status().reason, TerminalReason::Repetition);
+    CHECK_EQ(saved.transposition_key(), game.transposition_key());
 
     // Same board and same SFEN move count, but different repetition histories.
     Position fresh;
     CHECK(fresh.set_sfen(search.to_sfen()));
-    CHECK(fresh.position_key() == search.position_key());
+    CHECK_EQ(fresh.position_key(), search.position_key());
     CHECK(fresh.transposition_key() != search.transposition_key());
     auto rules = fresh.rules();
     const auto before_rules = fresh.transposition_key();
@@ -591,10 +585,9 @@ void test_search_history() {
     CHECK(fresh.transposition_key() != before_rules);
 
     // Null moves do not count as actual moves and cannot reuse game repetition history.
-    SearchUndo null1, null2;
-    search.make_search_null_move(null1);
-    search.make_search_null_move(null2);
-    CHECK(search.to_sfen() == original);
+    search.make_search_null_move();
+    search.make_search_null_move();
+    CHECK_EQ(search.to_sfen(), original);
     CHECK(search.transposition_key() != original_key);
     for (int i = 0; i < 4; ++i) {
         moves[i] = find_test_move(search, cycle[i]);
@@ -602,23 +595,23 @@ void test_search_history() {
     }
     CHECK(!search.terminal_status().is_terminal());
     for (int i = 3; i >= 0; --i) search.unmake_search_move(moves[i], undos[i]);
-    search.unmake_search_null_move(null2);
-    search.unmake_search_null_move(null1);
-    CHECK(search.transposition_key() == original_key);
-    CHECK(search.to_sfen() == original);
+    search.unmake_search_null_move();
+    search.unmake_search_null_move();
+    CHECK_EQ(search.transposition_key(), original_key);
+    CHECK_EQ(search.to_sfen(), original);
 
     std::vector<Move> buffer;
     search.generate_search_legal_moves(buffer);
     const auto legal = search.generate_search_legal_moves();
     CHECK(buffer.size() == legal.size() &&
-          std::equal(buffer.begin(), buffer.end(), legal.begin(), same_move));
+          std::equal(buffer.begin(), buffer.end(), legal.begin()));
     search.generate_quiescence_moves(buffer);
     const auto tactical = search.generate_quiescence_moves();
     CHECK(buffer.size() == tactical.size() &&
-          std::equal(buffer.begin(), buffer.end(), tactical.begin(), same_move));
+          std::equal(buffer.begin(), buffer.end(), tactical.begin()));
 }
 
-void test_perpetual_search_history() {
+TEST_CASE(position_perpetual_search_history) {
     struct Case {
         const char* sfen;
         std::array<const char*, 4> moves;
@@ -635,24 +628,24 @@ void test_perpetual_search_history() {
         CHECK(game.set_sfen(c.sfen));
         Position search = game;
         const auto key = search.transposition_key();
-        std::array<SearchUndo, 12> undos;
+        std::array<MoveUndo, 12> undos;
         std::array<Move, 12> moves;
         for (int i = 0; i < 12; ++i) {
             moves[i] = find_test_move(search, c.moves[i % 4]);
             search.make_search_move(moves[i], undos[i]);
             CHECK(game.apply_usi_move(c.moves[i % 4]));
-            CHECK(search.terminal_status().outcome == game.terminal_status().outcome);
-            CHECK(search.transposition_key() == game.transposition_key());
+            CHECK_EQ(search.terminal_status().outcome, game.terminal_status().outcome);
+            CHECK_EQ(search.transposition_key(), game.transposition_key());
         }
-        CHECK(search.terminal_status().reason == TerminalReason::PerpetualCheck);
-        CHECK(search.terminal_status().outcome == c.outcome);
+        CHECK_EQ(search.terminal_status().reason, TerminalReason::PerpetualCheck);
+        CHECK_EQ(search.terminal_status().outcome, c.outcome);
         for (int i = 11; i >= 0; --i) search.unmake_search_move(moves[i], undos[i]);
-        CHECK(search.transposition_key() == key);
+        CHECK_EQ(search.transposition_key(), key);
         CHECK(!search.terminal_status().is_terminal());
     }
 }
 
-void test_magic_bitboards_and_incremental_keys() {
+TEST_CASE(position_magic_bitboards_and_incremental_keys) {
     auto ref_ray = [](int from, int dr, int dc, const Bitboard& occ) {
         Bitboard out;
         int r = square_row(from) + dr;
@@ -692,10 +685,10 @@ void test_magic_bitboards_and_incremental_keys() {
                                         ref_ray(sq, 1, -1, occ) | ref_ray(sq, 1, 1, occ);
             const Bitboard ref_b_lance = ref_ray(sq, -1, 0, occ);
             const Bitboard ref_w_lance = ref_ray(sq, 1, 0, occ);
-            CHECK(pos.attacks_from(sq, PieceType::Rook, Color::Black, occ) == ref_rook);
-            CHECK(pos.attacks_from(sq, PieceType::Bishop, Color::Black, occ) == ref_bishop);
-            CHECK(pos.attacks_from(sq, PieceType::Lance, Color::Black, occ) == ref_b_lance);
-            CHECK(pos.attacks_from(sq, PieceType::Lance, Color::White, occ) == ref_w_lance);
+            CHECK_EQ(pos.attacks_from(sq, PieceType::Rook, Color::Black, occ), ref_rook);
+            CHECK_EQ(pos.attacks_from(sq, PieceType::Bishop, Color::Black, occ), ref_bishop);
+            CHECK_EQ(pos.attacks_from(sq, PieceType::Lance, Color::Black, occ), ref_b_lance);
+            CHECK_EQ(pos.attacks_from(sq, PieceType::Lance, Color::White, occ), ref_w_lance);
         }
     }
 
@@ -710,33 +703,20 @@ void test_magic_bitboards_and_incremental_keys() {
         const auto pk_before = game.pawn_key();
         const auto nb_before = game.non_pawn_key(Color::Black);
         const auto nw_before = game.non_pawn_key(Color::White);
-        SearchUndo undo;
+        MoveUndo undo;
         game.make_search_move(mv, undo);
         Position fresh;
         CHECK(fresh.set_sfen(game.to_sfen()));
-        CHECK(game.pawn_key() == fresh.pawn_key());
-        CHECK(game.non_pawn_key(Color::Black) == fresh.non_pawn_key(Color::Black));
-        CHECK(game.non_pawn_key(Color::White) == fresh.non_pawn_key(Color::White));
+        CHECK_EQ(game.pawn_key(), fresh.pawn_key());
+        CHECK_EQ(game.non_pawn_key(Color::Black), fresh.non_pawn_key(Color::Black));
+        CHECK_EQ(game.non_pawn_key(Color::White), fresh.non_pawn_key(Color::White));
         game.unmake_search_move(mv, undo);
-        CHECK(game.pawn_key() == pk_before);
-        CHECK(game.non_pawn_key(Color::Black) == nb_before);
-        CHECK(game.non_pawn_key(Color::White) == nw_before);
+        CHECK_EQ(game.pawn_key(), pk_before);
+        CHECK_EQ(game.non_pawn_key(Color::Black), nb_before);
+        CHECK_EQ(game.non_pawn_key(Color::White), nw_before);
         game.do_move(mv);
     }
 }
 
 }  // namespace
 
-int run_position_tests() {
-    test_magic_bitboards_and_incremental_keys();
-    test_single_move_validation();
-    test_static_exchange();
-    test_exchange_playouts();
-    test_search_history();
-    test_perpetual_search_history();
-    test_perft();
-    test_special_rules();
-    test_startpos_playouts();
-    test_random_positions();
-    return test_support::failure_count();
-}

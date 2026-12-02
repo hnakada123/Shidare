@@ -3,7 +3,7 @@
 // NNUE の入力特徴量の定義（インデックス計算と位相バケット）。
 // types.h だけに依存するヘッダーのみの実装で、エンジン本体（nnue.cpp）と
 // 学習データの共有ローダー（sdata.h, libshidare_sdata.so）が同じ定義を使う。
-// 学習用スクリプト（tools/train_nnue_gpu.py, tools/nnue_data.py）の定数もこの定義に合わせること。
+// 学習側の定数（tools/shidare_tools/nnue_v3.py、tools/nnue_v3_model.py、tools/nnue_data.py）もこの定義に合わせること。
 
 #include <array>
 #include <cstddef>
@@ -124,6 +124,21 @@ inline int v3_bucket_from_material(int hand_total, int promoted_pieces) {
     if (score <= 11) return 5;
     if (score <= 14) return 6;
     return 7;
+}
+
+// 局面の位相バケット。Position（hand_count と piece_bb を持つ型）から数える。
+// このヘッダーを Position に依存させないためテンプレートにしている。
+template <typename PositionT>
+int v3_bucket_of(const PositionT& position) {
+    int hand_total = 0;
+    int promoted = 0;
+    for (const Color color : {Color::Black, Color::White}) {
+        for (int t = 1; t <= 7; ++t) hand_total += position.hand_count(color, static_cast<PieceType>(t));
+        for (int t = static_cast<int>(PieceType::ProPawn); t <= static_cast<int>(PieceType::Dragon); ++t) {
+            promoted += position.piece_bb(color, static_cast<PieceType>(t)).count();
+        }
+    }
+    return v3_bucket_from_material(hand_total, promoted);
 }
 
 }  // namespace nnue_features

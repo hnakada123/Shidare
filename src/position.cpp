@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <limits>
+#include <memory>
 #include <sstream>
 
 namespace shogi {
@@ -461,11 +462,7 @@ void Position::clear() {
     board_key_ = 0;
     pawn_key_ = 0;
     non_pawn_key_ = {0, 0};
-    history_.reset();
-    search_history_ = nullptr;
-    history_seed_ = 0;
-    rep_counts_.fill(0);
-    null_depth_ = 0;
+    reset_history(0);
 }
 
 void Position::clear_board() {
@@ -480,11 +477,7 @@ void Position::set_piece(int square, Color color, PieceType type) {
     if (type != PieceType::Empty) {
         add_piece(square, color, type);
     }
-    history_.reset();
-    search_history_ = nullptr;
-    history_seed_ = 0;
-    rep_counts_.fill(0);
-    null_depth_ = 0;
+    reset_history(0);
 }
 
 bool Position::set_hand_count(Color color, PieceType type, int count) {
@@ -499,11 +492,7 @@ bool Position::set_hand_count(Color color, PieceType type, int count) {
     while (cur > count) {
         remove_hand_piece(color, type);
     }
-    history_.reset();
-    search_history_ = nullptr;
-    history_seed_ = 0;
-    rep_counts_.fill(0);
-    null_depth_ = 0;
+    reset_history(0);
     return true;
 }
 
@@ -512,11 +501,7 @@ void Position::set_side_to_move(Color color) {
         side_to_move_ = color;
         position_key_ ^= zobrist().side_to_move;
         board_key_ ^= zobrist().side_to_move;
-        history_.reset();
-        search_history_ = nullptr;
-        history_seed_ = 0;
-        rep_counts_.fill(0);
-        null_depth_ = 0;
+        reset_history(0);
     }
 }
 
@@ -708,7 +693,8 @@ bool Position::set_sfen(const std::string& sfen, bool tsume) {
         return false;
     }
 
-    rebuild_history();
+    reset_history(0);
+    push_history(mix_context(history_seed_, position_key_), false);
     return true;
 }
 
@@ -771,109 +757,26 @@ void Position::unmake_move(const Move& move, const MoveUndo& undo) {
 }
 
 void Position::do_move_unchecked(const Move& move) {
-    materialize_search_history();
+    drop_history_before_null();
+    const std::uint64_t previous_context = history_context();
     MoveUndo undo;
     make_move(move, undo);
-    append_history();
+    push_history(mix_context(previous_context, position_key_), false);
 }
 
 TerminalStatus Position::search_terminal_status(int search_ply, bool& repeated_in_history) const {
-    repeated_in_history = false;
-    if (null_depth_ != 0 || rep_counts_[position_key_ & 255] >= 2) {
-        int occurrences = 0;
-        std::array<bool, 2> continuous_check = {true, true};
-        std::array<bool, 2> seen_move = {false, false};
-        bool search_loop = false;
-        const auto visit = [&](std::uint64_t key, Color turn, bool in_check, bool inside_search) {
-            if (key == position_key_) {
-                ++occurrences;
-                if (occurrences >= 2) repeated_in_history = true;
-                if (occurrences >= 4) return false;
-                if (inside_search && search_ply > 0 && occurrences >= 2) {
-                    search_loop = true;
-                    return false;
-                }
-            }
-            const int mover = color_index(opposite(turn));
-            seen_move[mover] = true;
-            continuous_check[mover] = continuous_check[mover] && in_check;
-            return true;
-        };
-        bool use_game_history = true;
-        int depth_from_current = 0;
-        for (const SearchUndo* entry = search_history_; entry; entry = entry->previous) {
-            if (entry->null_boundary) { use_game_history = false; break; }
-            const bool inside_search = depth_from_current <= search_ply;
-            if (!visit(entry->key, entry->side_to_move, entry->side_in_check, inside_search)) {
-                use_game_history = false;
-                break;
-            }
-            ++depth_from_current;
-        }
-        if (use_game_history) {
-            for (const HistoryNode* entry = history_.get(); entry; entry = entry->previous.get()) {
-                const bool inside_search = depth_from_current <= search_ply;
-                if (!visit(entry->key, entry->side_to_move, entry->side_in_check, inside_search)) break;
-                ++depth_from_current;
-            }
-        }
-        if (occurrences >= 4 || search_loop) {
-            const int opponent = color_index(opposite(side_to_move_));
-            const int own = color_index(side_to_move_);
-            if (seen_move[opponent] && continuous_check[opponent])
-                return {TerminalOutcome::Win, TerminalReason::PerpetualCheck};
-            if (seen_move[own] && continuous_check[own])
-                return {TerminalOutcome::Loss, TerminalReason::PerpetualCheck};
-            return {TerminalOutcome::Draw, TerminalReason::Repetition};
-        }
-    }
-    if (rules_.entering_king_rule == EnteringKingRule::TryRule) {
-        if (is_try_rule_win(Color::Black)) {
-            return TerminalStatus{
-                side_to_move_ == Color::Black ? TerminalOutcome::Win : TerminalOutcome::Loss,
-                TerminalReason::TryRule,
-            };
-        }
-        if (is_try_rule_win(Color::White)) {
-            return TerminalStatus{
-                side_to_move_ == Color::White ? TerminalOutcome::Win : TerminalOutcome::Loss,
-                TerminalReason::TryRule,
-            };
-        }
-    }
-    if (rules_.max_moves_to_draw > 0 && ply_count_ >= rules_.max_moves_to_draw &&
-        !side_to_move_in_check()) {
-        return TerminalStatus{TerminalOutcome::Draw, TerminalReason::MoveLimit};
-    }
-    if (rules_.entering_king_rule != EnteringKingRule::NoEnteringKing &&
-        rules_.entering_king_rule != EnteringKingRule::TryRule) {
-        if (can_declare_win()) {
-            return TerminalStatus{TerminalOutcome::Win, TerminalReason::DeclarationWin};
-        }
-        if (is_impasse_position()) {
-            const int own_points =
-                impasse_points(side_to_move_) + handicap_entering_king_bonus(side_to_move_);
-            const int opponent_points = impasse_points(opposite(side_to_move_)) +
-                                        handicap_entering_king_bonus(opposite(side_to_move_));
-            const int own_threshold = impasse_threshold(side_to_move_);
-            const int opponent_threshold = impasse_threshold(opposite(side_to_move_));
-            if (own_points >= own_threshold && opponent_points >= opponent_threshold) {
-                return TerminalStatus{TerminalOutcome::Draw, TerminalReason::Impasse};
-            }
-            if (own_points < own_threshold && opponent_points >= opponent_threshold) {
-                return TerminalStatus{TerminalOutcome::Loss, TerminalReason::Impasse};
-            }
-            if (own_points >= own_threshold && opponent_points < opponent_threshold) {
-                return TerminalStatus{TerminalOutcome::Win, TerminalReason::Impasse};
-            }
-        }
-    }
-    return TerminalStatus{};
+    const TerminalStatus repetition = repetition_status(search_ply, &repeated_in_history);
+    if (repetition.is_terminal()) return repetition;
+    return rule_terminal_status(true);
 }
 
 TerminalStatus Position::terminal_status() const {
-    const TerminalStatus repetition = repetition_status();
+    const TerminalStatus repetition = repetition_status(0, nullptr);
     if (repetition.is_terminal()) return repetition;
+    return rule_terminal_status(false);
+}
+
+TerminalStatus Position::rule_terminal_status(bool cached_check) const {
     if (rules_.entering_king_rule == EnteringKingRule::TryRule) {
         if (is_try_rule_win(Color::Black)) {
             return TerminalStatus{
@@ -889,7 +792,7 @@ TerminalStatus Position::terminal_status() const {
         }
     }
     if (rules_.max_moves_to_draw > 0 && ply_count_ >= rules_.max_moves_to_draw &&
-        !is_in_check(side_to_move_)) {
+        !(cached_check ? side_to_move_in_check() : is_in_check(side_to_move_))) {
         return TerminalStatus{TerminalOutcome::Draw, TerminalReason::MoveLimit};
     }
     if (rules_.entering_king_rule != EnteringKingRule::NoEnteringKing &&
@@ -940,7 +843,21 @@ bool Position::can_declare_win() const {
     return !opponent_has_mate_in_one(color);
 }
 
-void Position::prepare_fast_check_info(FastCheckInfo& info) const {
+template <typename Visit>
+void Position::for_each_line_blocker(int king, Color slider_color, Color blocker_color, Visit&& visit) const {
+    const auto& t = tables();
+    Bitboard snipers = aligned_sliders(king, slider_color);
+    while (snipers.any()) {
+        const int sniper = snipers.pop_lsb();
+        const Bitboard blockers = t.between[king][sniper] & occupied_;
+        if (blockers.none() || blockers.more_than_one()) continue;
+        const int blocker = blockers.lsb();
+        if (piece_color(board_[blocker]) != blocker_color) continue;
+        visit(blocker, sniper);
+    }
+}
+
+void Position::prepare_check_info(CheckInfo& info) const {
     const auto& t = tables();
     const Color color = side_to_move_;
     const Color enemy = opposite(color);
@@ -995,32 +912,22 @@ void Position::prepare_fast_check_info(FastCheckInfo& info) const {
     info.direct[type_index(PieceType::Horse)] = king_att | bishop_att;
     info.direct[type_index(PieceType::Dragon)] = king_att | rook_att;
 
-    Bitboard snipers = aligned_sliders(ek, color);
-    while (snipers.any()) {
-        const int sniper = snipers.pop_lsb();
-        const Bitboard blockers = t.between[ek][sniper] & occupied_;
-        if (blockers.none() || blockers.more_than_one()) continue;
-        const int blocker = blockers.lsb();
-        if (piece_color(board_[blocker]) != color) continue;
+    for_each_line_blocker(ek, color, color, [&](int blocker, int sniper) {
         info.discovered.set(blocker);
         info.discovered_squares[info.discovered_count] = blocker;
         info.discovered_lines[info.discovered_count] = t.between[ek][sniper];
         ++info.discovered_count;
-    }
+    });
 }
 
-bool Position::gives_check_fast(const Move& move, const FastCheckInfo& info) const {
+bool Position::gives_check(const Move& move, const CheckInfo& info) const {
     if (!move.is_valid()) return false;
     if (info.fallback) return gives_check(move);
     if (info.king < 0) return false;
     const PieceType landed = move.drop ? move.piece : (move.promote ? promote(move.piece) : move.piece);
     if (info.direct[static_cast<int>(landed)].test(move.to)) return true;
     if (!move.drop && info.discovered.test(move.from)) {
-        for (int i = 0; i < info.discovered_count; ++i) {
-            if (info.discovered_squares[i] == move.from) {
-                return !info.discovered_lines[i].test(move.to);
-            }
-        }
+        return !info.discovered_line(move.from).test(move.to);
     }
     return false;
 }
@@ -1094,11 +1001,7 @@ Position Position::make_null_move() const {
     next.side_to_move_ = opposite(next.side_to_move_);
     next.position_key_ ^= zobrist().side_to_move;
     next.board_key_ ^= zobrist().side_to_move;
-    next.history_.reset();
-    next.search_history_ = nullptr;
-    next.history_seed_ = kNullHistorySeed;
-    next.rep_counts_.fill(0);
-    next.null_depth_ = 0;
+    next.reset_history(kNullHistorySeed);
     return next;
 }
 
@@ -1184,15 +1087,17 @@ std::string Position::to_sfen() const {
     return sfen;
 }
 
-bool Position::apply_usi_move(const std::string& move_text) {
-    const auto legal_moves = generate_legal_moves();
-    const auto it = std::find_if(legal_moves.begin(), legal_moves.end(), [&](const Move& move) {
-        return move_to_usi(move) == move_text;
-    });
-    if (it == legal_moves.end()) {
-        return false;
+std::optional<Move> Position::parse_usi_move(const std::string& move_text) const {
+    for (const Move& move : generate_legal_moves()) {
+        if (move_to_usi(move) == move_text) return move;
     }
-    do_move_unchecked(*it);
+    return std::nullopt;
+}
+
+bool Position::apply_usi_move(const std::string& move_text) {
+    const auto move = parse_usi_move(move_text);
+    if (!move) return false;
+    do_move_unchecked(*move);
     return true;
 }
 
@@ -1341,8 +1246,8 @@ void Position::prepare_gen_state(Color color, GenState& state) const {
     }
     const Color enemy = opposite(color);
     const bool known_not_in_check =
-        search_history_ != nullptr && search_history_->key == position_key_ &&
-        search_history_->side_to_move == color && !search_history_->side_in_check;
+        !history_.empty() && history_.back().key == position_key_ &&
+        history_.back().side_to_move == color && !history_.back().side_in_check;
     if (!known_not_in_check) {
         state.checkers = attackers_to(king_square, enemy);
         state.in_check = state.checkers.any();
@@ -1353,22 +1258,12 @@ void Position::prepare_gen_state(Color color, GenState& state) const {
         }
     }
 
-    Bitboard snipers = aligned_sliders(king_square, enemy);
-    while (snipers.any()) {
-        const int sniper = snipers.pop_lsb();
-        const Bitboard blockers = t.between[king_square][sniper] & occupied_;
-        if (blockers.none() || blockers.more_than_one()) {
-            continue;
-        }
-        const int blocker = blockers.lsb();
-        if (piece_color(board_[blocker]) != color) {
-            continue;
-        }
+    for_each_line_blocker(king_square, enemy, color, [&](int blocker, int sniper) {
         state.pinned.set(blocker);
         state.pin_squares[state.pin_count] = blocker;
         state.pin_lines[state.pin_count] = t.between[king_square][sniper] | t.square_bb[sniper];
         ++state.pin_count;
-    }
+    });
 }
 
 Bitboard Position::GenState::pin_line(int square) const {
@@ -1414,44 +1309,6 @@ Bitboard Position::check_targets(PieceType landing_type,
     }
 }
 
-void Position::prepare_check_info(Color color, CheckInfo& info) const {
-    const auto& t = tables();
-    info.king = find_king(opposite(color));
-    info.filter = false;
-    info.discovered = Bitboard{};
-    info.discovered_count = 0;
-    if (info.king < 0) {
-        return;
-    }
-    // 相手玉に既に王手がかかっている（本来は不正な）局面では従来どおり後段判定にする
-    if (attackers_to(info.king, color).any()) {
-        info.filter = true;
-        return;
-    }
-
-    Bitboard snipers = aligned_sliders(info.king, color);
-    while (snipers.any()) {
-        const int sniper = snipers.pop_lsb();
-        const Bitboard blockers = t.between[info.king][sniper] & occupied_;
-        if (blockers.none() || blockers.more_than_one()) {
-            continue;
-        }
-        const int blocker = blockers.lsb();
-        if (piece_color(board_[blocker]) != color) {
-            continue;
-        }
-        info.discovered.set(blocker);
-        info.discovered_squares[info.discovered_count] = blocker;
-        info.discovered_lines[info.discovered_count] = t.between[info.king][sniper];
-        ++info.discovered_count;
-    }
-
-    for (int index = 1; index < kHandPieceKinds; ++index) {
-        info.drop_targets[index] =
-            check_targets(static_cast<PieceType>(index), color, info.king, occupied_);
-    }
-}
-
 void Position::generate_king_moves(const GenState& state,
                                    MoveSelection selection,
                                    const CheckInfo* check_info,
@@ -1464,7 +1321,7 @@ void Position::generate_king_moves(const GenState& state,
     }
     const Color enemy = opposite(color);
     Bitboard targets = t.step_from[color_index(color)][type_index(PieceType::King)][from];
-    const bool direct_checks = check_info != nullptr && !check_info->filter;
+    const bool direct_checks = check_info != nullptr && !check_info->fallback;
     if (selection == MoveSelection::Quiet) {
         targets &= ~occupied_;
     } else if (selection == MoveSelection::Tactical && !state.in_check && !direct_checks) {
@@ -1512,7 +1369,7 @@ void Position::generate_piece_moves(const GenState& state,
     const int c = color_index(color);
     const int ec = color_index(opposite(color));
     const int ti = type_index(type);
-    const bool direct_checks = check_info != nullptr && !check_info->filter;
+    const bool direct_checks = check_info != nullptr && !check_info->fallback;
     Bitboard pieces = piece_bb_[c][ti];
     if (pieces.none()) {
         return;
@@ -1532,12 +1389,8 @@ void Position::generate_piece_moves(const GenState& state,
     Bitboard plain_static;
     Bitboard promo_static;
     if (direct_checks) {
-        plain_static = (ti >= 1 && ti < kHandPieceKinds)
-                           ? check_info->drop_targets[ti]
-                           : check_targets(type, color, check_info->king, occupied_);
-        if (promotable) {
-            promo_static = check_targets(promote(type), color, check_info->king, occupied_);
-        }
+        plain_static = check_info->direct[ti];
+        if (promotable) promo_static = check_info->direct[type_index(promote(type))];
     }
     while (pieces.any()) {
         const int from = pieces.pop_lsb();
@@ -1707,7 +1560,7 @@ void Position::add_drop_moves(const GenState& state,
     const auto& t = tables();
     const Color color = state.color;
     const int c = color_index(color);
-    const bool direct_checks = check_info != nullptr && !check_info->filter;
+    const bool direct_checks = check_info != nullptr && !check_info->fallback;
     const Bitboard empty = t.all_squares & ~occupied_ & state.move_mask;
 
     Bitboard pawn_files;
@@ -1728,7 +1581,7 @@ void Position::add_drop_moves(const GenState& state,
             targets &= ~pawn_files;  // 二歩
         }
         if (direct_checks) {
-            targets &= check_info->drop_targets[index];
+            targets &= check_info->direct[index];
         }
 
         while (targets.any()) {
@@ -1809,7 +1662,7 @@ void Position::generate_moves(std::vector<Move>& moves,
     CheckInfo info;
     const CheckInfo* check_info = nullptr;
     if (selection == MoveSelection::Checking) {
-        prepare_check_info(color, info);
+        prepare_check_info(info);
         if (info.king < 0) {
             return;  // 王手をかける相手玉がない
         }
@@ -1967,15 +1820,7 @@ bool Position::has_evasion(int king_square, bool allow_drops) const {
 
     // ピンされた駒は王手駒を取ることも合駒することもできない
     Bitboard pinned;
-    Bitboard snipers = aligned_sliders(king_square, enemy);
-    while (snipers.any()) {
-        const int sniper = snipers.pop_lsb();
-        const Bitboard blockers = t.between[king_square][sniper] & occupied_;
-        if (blockers.any() && !blockers.more_than_one() &&
-            piece_color(board_[blockers.lsb()]) == color) {
-            pinned |= blockers;
-        }
-    }
+    for_each_line_blocker(king_square, enemy, color, [&](int blocker, int) { pinned.set(blocker); });
     const Bitboard movers = color_bb_[c] & ~pinned & ~t.square_bb[king_square];
 
     // 王手駒を取る
@@ -2039,8 +1884,7 @@ bool Position::is_in_check(Color color) const {
 }
 
 bool Position::side_to_move_in_check() const {
-    if (search_history_) return search_history_->side_in_check;
-    if (history_) return history_->side_in_check;
+    if (!history_.empty()) return history_.back().side_in_check;
     return is_in_check(side_to_move_);
 }
 
@@ -2067,7 +1911,7 @@ bool Position::piece_attacks_square(int from, int target, PieceType type, Color 
 }
 
 std::uint64_t Position::history_context() const {
-    return search_history_ ? search_history_->context : (history_ ? history_->context : history_seed_);
+    return history_.empty() ? history_seed_ : history_.back().context;
 }
 
 std::uint64_t Position::transposition_key() const {
@@ -2078,122 +1922,85 @@ std::uint64_t Position::transposition_key() const {
                                 static_cast<unsigned>(rules_.generate_all_legal_moves));
 }
 
-void Position::make_search_move(const Move& move, SearchUndo& undo) {
-    undo.previous = search_history_;
+void Position::make_search_move(const Move& move, MoveUndo& undo) {
     const std::uint64_t previous_context = history_context();
-    make_move(move, undo.move);
-    undo.key = position_key_;
-    undo.context = mix_context(previous_context, undo.key);
-    undo.side_to_move = side_to_move_;
-    undo.side_in_check = is_in_check(side_to_move_);
-    undo.null_boundary = false;
-    search_history_ = &undo;
-    if (null_depth_ == 0) ++rep_counts_[undo.key & 255];
+    make_move(move, undo);
+    push_history(mix_context(previous_context, position_key_), false);
 }
 
-void Position::unmake_search_move(const Move& move, const SearchUndo& undo) {
-    if (null_depth_ == 0) --rep_counts_[undo.key & 255];
-    search_history_ = undo.previous;
-    unmake_move(move, undo.move);
+void Position::unmake_search_move(const Move& move, const MoveUndo& undo) {
+    if (null_depth_ == 0) --rep_counts_[history_.back().key & 255];
+    history_.pop_back();
+    unmake_move(move, undo);
 }
 
-void Position::make_search_null_move(SearchUndo& undo) {
-    undo.previous = search_history_;
-    undo.move = MoveUndo{};
+void Position::make_search_null_move() {
     side_to_move_ = opposite(side_to_move_);
     position_key_ ^= zobrist().side_to_move;
     board_key_ ^= zobrist().side_to_move;
-    undo.key = position_key_;
-    undo.context = mix_context(kNullHistorySeed, position_key_);
-    undo.side_to_move = side_to_move_;
-    undo.side_in_check = is_in_check(side_to_move_);
-    undo.null_boundary = true;
-    search_history_ = &undo;
     ++null_depth_;
+    push_history(mix_context(kNullHistorySeed, position_key_), true);
 }
 
-void Position::unmake_search_null_move(const SearchUndo& undo) {
+void Position::unmake_search_null_move() {
+    history_.pop_back();
     --null_depth_;
-    search_history_ = undo.previous;
     side_to_move_ = opposite(side_to_move_);
     position_key_ ^= zobrist().side_to_move;
     board_key_ ^= zobrist().side_to_move;
 }
 
-void Position::rebuild_history() {
-    search_history_ = nullptr;
-    history_seed_ = 0;
+void Position::reset_history(std::uint64_t seed) {
+    history_.clear();
+    history_seed_ = seed;
     rep_counts_.fill(0);
     null_depth_ = 0;
-    history_ = std::make_shared<HistoryNode>(HistoryNode{
-        repetition_key(), side_to_move_, is_in_check(side_to_move_),
-        mix_context(history_seed_, position_key_), nullptr});
-    ++rep_counts_[position_key_ & 255];
 }
 
-void Position::materialize_search_history() {
-    if (!search_history_) return;
-    std::vector<const SearchUndo*> entries;
-    bool hit_null = false;
-    for (const SearchUndo* entry = search_history_; entry; entry = entry->previous) {
-        if (entry->null_boundary) {
-            history_.reset();
-            history_seed_ = entry->context;
-            hit_null = true;
-            break;
-        }
-        entries.push_back(entry);
-    }
-    if (hit_null) {
-        rep_counts_.fill(0);
-        null_depth_ = 0;
-    }
-    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-        const SearchUndo& entry = **it;
-        history_ = std::make_shared<HistoryNode>(HistoryNode{
-            entry.key, entry.side_to_move, entry.side_in_check, entry.context, history_});
-        if (hit_null) ++rep_counts_[entry.key & 255];
-    }
-    search_history_ = nullptr;
-}
-
-void Position::append_history() {
-    history_ = std::make_shared<HistoryNode>(HistoryNode{
-        repetition_key(), side_to_move_, is_in_check(side_to_move_),
-        mix_context(history_context(), position_key_), history_});
+void Position::push_history(std::uint64_t context, bool null_boundary) {
+    history_.push_back({position_key_, context, side_to_move_, is_in_check(side_to_move_), null_boundary});
     if (null_depth_ == 0) ++rep_counts_[position_key_ & 255];
 }
 
-std::uint64_t Position::repetition_key() const { return position_key_; }
+// 対局の手として進める前に、最後のパスより前の記録を捨てる。パスの直後の局面の文脈を
+// 起点にし、それ以後の記録だけで千日手を数え直す。
+void Position::drop_history_before_null() {
+    if (null_depth_ == 0) return;
+    std::size_t boundary = history_.size();
+    while (boundary > 0 && !history_[boundary - 1].null_boundary) --boundary;
+    history_seed_ = history_[boundary - 1].context;
+    history_.erase(history_.begin(), history_.begin() + static_cast<std::ptrdiff_t>(boundary));
+    rep_counts_.fill(0);
+    null_depth_ = 0;
+    for (const StateRecord& record : history_) ++rep_counts_[record.key & 255];
+}
 
-TerminalStatus Position::repetition_status() const {
-    if (null_depth_ == 0 && rep_counts_[position_key_ & 255] < 4) {
-        return {};
-    }
+TerminalStatus Position::repetition_status(int search_ply, bool* repeated_in_history) const {
+    if (repeated_in_history) *repeated_in_history = false;
+    // 同じ局面が足切りの回数に満たなければ、記録をたどらない。
+    const int needed = repeated_in_history ? 2 : 4;
+    if (null_depth_ == 0 && rep_counts_[position_key_ & 255] < needed) return {};
     int occurrences = 0;
     std::array<bool, 2> continuous_check = {true, true};
     std::array<bool, 2> seen_move = {false, false};
-    const auto visit = [&](std::uint64_t key, Color turn, bool in_check) {
-        if (key == position_key_ && ++occurrences >= 4) return false;
-        const int mover = color_index(opposite(turn));
+    bool search_loop = false;
+    int depth_from_current = 0;
+    for (auto it = history_.rbegin(); it != history_.rend(); ++it, ++depth_from_current) {
+        if (it->null_boundary) break;
+        if (it->key == position_key_) {
+            ++occurrences;
+            if (occurrences >= 4) break;
+            if (search_ply > 0 && depth_from_current <= search_ply && occurrences >= 2) {
+                search_loop = true;
+                break;
+            }
+        }
+        const int mover = color_index(opposite(it->side_to_move));
         seen_move[mover] = true;
-        continuous_check[mover] = continuous_check[mover] && in_check;
-        return true;
-    };
-    bool use_game_history = true;
-    for (const SearchUndo* entry = search_history_; entry; entry = entry->previous) {
-        if (entry->null_boundary) { use_game_history = false; break; }
-        if (!visit(entry->key, entry->side_to_move, entry->side_in_check)) {
-            use_game_history = false;
-            break;
-        }
+        continuous_check[mover] = continuous_check[mover] && it->side_in_check;
     }
-    if (use_game_history) {
-        for (const HistoryNode* entry = history_.get(); entry; entry = entry->previous.get()) {
-            if (!visit(entry->key, entry->side_to_move, entry->side_in_check)) break;
-        }
-    }
-    if (occurrences < 4) return {};
+    if (repeated_in_history) *repeated_in_history = occurrences >= 2;
+    if (occurrences < 4 && !search_loop) return {};
     const int opponent = color_index(opposite(side_to_move_));
     const int own = color_index(side_to_move_);
     if (seen_move[opponent] && continuous_check[opponent])

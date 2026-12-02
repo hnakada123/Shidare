@@ -2,7 +2,7 @@
 
 #include <array>
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,18 +31,6 @@ struct MoveUndo {
     int captured = 0;  // 取った駒（符号付き）。取っていなければ 0
 };
 
-// Stack-owned search history. Keep each undo alive until its matching unmake;
-// copies of a searching Position share these ancestors until do_move materializes them.
-struct SearchUndo {
-    MoveUndo move;
-    const SearchUndo* previous = nullptr;
-    std::uint64_t key = 0;
-    std::uint64_t context = 0;
-    Color side_to_move = Color::Black;
-    bool side_in_check = false;
-    bool null_boundary = false;
-};
-
 class Position {
 public:
     Position();
@@ -53,6 +41,8 @@ public:
     void set_piece(int square, Color color, PieceType type);
     bool set_hand_count(Color color, PieceType type, int count);
     void set_side_to_move(Color color);
+    // USI 形式の指し手に一致する合法手。なければ nullopt。
+    std::optional<Move> parse_usi_move(const std::string& move_text) const;
     bool apply_usi_move(const std::string& move_text);
     void set_rules(const PositionRules& rules) { rules_ = rules; }
     const PositionRules& rules() const { return rules_; }
@@ -74,15 +64,18 @@ public:
     // Validate one candidate (e.g. a transposition-table move) without generating
     // the full move list. Malformed encodings are rejected before indexing tables.
     bool is_legal_move(const Move& move) const;
+    // 対局を 1 手進める。千日手の判定に使う履歴にも記録する。
     bool do_move(const Move& move);
     // 履歴を更新しない軽量な着手と待った。千日手判定を伴わない探索用で、
     // unmake_move は対応する make_move の直後に同じ手で呼ぶこと。
     void make_move(const Move& move, MoveUndo& undo);
     void unmake_move(const Move& move, const MoveUndo& undo);
-    void make_search_move(const Move& move, SearchUndo& undo);
-    void unmake_search_move(const Move& move, const SearchUndo& undo);
-    void make_search_null_move(SearchUndo& undo);
-    void unmake_search_null_move(const SearchUndo& undo);
+    // 履歴にも記録する探索用の着手と待った。入れ子の順に戻すこと。
+    void make_search_move(const Move& move, MoveUndo& undo);
+    void unmake_search_move(const Move& move, const MoveUndo& undo);
+    // 探索用のパス。パスをまたいだ局面とは千日手を数えない。
+    void make_search_null_move();
+    void unmake_search_null_move();
     // Includes rule, move-limit and repetition history context; position_key remains a board key.
     std::uint64_t transposition_key() const;
     TerminalStatus terminal_status() const;
@@ -91,18 +84,20 @@ public:
     // whether the current position already appeared earlier in the game/search.
     TerminalStatus search_terminal_status(int search_ply, bool& repeated_in_history) const;
     bool can_declare_win() const;
-    struct FastCheckInfo {
-        int king = -1;
-        bool fallback = false;
-        Bitboard discovered;
+
+    // 手番側の指し手が相手玉に王手をかけるかを、手ごとに少ない計算で判定するための情報。
+    struct CheckInfo {
+        int king = -1;          // 相手玉の升（なければ -1）
+        bool fallback = false;  // 相手玉に既に王手がかかった不正局面。gives_check(move) で判定する
+        Bitboard discovered;    // 動くと開き王手になる自駒
         int discovered_count = 0;
         std::array<int, 8> discovered_squares{};
-        std::array<Bitboard, 8> discovered_lines{};
-        std::array<Bitboard, 15> direct{};
+        std::array<Bitboard, 8> discovered_lines{};  // 候補ごとに、遮っている線（玉と飛び駒の間）
+        std::array<Bitboard, 15> direct{};           // 駒種ごとに、その駒が着くと直接王手になる升
+        Bitboard discovered_line(int square) const;
     };
-    void prepare_fast_check_info(FastCheckInfo& info) const;
-    bool gives_check_fast(const Move& move, const FastCheckInfo& info) const;
-
+    void prepare_check_info(CheckInfo& info) const;
+    bool gives_check(const Move& move, const CheckInfo& info) const;
     bool gives_check(const Move& move) const;
     int static_exchange_eval(const Move& move) const;
     Position make_null_move() const;
@@ -142,12 +137,13 @@ public:
     static Bitboard between_squares(int from, int to);
 
 private:
-    struct HistoryNode {
-        std::uint64_t key = 0;
+    // 千日手・連続王手の判定と置換表の文脈に使う、1 局面分の記録。
+    struct StateRecord {
+        std::uint64_t key = 0;      // position_key
+        std::uint64_t context = 0;  // 開始局面からの経路を混ぜた値
         Color side_to_move = Color::Black;
         bool side_in_check = false;
-        std::uint64_t context = 0;
-        std::shared_ptr<const HistoryNode> previous;
+        bool null_boundary = false;  // パスの直後。これより前の局面とは千日手を数えない
     };
 
     enum class MoveSelection : int {
@@ -172,18 +168,6 @@ private:
         Bitboard pin_line(int square) const;
     };
 
-    // 王手生成のための相手玉まわりの情報
-    struct CheckInfo {
-        int king = -1;         // 相手玉の升
-        bool filter = false;   // true なら gives_check で後段判定する
-        Bitboard discovered;   // 開き王手候補の自駒
-        int discovered_count = 0;
-        std::array<int, 8> discovered_squares{};
-        std::array<Bitboard, 8> discovered_lines{};  // 候補ごとに遮っている線
-        std::array<Bitboard, 15> drop_targets{};     // 駒種ごとに打って王手になる升
-        Bitboard discovered_line(int square) const;
-    };
-
     std::array<int, kSquareCount> board_{};
     std::array<std::array<int, kHandPieceKinds>, 2> hands_{};
     std::array<Bitboard, 2> color_bb_{};
@@ -196,9 +180,12 @@ private:
     std::uint64_t board_key_ = 0;
     std::uint64_t pawn_key_ = 0;
     std::array<std::uint64_t, 2> non_pawn_key_{};
-    std::shared_ptr<const HistoryNode> history_;
-    const SearchUndo* search_history_ = nullptr;
+    // 開始局面（set_sfen）から現局面までの記録。末尾が現局面。
+    // 盤面を直接編集した後と make_null_move の後は空から始まる。
+    std::vector<StateRecord> history_;
+    // history_ が空のとき（またはパスで切り詰めた後）の文脈
     std::uint64_t history_seed_ = 0;
+    // パスをまたがない記録の position_key の下位 8 bit ごとの数（千日手判定の足切り）
     std::array<std::uint16_t, 256> rep_counts_{};
     int null_depth_ = 0;
     PositionRules rules_{};
@@ -213,7 +200,10 @@ private:
                         bool enforce_pawn_drop_mate,
                         MoveSelection selection) const;
     void prepare_gen_state(Color color, GenState& state) const;
-    void prepare_check_info(Color color, CheckInfo& info) const;
+    // king と slider_color の飛び駒の間にちょうど 1 枚だけある blocker_color の駒ごとに
+    // visit(blocker, sniper) を呼ぶ（ピン・開き王手の候補）。
+    template <typename Visit>
+    void for_each_line_blocker(int king, Color slider_color, Color blocker_color, Visit&& visit) const;
     void generate_king_moves(const GenState& state,
                              MoveSelection selection,
                              const CheckInfo* check_info,
@@ -257,12 +247,16 @@ private:
                                        const Move& move,
                                        PieceType moved_type) const;
     bool is_square_attacked_after_king_move(int square, Color by, int king_from) const;
-    void rebuild_history();
-    void append_history();
-    void materialize_search_history();
+    void reset_history(std::uint64_t seed);
+    void push_history(std::uint64_t context, bool null_boundary);
+    void drop_history_before_null();
     std::uint64_t history_context() const;
-    TerminalStatus repetition_status() const;
-    std::uint64_t repetition_key() const;
+    // 千日手・連続王手の千日手。search_ply > 0 なら、根から search_ply 手以内の探索経路で
+    // 2 回目に現れた局面も千日手とする。repeated_in_history には 2 回以上現れたかを返す。
+    TerminalStatus repetition_status(int search_ply, bool* repeated_in_history) const;
+    // 千日手以外の規則（トライ・手数制限・入玉宣言・持将棋）による終局。
+    // cached_check なら、手数制限の王手の確認に履歴に記録した王手の有無を使う。
+    TerminalStatus rule_terminal_status(bool cached_check) const;
     std::vector<Move> generate_legal_moves(bool include_drops,
                                            bool enforce_pawn_drop_mate,
                                            MoveSelection selection) const;

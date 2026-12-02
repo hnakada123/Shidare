@@ -37,7 +37,7 @@ cmake --build build-avx2 --parallel 4
 ctest --test-dir build-avx2 --output-on-failure
 ```
 
-実行ファイルは `build/shidare`、合法手・終局の検証器は `build/shidare_match_referee` です。Python 3 があると Python の検証も CTest に登録されます。NumPy がない場合は NNUE 学習テストの該当項目がスキップされ、NumPy/SciPy がない場合は HCE 調整テストが登録されません。学習まで検証する環境は次の手順で用意できます。
+実行ファイルは `build/shidare`、合法手・終局の検証器は `build/shidare_match_referee` です。C++ 単体テストは `build/shidare_tests` 単体でも実行でき、`build/shidare_tests --list` でテスト名を一覧し、`build/shidare_tests nnue_v3` のように名前の一部を渡すと該当するテストだけを実行します。Python 3 があると Python の検証も CTest に登録されます。NumPy がない場合は NNUE 学習テストの該当項目がスキップされ、NumPy/SciPy がない場合は HCE 調整テストが登録されません。学習まで検証する環境は次の手順で用意できます。
 
 ```sh
 python3 -m venv .venv
@@ -178,7 +178,7 @@ bash tools/setup_gpu_venv.sh
   --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce --swa-epochs 4
 ```
 
-`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。また `train_nnue_gpu.py` は `--resume` によるファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）のSHA-256は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue_v3.py`、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
+`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。全オプション（判定勝ち・判定引き分けの閾値、`--usi-depth` など）は `shidare_datagen --help` で確認できます。外部で作った教師データ（JSONL）は `--convert-jsonl` で `.sdata` に変換できます。`score_cp` と `wdl`（1=勝ち、0.5=引き分け、0=負け）は同じ視点の値として扱い、`"perspective": "black"` なら後手番の局面で両方を手番側の視点に直します。また `train_nnue_gpu.py` は `--resume` によるファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）のSHA-256は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue_v3.py`、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
 
 教師には情報出力の間隔を0に設定し、短い探索でも評価値を採取します。初期化失敗や定跡使用を検出した場合は停止します。各分割の生成中はその分割の局面をメモリに保持するため、`--games` を小さくして `--shards` を増やすことでメモリを抑えられます。局面数やネットワーク幅の増加だけでは棋力向上を保証しません。
 
@@ -362,7 +362,20 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 
 置換表はロックレス XOR 方式の 64 バイト整列クラスタで構成され、通常ノードでは盤面・持駒・手番・ルール（および引き分け手数上限付近の手数）に基づく位置キーで合流局面を再利用します。履歴中に千日手候補が現れた局面や探索中に反復を検出した経路では履歴込みキー・保存抑止に切り替えることで千日手・連続王手の千日手の誤判定を防ぎます。`UseMoveHints=true` を有効にすると、別途保持する手ヒント表から最善手候補を補完します（既定 `false`）。
 
-並列探索では、通常の単一 PV 探索に深さスタッガリングを用いた Lazy SMP を採用し、複数スレッドがロックレス置換表を共有して独立に反復深化します（MultiPV・反駁手順表示・棋力制限などでは従来のルート並列探索を使用します）。手生成は置換表の手→得な駒取り・成り→静かな手→損な駒取りの段階的生成と部分選択を行い、キラー手・カウンター手・2手先読みの continuation / followup history・capture history で並べ替えます。評価関数は既定 HCE の静的評価キャッシュをワーカーごとに保持し、持ち時間対局では進行度に応じた残り手数見積もり・最善手の安定性・評価下落・ルート手ノード比率・強制手／詰み確定の早期終了を組み合わせて目標時間を調整します。
+並列探索では、通常の単一 PV 探索に深さスタッガリングを用いた Lazy SMP を採用し、複数スレッドがロックレス置換表を共有して独立に反復深化します（MultiPV・反駁手順表示・棋力制限などでは従来のルート並列探索を使用します）。補助スレッドは主スレッドと同じ根の探索部品（手の並べ替え・aspiration window・根での LMR と再探索）を使い、`UseMoveHints=true` の手ヒントも同じように参照します。手生成は置換表の手→得な駒取り・成り→静かな手→損な駒取りの段階的生成と部分選択を行い、キラー手・カウンター手・2手先読みの continuation / followup history・capture history で並べ替えます。評価関数は既定 HCE の静的評価キャッシュをワーカーごとに保持し、持ち時間対局では進行度に応じた残り手数見積もり・最善手の安定性・評価下落・ルート手ノード比率・強制手／詰み確定の早期終了を組み合わせて目標時間を調整します。
+
+### ソースの構成
+
+| ファイル | 内容 |
+| --- | --- |
+| `src/search.cpp` | 探索の入口 `Search` と、1 回の探索の段取り（詰みの事前確認、反復深化、根の手の分担、Lazy SMP と投票） |
+| `src/search_root.cpp` | 根の探索部品（手の並べ替え、aspiration window、PVS・MultiPV、Lazy SMP の補助スレッドの反復深化） |
+| `src/search_worker.cpp` | ノード探索（negamax、静止探索、詰みの確認）と手の並べ替えの履歴表 |
+| `src/search_eval.cpp` | 探索中の静的評価（NNUE の差分更新、HCE の評価キャッシュ）。探索側は評価関数の形式を区別しない |
+| `src/search_params.h` | 評価関数の種類ごとの探索定数と、評価値の値域 |
+| `src/position.cpp` | 局面、指し手生成、千日手・終局判定。千日手判定用の履歴は局面ごとに 1 本の配列で持つ |
+
+単一スレッドの `bench` はノード数まで決定的です。探索の構造を変えるときは、`bench depth 10` などのノード数が変わらないことを確かめると、意図しない挙動の変化を検出できます。
 
 ## ライセンス
 

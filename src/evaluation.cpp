@@ -381,7 +381,7 @@ EvaluationFeatures extract_evaluation_features(const Position& position) {
                 if (major_count < 8) majors[major_count++] = {color, type, valid_att};
                 break;
             case PieceType::Horse: {
-                if (mob_w[8] || mob_w[9]) {
+                if (mob_w[8] != 0 || mob_w[9] != 0) {
                     const int st = (position.step_attacks_from(square, PieceType::Horse, color) & ~own_occ).count();
                     const int tot = valid_att.count();
                     features[Mobility] += sign * ((tot - st) * mob_w[8] + st * mob_w[9]);
@@ -391,7 +391,7 @@ EvaluationFeatures extract_evaluation_features(const Position& position) {
                 break;
             }
             case PieceType::Dragon: {
-                if (mob_w[10] || mob_w[11]) {
+                if (mob_w[10] != 0 || mob_w[11] != 0) {
                     const int st = (position.step_attacks_from(square, PieceType::Dragon, color) & ~own_occ).count();
                     const int tot = valid_att.count();
                     features[Mobility] += sign * ((tot - st) * mob_w[10] + st * mob_w[11]);
@@ -476,7 +476,7 @@ EvaluationFeatures extract_evaluation_features(const Position& position) {
     }
 
     // Defended pawns bonus (fast bitboard popcount)
-    if (st_w[4] || st_w[5]) {
+    if (st_w[4] != 0 || st_w[5] != 0) {
         const int def_pawns =
             (position.piece_bb(Color::Black, PieceType::Pawn) & attacks.all[0]).count() -
             (position.piece_bb(Color::White, PieceType::Pawn) & attacks.all[1]).count();
