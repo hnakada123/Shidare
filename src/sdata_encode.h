@@ -1,7 +1,7 @@
 #pragma once
 
-// 局面から SdataRecord を作る（tools/datagen.cpp とテスト用）。
-// Position を使うため shidare_tsume のリンクが必要。共有ローダーは tools/sdata.h だけを使う。
+// 局面から SdataRecord を作る（tools/native/datagen.cpp とテスト用）。
+// Position を使うため shidare_tsume のリンクが必要。共有ローダーは sdata.h だけを使う。
 
 #include "position.h"
 #include "sdata.h"

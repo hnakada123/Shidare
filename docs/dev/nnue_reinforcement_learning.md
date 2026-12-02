@@ -57,7 +57,7 @@ flowchart LR
 
 ## 3. データ形式と自己対局データ生成
 
-実装ファイル: `tools/sdata.h`（レコード形式と特徴量の復元）, `tools/sdata_encode.h`（局面からの作成）, `src/nnue_features.h`（エンジンと共有する特徴量定義）, `tools/datagen.cpp`, `tools/sdata_loader.cpp`
+実装ファイル: `src/sdata.h`（レコード形式と特徴量の復元）, `src/sdata_encode.h`（局面からの作成）, `src/nnue_features.h`（エンジンと共有する特徴量定義）, `tools/native/datagen.cpp`, `tools/native/sdata_loader.cpp`
 
 ### 3.1 `.sdata` バイナリ形式（112 バイト固定長）
 `SdataRecord` はパディングなしの 112 バイト固定長構造体で、すべての評価値・勝敗ラベルは**手番側（side-to-move）視点**で統一されています。

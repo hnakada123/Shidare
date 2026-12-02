@@ -1,7 +1,7 @@
 #pragma once
 
 // NNUE 学習データ（.sdata）の固定長レコードと、そこから v3 特徴量を復元する処理。
-// libshidare_sdata.so（tools/sdata_loader.cpp）がエンジン本体をリンクせずに使えるよう、
+// libshidare_sdata.so（tools/native/sdata_loader.cpp）がエンジン本体をリンクせずに使えるよう、
 // types.h と nnue_features.h だけに依存する。局面からレコードを作る処理は sdata_encode.h にある。
 
 #include "nnue_features.h"
