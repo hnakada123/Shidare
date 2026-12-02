@@ -11,14 +11,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import queue
 import re
 import sqlite3
-import subprocess
-import threading
-import time
 
-START_KEY = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -'
+from shidare_tools.files import atomic_write, digest_file
+from shidare_tools.cli import positive
+from shidare_tools.usi import LineProcess, START_KEY, key, parse_search
+
 START_ROWS = [
     '-KY-KE-GI-KI-OU-KI-GI-KE-KY', '*-HI*****-KA*', '-FU' * 9,
     '*' * 9, '*' * 9, '*' * 9, '+FU' * 9, '*+KA*****+HI*',
@@ -28,18 +27,6 @@ MOVE_RE = re.compile(r'[+-](?:00|[1-9][1-9])[1-9][1-9](?:FU|KY|KE|GI|KI|KA|HI|OU
 GOOD_ENDINGS = {'%TORYO', '%SENNICHITE', '%JISHOGI', '%KACHI'}
 SCHEMA_VERSION = 1
 ANALYSIS_VERSION = 2
-
-
-def digest_file(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b''):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def key(sfen):
-    return ' '.join(sfen.split()[:3])
 
 
 class Rejected(ValueError):
@@ -110,73 +97,6 @@ def parse_csa(data, min_rating, min_plies):
     if min(rates.values()) < min_rating:
         raise Rejected('low_rating')
     return names, rates, ending, moves
-
-
-class LineProcess:
-    def __init__(self, command):
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=None, text=True, encoding='utf-8', bufsize=1)
-        self.lines = queue.Queue()
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        try:
-            self.reader.start()
-        except BaseException:
-            # __enter__ より前の失敗でも子プロセスとパイプを残さない。
-            self.process.kill()
-            self.process.communicate()
-            raise
-
-    def _read(self):
-        for line in self.process.stdout:
-            self.lines.put(line.rstrip('\r\n'))
-        self.lines.put(None)
-
-    def send(self, line):
-        self.process.stdin.write(line + '\n')
-        self.process.stdin.flush()
-
-    def receive(self, timeout=60):
-        try:
-            line = self.lines.get(timeout=timeout)
-        except queue.Empty:
-            raise RuntimeError('Worker response timed out') from None
-        if line is None:
-            raise RuntimeError('Worker exited unexpectedly')
-        return line
-
-    def until(self, prefix, timeout=60):
-        deadline = time.monotonic() + timeout
-        lines = []
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError('Engine response timed out')
-            line = self.receive(remaining)
-            lines.append(line)
-            if line.startswith(prefix):
-                return lines
-
-    def close(self):
-        try:
-            try:
-                # 既に終了した子プロセスの stdin も明示的に閉じる。
-                self.process.stdin.close()
-            except BrokenPipeError:
-                pass
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        finally:
-            self.reader.join(timeout=5)
-            self.process.stdout.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
 
 
 def validate_game(worker, moves, max_ply):
@@ -288,31 +208,6 @@ def collect_candidates(db, args):
     candidates.sort(key=lambda p: (-sum(e['weight'] for e in p['entries']),
                                    len(p['history']), p['key']))
     return candidates[:args.max_positions]
-
-
-def parse_search(lines):
-    """Keep exact scores by completed depth, preserving mate/centipawn distinction."""
-    depths = defaultdict(dict)
-    for line in lines:
-        fields = line.split()
-        if not line.startswith('info depth ') or 'score' not in fields or 'pv' not in fields:
-            continue
-        if 'lowerbound' in fields or 'upperbound' in fields:
-            continue
-        depth = int(fields[2])
-        i = fields.index('score')
-        kind, value = fields[i + 1:i + 3]
-        if kind not in ('cp', 'mate') or value in ('+', '-'):
-            continue
-        pv = fields[fields.index('pv') + 1:]
-        if not pv:
-            continue
-        number = int(value)
-        score = number if kind == 'cp' else (30000 - abs(number)) * (1 if number > 0 else -1)
-        depths[depth][pv[0]] = {'score': score, 'score_type': kind, 'score_value': number,
-                              'depth': depth, 'pv': pv,
-                              'nodes': int(fields[fields.index('nodes') + 1]) if 'nodes' in fields else 0}
-    return depths
 
 
 def analyze_position(pos, executable, nodes):
@@ -509,19 +404,6 @@ def export_book(args):
             (json.dumps(p, ensure_ascii=False, sort_keys=True) + '\n').encode() for p in provenance))
         atomic_write(args.output, content)
         print(json.dumps({k: report[k] for k in ['positions', 'entries', 'book_sha256', 'rejected']}, indent=2))
-
-
-def atomic_write(path, data):
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_bytes(data)
-    temporary.replace(path)
-
-
-def positive(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError('must be positive')
-    return number
 
 
 def main():

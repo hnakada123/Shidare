@@ -9,10 +9,10 @@ import json
 from pathlib import Path
 import random
 
-from build_book import digest_file, positive
-from generate_teacher import Teacher, multipv_candidates as candidates
-from match_book import Referee, position_command
-from match_search import option_files
+from shidare_tools.files import digest_file, option_files
+from shidare_tools.cli import positive
+from shidare_tools.usi import multipv_candidates as candidates, position_command
+from shidare_tools.engines import Referee, Teacher
 
 
 def generate(args):

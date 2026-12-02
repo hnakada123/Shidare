@@ -14,9 +14,12 @@ import re
 import statistics
 import time
 
-from build_book import atomic_write, digest_file, positive
-from match_book import (Player, Referee, book_score, frozen_manifest, paired_interval,
-                        parallel_jobs, position_command, read_json, write_json)
+from shidare_tools.files import atomic_write, digest_file, frozen_manifest, read_json, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import position_command
+from shidare_tools.engines import Player, Referee
+from shidare_tools.stats import book_score, paired_interval
+from shidare_tools.parallel import parallel_jobs
 
 VARIANTS = ('current', 'candidate', 'none')
 PAIRS = tuple(itertools.combinations(VARIANTS, 2))

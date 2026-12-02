@@ -12,11 +12,12 @@ import json
 import math
 from pathlib import Path
 import random
-import re
 from collections import Counter
 
-from build_book import LineProcess, positive, digest_file
-from match_book import Referee, position_command
+from shidare_tools.files import digest_file
+from shidare_tools.cli import positive
+from shidare_tools.usi import multipv_candidates, position_command
+from shidare_tools.engines import Referee, Teacher
 
 
 def sampling_offset(seed, game, interval):
@@ -30,26 +31,6 @@ def sampling_offset(seed, game, interval):
     block, index = divmod(game, interval)
     digest = hashlib.sha256(f'shidare-sampling-v1\0{seed}\0{block}'.encode()).digest()
     return (int.from_bytes(digest[:8], 'little') + index) % interval
-
-
-def multipv_candidates(lines, count):
-    """Use one complete exact-score iteration, never mix search depths."""
-    depths = {}
-    for line in lines:
-        fields = line.split()
-        if (not fields or fields[0] != 'info' or 'pv' not in fields or 'depth' not in fields
-                or 'score' not in fields or 'lowerbound' in fields or 'upperbound' in fields):
-            continue
-        index = fields.index('score')
-        if index + 2 >= len(fields) or fields[index + 1] != 'cp':
-            continue
-        depth = int(fields[fields.index('depth') + 1])
-        slot = int(fields[fields.index('multipv') + 1]) if 'multipv' in fields else 1
-        pv = fields.index('pv') + 1
-        if pv < len(fields):
-            depths.setdefault(depth, {})[slot] = (fields[pv], int(fields[index + 2]))
-    complete = [depth for depth, moves in depths.items() if all(i in moves for i in range(1, count + 1))]
-    return [depths[max(complete)][i] for i in range(1, count + 1)] if complete else []
 
 
 def capture_or_promotion(sfen, move):
@@ -69,67 +50,6 @@ def capture_or_promotion(sfen, move):
                 return True
             index += 1
     return False
-
-
-class Teacher(LineProcess):
-    def __init__(self, executable, options):
-        super().__init__([str(executable.resolve())])
-        try:
-            self.send('usi')
-            lines = self.until('usiok')
-            self.identity = [line for line in lines if line.startswith('id ')]
-            advertised = {line.split('option name ', 1)[1].split(' type ', 1)[0]
-                          for line in lines if line.startswith('option name ') and ' type ' in line}
-            settings = {'Threads': '1', 'Hash': '32', 'USI_Hash': '32', 'MultiPV': '1',
-                        'USI_OwnBook': 'false', 'OwnBook': 'false', 'USI_LimitStrength': 'false',
-                        'USI_Ponder': 'false', 'ResignValue': '99999', 'BookFile': 'no_book',
-                        'PvInterval': '0', 'MaxMovesToDraw': '0', 'EnteringKingRule': 'CSARule24'}
-            for setting in options:
-                if '=' not in setting:
-                    raise ValueError('--option must be Name=Value')
-                name, value = setting.split('=', 1)
-                if name not in advertised:
-                    raise ValueError(f'Teacher does not advertise option {name}')
-                settings[name] = value
-            for name, value in settings.items():
-                if name in advertised:
-                    if '\n' in name or '\n' in value or '\r' in name or '\r' in value:
-                        raise ValueError('Newline in USI option')
-                    self.send(f'setoption name {name} value {value}')
-            self.send('isready')
-            ready = self.until('readyok', timeout=120)
-            if any(re.search(r'\b(error|failed|failure|invalid)\b', line, re.I) for line in ready):
-                raise RuntimeError(f'Teacher initialization failed: {ready}')
-        except BaseException:
-            self.close()
-            raise
-
-    def analyze(self, command, go, timeout):
-        self.send(command)
-        self.send(go)
-        lines = self.until('bestmove ', timeout=timeout)
-        self.last_lines = lines
-        if any('book hit' in line.lower() for line in lines):
-            raise RuntimeError('Teacher used an opening book')
-        chosen = None
-        for line in lines:
-            fields = line.split()
-            if not fields or fields[0] != 'info' or 'score' not in fields:
-                continue
-            if 'lowerbound' in fields or 'upperbound' in fields:
-                continue
-            if 'multipv' in fields and fields[fields.index('multipv') + 1] != '1':
-                continue
-            index = fields.index('score')
-            if index + 2 >= len(fields) or fields[index + 1] not in ('cp', 'mate'):
-                continue
-            depth = int(fields[fields.index('depth') + 1]) if 'depth' in fields else 0
-            record = dict(depth=depth, score_type=fields[index + 1])
-            if fields[index + 1] == 'cp':
-                record['score_cp'] = int(fields[index + 2])
-            if chosen is None or depth >= chosen['depth']:
-                chosen = record
-        return lines[-1].split()[1], chosen if chosen and chosen['score_type'] == 'cp' else None
 
 
 def generate(args):

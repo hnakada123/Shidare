@@ -15,14 +15,15 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import compare_books as league
 import validate_book_comparison as audit
 import validate_generated_book as book_audit
-from build_book import START_KEY, digest_file
+from shidare_tools.files import digest_file
+from shidare_tools.usi import START_KEY
 
 
 class LeagueTests(unittest.TestCase):
     def test_clock_does_not_round_elapsed_time_before_charging(self):
         player = argparse.Namespace(send=lambda line: None,
                                     until=lambda prefix, timeout: ['bestmove 7g7f'])
-        with patch('match_book.time.monotonic', side_effect=[10.0, 10.0010001]):
+        with patch('shidare_tools.engines.time.monotonic', side_effect=[10.0, 10.0010001]):
             result = league.Player.search_command(player, [], 'go btime 100 wtime 100 byoyomi 20')
         self.assertGreater(result['elapsed_ms'], 1)
         self.assertEqual(league.charge_clock(100, result['elapsed_ms'], 20)[1], 2)

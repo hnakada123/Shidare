@@ -9,9 +9,13 @@ from pathlib import Path
 import sqlite3
 import zipfile
 
-from build_book import digest_file, key, positive
+from shidare_tools.files import digest_file, read_json, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import key, position_command
+from shidare_tools.engines import Referee
+from shidare_tools.stats import book_score
+from shidare_tools.parallel import parallel_jobs
 from compare_books import PAIRS, charge_clock, jobs_for, statistics_for
-from match_book import Referee, book_score, parallel_jobs, position_command, read_json, write_json
 
 
 def read_book(path):

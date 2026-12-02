@@ -12,9 +12,8 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
-from build_book import digest_file
-from generate_teacher import Teacher
-from match_book import Referee
+from shidare_tools.files import digest_file
+from shidare_tools.engines import Referee, Teacher
 from nnue_data import features
 
 

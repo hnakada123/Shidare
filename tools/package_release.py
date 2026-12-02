@@ -9,8 +9,7 @@ import re
 import subprocess
 import zipfile
 
-from build_book import digest_file
-from match_book import read_json
+from shidare_tools.files import digest_file, read_json
 
 ROOT = Path(__file__).resolve().parents[1]
 

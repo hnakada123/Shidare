@@ -13,41 +13,16 @@ import json
 from pathlib import Path
 import re
 
-from build_book import digest_file, positive
-from generate_teacher import Teacher
-from match_book import Referee, frozen_manifest, position_command, write_json
-from match_search import option_files
+from shidare_tools.files import digest_file, frozen_manifest, option_files, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import exact_scores, position_command
+from shidare_tools.engines import Referee, Teacher, teacher_move_comparison
 
 VERSION = 2
 
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
-def exact_scores(lines):
-    """Retain exact CP/mate scores keyed by completed depth and PV root move."""
-    depths = {}
-    for line in lines:
-        fields = line.split()
-        if (not fields or fields[0] != 'info' or 'score' not in fields or 'depth' not in fields
-                or 'pv' not in fields or 'lowerbound' in fields or 'upperbound' in fields):
-            continue
-        try:
-            i, p = fields.index('score'), fields.index('pv') + 1
-            kind, token = fields[i + 1:i + 3]
-            if kind not in ('cp', 'mate') or p >= len(fields):
-                continue
-            # USI also permits mate + / -. Preserve the sign without inventing a distance.
-            value = int(token) if token not in ('+', '-') else (1 if token == '+' else -1)
-            if kind == 'cp' and abs(value) >= 29000:
-                continue
-            depth = int(fields[fields.index('depth') + 1])
-        except (ValueError, IndexError):
-            continue
-        score = dict(type=kind, value=value, distance_known=token not in ('+', '-'), pv=fields[p:])
-        depths.setdefault(depth, {})[fields[p]] = score
-    return depths
 
 
 def completed_comparison(lines, moves):
@@ -165,69 +140,6 @@ def search(teacher, command, nodes, moves=None):
     if any('book hit' in line.lower() for line in lines):
         raise RuntimeError('Teacher unexpectedly used a book')
     return lines[-1].split()[1], lines
-
-
-def parent_score(score, root_move):
-    value = -score['value']
-    if score['type'] == 'mate' and score.get('distance_known', True):
-        value += 1 if value > 0 else -1
-    return dict(score, value=value, pv=[root_move] + score.get('pv', []))
-
-
-def teacher_move_comparison(teacher, referee, command, moves, nodes=100000, depth=10, timeout=120):
-    """Compare legal children at one completed fixed depth, in parent perspective.
-
-Some installed USI engines fail to restrict DROP searchmoves. Applying the root
-move first is portable. A node cap may interrupt an iteration; in that case both
-nonterminal children are rerun at a lower common completed depth. `depth` in the
-result counts the root move, while `child_depth` is the requested teacher depth.
-"""
-    if depth < 1 or nodes < 1 or not moves or len(set(moves)) != len(moves):
-        raise ValueError('Invalid child-comparison settings')
-    root = referee.state(command)
-    if any(move not in root['legal'] for move in moves):
-        raise ValueError('Comparison includes an illegal root move')
-    children, terminals = {}, {}
-    for move in moves:
-        referee.state(command)
-        state = referee.state('move ' + move)
-        child_command = command + (' ' if ' moves ' in command else ' moves ') + move
-        if state['outcome'] == 'none':
-            children[move] = child_command
-        elif state['outcome'] == 'draw':
-            terminals[move] = dict(type='cp', value=0, pv=[move], terminal_reason=state.get('reason'))
-        else:
-            sign = 1 if state['outcome'] == 'loss' else -1
-            kind = 'mate' if state.get('reason') == 'checkmate' else 'terminal'
-            terminals[move] = dict(type=kind, value=sign, pv=[move], distance_known=True,
-                                   terminal_reason=state.get('reason'))
-    attempts = {move: [] for move in children}
-    target = depth
-    while target >= 1:
-        snapshots = {}
-        for move, child_command in children.items():
-            teacher.send('setoption name MultiPV value 1')
-            teacher.send(child_command)
-            teacher.send(f'go depth {target} nodes {nodes}')
-            lines = teacher.until('bestmove ', timeout=timeout)
-            if any('book hit' in line.lower() for line in lines):
-                raise RuntimeError('Teacher used a book during child comparison')
-            by_depth = exact_scores(lines)
-            # MultiPV=1: use the latest exact PV score at each depth.
-            snapshots[move] = {d: list(scores.values())[-1] for d, scores in by_depth.items() if d <= target}
-            attempts[move].append(dict(requested_depth=target, exact_completed_depths=sorted(snapshots[move]),
-                                       final_output=lines[-5:]))
-        if all(target in values for values in snapshots.values()):
-            scores = dict(terminals)
-            scores.update({move: parent_score(values[target], move) for move, values in snapshots.items()})
-            return dict(depth=target + 1, child_depth=target, scores=scores,
-                        method='fixed-depth-child-search', nodes_per_child=nodes, child_searches=attempts)
-        common = set.intersection(*(set(values) for values in snapshots.values())) if snapshots else set()
-        lower = [d for d in common if d < target]
-        if not lower:
-            return None
-        target = max(lower)
-    return None
 
 
 def diagnose_position(teacher, referee, request, args):

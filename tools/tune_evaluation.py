@@ -17,7 +17,8 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import lsq_linear
 
-from build_book import LineProcess, digest_file
+from shidare_tools.files import digest_file
+from shidare_tools.usi import LineProcess
 
 FEATURE_NAMES = ('material', 'piece_square', 'mobility', 'camp', 'hanging',
                  'rook_confinement', 'hand_bonus', 'king_safety', 'check', 'tempo')

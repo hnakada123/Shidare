@@ -15,8 +15,8 @@ try:
 except ImportError:
     np = None
 
-from build_book import LineProcess
-from generate_teacher import Teacher
+from shidare_tools.usi import LineProcess
+from shidare_tools.engines import Teacher
 
 
 ENGINE = None

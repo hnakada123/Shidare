@@ -12,9 +12,11 @@ import json
 from pathlib import Path
 import time
 
-from build_book import digest_file, parse_search, positive
-from match_book import (Player, Referee, frozen_manifest, parallel_jobs,
-                        position_command, read_json, write_json)
+from shidare_tools.files import digest_file, frozen_manifest, read_json, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import parse_search, position_command
+from shidare_tools.engines import Player, Referee
+from shidare_tools.parallel import parallel_jobs
 
 VERSION = 1
 

@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 
 import numpy as np
-from build_book import digest_file
+from shidare_tools.files import digest_file
 
 HIDDEN = 32
 PER_KING = 26 * 81 + 76

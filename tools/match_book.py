@@ -6,7 +6,6 @@ processes, preserve full move history, and are adjudicated by match_referee.
 """
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 import hashlib
 import json
@@ -17,22 +16,14 @@ import sqlite3
 import statistics
 import time
 
-from build_book import LineProcess, atomic_write, digest_file, key, parse_search, positive
+from shidare_tools.files import digest_file, frozen_manifest, read_json, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import key, position_command
+from shidare_tools.engines import Player, Referee
+from shidare_tools.stats import book_score, paired_interval
+from shidare_tools.parallel import parallel_jobs
 
 VERSION = 1
-
-
-def write_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
-
-
-def read_json(path):
-    return json.loads(path.read_text())
-
-
-def position_command(moves):
-    return 'position startpos' + (' moves ' + ' '.join(moves) if moves else '')
 
 
 def prepare(args):
@@ -86,66 +77,6 @@ def prepare(args):
     print(f'Frozen {args.pairs} opening pairs plus startpos: {args.output}', flush=True)
 
 
-class Referee(LineProcess):
-    def state(self, command):
-        self.send(command)
-        fields = self.receive().split('\t')
-        if len(fields) != 6 or fields[0] != 'state':
-            raise RuntimeError(f'Referee rejected {command!r}: {fields}')
-        return {'side': fields[1], 'outcome': fields[2], 'reason': fields[3],
-                'sfen': fields[4], 'legal': set(fields[5].split())}
-
-
-class Player(LineProcess):
-    def __init__(self, executable, book_path=None, analysis=False):
-        super().__init__([str(executable.resolve())])
-        try:
-            self.send('usi')
-            self.identity = [line for line in self.until('usiok') if line.startswith('id name ')]
-            self.send('setoption name Threads value 1\nsetoption name Hash value 16\n'
-                      'setoption name MultiPV value 1\nsetoption name USI_Ponder value false\n'
-                      'setoption name USI_LimitStrength value false\n'
-                      'setoption name ResignValue value 99999\n'
-                      'setoption name MaxMovesToDraw value 0\n'
-                      'setoption name EnteringKingRule value CSARule24\n'
-                      f'setoption name USI_AnalyseMode value {str(analysis).lower()}\n'
-                      f'setoption name USI_OwnBook value {str(book_path is not None).lower()}')
-            if book_path:
-                self.send(f'setoption name BookDir value {book_path.resolve().parent}\n'
-                          f'setoption name BookFile value {book_path.name}')
-            self.send('isready')
-            lines = self.until('readyok')
-            if book_path and not any('book loaded ' in line for line in lines):
-                raise RuntimeError(f'Book not loaded: {lines}')
-            self.send('usinewgame')
-        except BaseException:
-            # 初期化中は with / ExitStack の終了処理がまだ登録されていない。
-            self.close()
-            raise
-
-    def search(self, history, nodes):
-        return self.search_command(history, f'go nodes {nodes}')
-
-    def search_command(self, history, command, timeout=120):
-        self.send(position_command(history))
-        started = time.monotonic()
-        self.send(command)
-        lines = self.until('bestmove ', timeout=timeout)
-        elapsed_ms = (time.monotonic() - started) * 1000
-        scores = parse_search(lines)
-        score = max(scores[max(scores)].values(), key=lambda x: x['score']) if scores else None
-        return {'move': lines[-1].split()[1],
-                'book_hit': any(line.startswith('info string book hit ') for line in lines),
-                'score': score, 'elapsed_ms': elapsed_ms}
-
-
-def book_score(outcome, side, book_side):
-    if outcome == 'draw':
-        return 0.5
-    winner = side if outcome == 'win' else ('w' if side == 'b' else 'b')
-    return float(winner == book_side)
-
-
 def play_game(args, opening, nodes, book_side):
     game_id = f'{nodes}-{opening["id"]}-{book_side}'
     history = list(opening['moves'])
@@ -186,24 +117,6 @@ def play_game(args, opening, nodes, book_side):
             'elapsed_seconds': round(time.monotonic() - started, 3), 'events': events}
 
 
-def parallel_jobs(jobs, function, workers):
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(function, job): job for job in jobs}
-        try:
-            for future in as_completed(futures):
-                yield futures[future], future.result()
-        except BaseException:
-            for future in futures:
-                future.cancel()
-            raise
-
-
-def frozen_manifest(path, config):
-    if path.exists() and read_json(path) != config:
-        raise ValueError(f'Configuration differs from frozen manifest: {path}')
-    write_json(path, config)
-
-
 def run_matches(args):
     suite = read_json(args.openings)
     for opening in suite['openings']:
@@ -234,20 +147,6 @@ def run_matches(args):
     if digest_file(args.engine) != config['engine_sha256'] or digest_file(args.book) != config['book_sha256']:
         raise RuntimeError('Engine or book changed during matches')
     summarize(args.output)
-
-
-def percentile(values, proportion):
-    ordered = sorted(values)
-    index = (len(ordered) - 1) * proportion
-    lower = int(index)
-    upper = min(lower + 1, len(ordered) - 1)
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (index - lower)
-
-
-def paired_interval(pair_means, seed=20260930, samples=10000):
-    rng = random.Random(seed)
-    estimates = [statistics.fmean(rng.choices(pair_means, k=len(pair_means))) for _ in range(samples)]
-    return [percentile(estimates, 0.025), percentile(estimates, 0.975)]
 
 
 def match_statistics(games):

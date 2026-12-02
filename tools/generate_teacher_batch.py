@@ -10,10 +10,9 @@ import json
 import os
 from pathlib import Path
 
-from build_book import digest_file, positive
+from shidare_tools.files import digest_file, frozen_manifest, option_files
+from shidare_tools.cli import positive
 from generate_teacher import argument_parser, generate
-from match_book import frozen_manifest
-from match_search import option_files
 
 
 def run(args):

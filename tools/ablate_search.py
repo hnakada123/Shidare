@@ -11,11 +11,9 @@ import json
 from pathlib import Path
 import statistics
 
-from build_book import digest_file, positive
-from generate_teacher import Teacher
-from match_book import Referee, frozen_manifest
-from match_search import option_files
-from analyze_losses import teacher_move_comparison
+from shidare_tools.files import digest_file, frozen_manifest, option_files
+from shidare_tools.cli import positive
+from shidare_tools.engines import Referee, Teacher, teacher_move_comparison
 
 
 VARIANTS = {

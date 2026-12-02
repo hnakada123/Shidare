@@ -21,9 +21,12 @@ import re
 import statistics
 import time
 
-from build_book import LineProcess, digest_file, parse_search, positive
-from match_book import (Referee, book_score, frozen_manifest, paired_interval,
-                        parallel_jobs, position_command, read_json, write_json)
+from shidare_tools.files import digest_file, frozen_manifest, option_files, read_json, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import LineProcess, parse_search, position_command
+from shidare_tools.engines import Referee
+from shidare_tools.stats import book_score, paired_interval
+from shidare_tools.parallel import parallel_jobs
 
 VERSION = 2
 SIDES = ('b', 'w')
@@ -43,20 +46,6 @@ def custom_options(values):
         path = Path(setting).expanduser()
         result[name] = str(path.resolve()) if path.is_file() else setting
     return result
-
-
-def option_files(options):
-    paths = {Path(value).resolve() for value in options.values() if Path(value).is_file()}
-    directory = Path(options.get('EvalDir', '.')).expanduser().resolve()
-    if 'EvalDir' in options and directory.is_dir():
-        paths.update(p.resolve() for p in directory.rglob('*') if p.is_file()
-                     and (p.suffix in ('.bin', '.nnue', '.onnx') or p.name == 'eval'))
-    if options.get('EvalFile'):
-        file = Path(options['EvalFile'])
-        file = file if file.is_absolute() else directory / file
-        if file.is_file():
-            paths.add(file.resolve())
-    return {str(path): digest_file(path) for path in sorted(paths)}
 
 
 class SearchPlayer(LineProcess):

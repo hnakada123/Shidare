@@ -8,8 +8,9 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from build_book import digest_file, parse_search
-from match_book import Player, Referee, position_command, write_json
+from shidare_tools.files import digest_file, write_json
+from shidare_tools.usi import parse_search, position_command
+from shidare_tools.engines import Player, Referee
 
 CASES = {c['id']: c for c in json.loads(
     Path(__file__).with_name('fixtures').joinpath('search_regressions.json').read_text())}

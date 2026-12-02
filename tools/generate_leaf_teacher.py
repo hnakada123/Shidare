@@ -19,10 +19,10 @@ import re
 import sqlite3
 import threading
 
-from build_book import digest_file, positive
-from generate_teacher import Teacher
-from match_book import Referee, frozen_manifest, position_command, write_json
-from match_search import option_files
+from shidare_tools.files import digest_file, frozen_manifest, option_files, write_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import position_command
+from shidare_tools.engines import Referee, Teacher
 from nnue_data import features
 
 MOVE = re.compile(r'(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])')

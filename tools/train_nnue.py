@@ -12,7 +12,7 @@ import struct
 import zlib
 
 import numpy as np
-from build_book import digest_file
+from shidare_tools.files import digest_file
 
 from nnue_data import (HIDDEN, PER_KING, FEATURES, SCALE, CP_SCALE, features,
                        open_prepared, shuffled_batches, mirror_indices)

@@ -18,12 +18,13 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import build_book as book
+from shidare_tools import usi
 from test_engine import Engine
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / 'build/shidare'
 VALIDATOR = ROOT / 'build/shidare_book_positions'
-START = book.START_KEY + ' 1'
+START = usi.START_KEY + ' 1'
 
 
 def csa(moves='+7776FU -3334FU +2726FU -8384FU', ending='%TORYO', name='A'):
@@ -34,7 +35,7 @@ def csa(moves='+7776FU -3334FU +2726FU -8384FU', ending='%TORYO', name='A'):
 
 class ProcessLifetimeTests(unittest.TestCase):
     def test_close_releases_pipes_after_process_exit(self):
-        worker = book.LineProcess([sys.executable, '-c', 'pass'])
+        worker = usi.LineProcess([sys.executable, '-c', 'pass'])
         self.addCleanup(worker.close)
         worker.process.wait(timeout=5)
         worker.close()
@@ -52,10 +53,10 @@ class ProcessLifetimeTests(unittest.TestCase):
             return process
 
         try:
-            with mock.patch.object(book.subprocess, 'Popen', start_process), \
-                 mock.patch.object(book.threading.Thread, 'start', side_effect=RuntimeError('thread test')):
+            with mock.patch.object(usi.subprocess, 'Popen', start_process), \
+                 mock.patch.object(usi.threading.Thread, 'start', side_effect=RuntimeError('thread test')):
                 with self.assertRaisesRegex(RuntimeError, 'thread test'):
-                    book.LineProcess([sys.executable, '-c', 'import sys; sys.stdin.read()'])
+                    usi.LineProcess([sys.executable, '-c', 'import sys; sys.stdin.read()'])
             self.assertEqual(len(processes), 1)
             process = processes[0]
             self.assertIsNotNone(process.poll())
@@ -94,7 +95,7 @@ class ImportTests(unittest.TestCase):
                 book.parse_csa(raw, 3000, 4)
 
     def test_full_game_validation_including_moves_beyond_book_window(self):
-        with book.LineProcess([str(VALIDATOR), '2']) as worker:
+        with usi.LineProcess([str(VALIDATOR), '2']) as worker:
             moves, sfens = book.validate_game(worker, ['+7776FU', '-3334FU', '+2726FU'], 2)
             self.assertEqual(moves, ['7g7f', '3c3d', '2g2f'])
             self.assertEqual(len(sfens), 2)
@@ -103,7 +104,7 @@ class ImportTests(unittest.TestCase):
                 book.validate_game(worker, ['+7776FU', '-3334FU', '+7776FU'], 2)
 
     def test_promotions_captures_drops_and_side_validation(self):
-        with book.LineProcess([str(VALIDATOR), '30']) as worker:
+        with usi.LineProcess([str(VALIDATOR), '30']) as worker:
             moves, _ = book.validate_game(worker,
                 ['+7776FU', '-3334FU', '+8822UM', '-3122GI', '+0055KA'], 30)
             self.assertEqual(moves, ['7g7f', '3c3d', '8h2b+', '3a2b', 'B*5e'])
@@ -189,7 +190,7 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(pos['entries'][1]['count'], 30)
 
     def test_search_bounds_partial_depth_and_mate(self):
-        parsed = book.parse_search([
+        parsed = usi.parse_search([
             'info depth 4 multipv 1 score cp 20 nodes 100 pv 7g7f 3c3d',
             'info depth 4 multipv 2 score cp 10 nodes 100 pv 2g2f 8c8d',
             'info depth 5 score cp 90 lowerbound nodes 200 pv 7g7f 3c3d',
@@ -243,11 +244,11 @@ class RuntimeTests(unittest.TestCase):
 
     def test_ply_normalization_and_book_limit(self):
         self.load('# SHIDARE_MAX_PLY 30\n')
-        lines = self.search('position sfen ' + book.START_KEY + ' 17')
+        lines = self.search('position sfen ' + usi.START_KEY + ' 17')
         self.assertTrue(any('book hit' in s for s in lines), lines)
         self.assertEqual(lines[-1], 'bestmove 7g7f')
         for ply in (31, 101):
-            lines = self.search('position sfen ' + book.START_KEY + f' {ply}')
+            lines = self.search('position sfen ' + usi.START_KEY + f' {ply}')
             self.assertFalse(any('book hit' in s for s in lines), lines)
 
     def test_no_book_disables_already_loaded_book(self):
@@ -268,7 +269,7 @@ class RuntimeTests(unittest.TestCase):
     def test_terminal_draw_takes_precedence(self):
         self.load()
         self.engine.send('setoption name MaxMovesToDraw value 1')
-        lines = self.search('position sfen ' + book.START_KEY + ' 2')
+        lines = self.search('position sfen ' + usi.START_KEY + ' 2')
         self.assertFalse(any('book hit' in s for s in lines), lines)
         self.assertTrue(any('terminal move_limit draw' in s for s in lines), lines)
 

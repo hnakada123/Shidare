@@ -9,10 +9,9 @@ import json
 from pathlib import Path
 import re
 
-from build_book import digest_file, positive
-from generate_teacher import Teacher
-from match_book import Referee
-from match_search import option_files
+from shidare_tools.files import digest_file, option_files
+from shidare_tools.cli import positive
+from shidare_tools.engines import Referee, Teacher
 
 MOVE = re.compile(r'(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])')
 

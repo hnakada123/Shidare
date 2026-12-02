@@ -7,8 +7,9 @@ from pathlib import Path
 import random
 import sqlite3
 
-from build_book import digest_file, key, positive
-from match_book import frozen_manifest, read_json
+from shidare_tools.files import digest_file, frozen_manifest, read_json
+from shidare_tools.cli import positive
+from shidare_tools.usi import key
 
 
 def prepare(args):
