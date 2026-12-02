@@ -57,7 +57,7 @@ go btime 60000 wtime 60000 binc 1000 winc 1000
 
 固定予算は `go nodes 50000`、`go movetime 1000`、`go depth 5` で指定できます。時間の単位はミリ秒です。探索中断は `stop`、終了は `quit`、詰み探索は `go mate 1000` です。`USI_LimitStrength=true` のときだけ `USI_Strength` による探索量制限が有効になります。段級位表記は目安です。
 
-定跡は別途配置した `book/shidare_book.db` を使用します。評価・探索の比較時には定跡を無効にしてください。`bench depth 5`、`bench current nodes 50000`、`perft depth 4`、`eval`、`eval features` は診断用の拡張コマンドです。`eval` の評価値は手番側視点、`eval features` の10成分は黒側視点です。
+定跡は実行ファイル横の `book/shidare_book.db` を使用します。現在、リポジトリに定跡本体は含まれていません（作成・管理の手順は [book/README.md](book/README.md)）。評価・探索の比較時には定跡を無効にしてください。`bench depth 5`、`bench current nodes 50000`、`perft depth 4`、`eval`、`eval features` は診断用の拡張コマンドです。`eval` の評価値は手番側視点、`eval features` の10成分は黒側視点です。
 
 ## 評価モデルを読み込む
 

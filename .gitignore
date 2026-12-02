@@ -17,7 +17,10 @@ __pycache__/
 *.swp
 *.swo
 
-# 再配布条件の確認中に作成する定跡本体・局面別の由来記録はローカルに保持する。
+# 定跡（構成は book/README.md）。
+# 再配布条件の確認が済むまで、定跡本体・局面別の由来記録はローカルに保持する。
+/book/shidare_book.db
+/book/shidare_book.positions.jsonl
 /book/variants/*/*.db
 /book/variants/*/*.positions.jsonl
 # 比較棋譜は検証済みgames.zipを保存し、展開済みの個別JSONはローカルに保持する。
