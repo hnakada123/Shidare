@@ -1,0 +1,252 @@
+# Shidare NNUE 強化学習・自己対局開発記録（Gen 0〜Gen 2A）
+
+本書は、Shidare における NNUE 評価関数アーキテクチャの刷新、ネイティブ自己対局データ生成パイプラインの構築、PyTorch CUDA による世代別強化学習（Gen 0 → Gen 1A → Gen 1B → Gen 2A、累計 3,535 万局面）、および実験・検証から得られた知見をまとめた開発ドキュメントです。
+
+---
+
+## 1. 全体アーキテクチャと実行環境
+
+### 1.1 強化学習ループの全体像
+
+```mermaid
+flowchart LR
+    A["現世代エンジン + NNUE"] -->|"shidare_datagen (C++ マルチスレッド自己対局)"| B[".sdata バイナリ局面データ (112B/局面)"]
+    B -->|"libshidare_sdata.so (C++ 高速ローダー + 鏡像拡張)"| C["tools/train_nnue_gpu.py (PyTorch CUDA + Factorizer + SWA)"]
+    C -->|"SHIDNN01 v3 量子化エクスポート"| D["次世代 .nnue モデル"]
+    D -->|"tools/match_search.py (64局先後入替ペア対局)"| E["tools/validate_matches.py (全棋譜合法手監査)"]
+    E -->|"採用判定 (勝率・信頼区間・外部基準)"| A
+```
+
+### 1.2 検証・学習環境
+- **CPU**: AMD Ryzen 7 2700X（8 コア / 16 スレッド, AVX2 / FMA / BMI2 対応）
+- **GPU**: NVIDIA GeForce GTX 1060 6GB（CUDA 12.4 / `build/gpu-venv/`）
+- **RAM**: 31 GiB
+- **ビルド構成**:
+  - `build-avx2/`（`-DSHIDARE_ARCH=avx2`）: 本番・データ生成・ベンチマーク用
+  - `build/`（`-DSHIDARE_ARCH=portable`）: 汎用 CPU 互換検証用
+
+---
+
+## 2. NNUE アーキテクチャ（`SHIDNN01` v3 / v4）
+
+実装ファイル: `src/nnue.h`, `src/nnue.cpp`
+
+### 2.1 特徴量表現（`HalfKA_hm`）
+- **自玉バケット（水平鏡像付き）**: 盤上 9×9 の自玉位置を先後視点正規化（後手は 180 度回転）し、左半面（`col < 4`）にある場合は盤面全体を左右反転（`col -> 8 - col`）することで、自玉位置を **45 バケット（9段 × 5筋）＋玉なし 1 バケット = 46 バケット** に圧縮しています。
+- **1 玉バケットあたりの特徴量数（2,263 次元）**:
+  - 盤上駒: 27 プレーン × 81 マス = 2,187（自駒 13 種＋敵駒 13 種＋敵玉 1 種。自玉はバケット側で表現）
+  - 持駒: 先後各 38 スロット（歩18・香4・桂4・銀4・金4・角2・飛2）× 2 = 76
+- **総特徴量数**: `46 × 2,263 = 104,098`（片視点あたり）
+
+### 2.2 ネットワーク構造と推論最適化
+- **標準採用構成（`SHIDNN01` v3）**:
+  - 入力特徴変換層（FT）: `104,098 → l1_half=512`（int16 量子化、視点ごと）＋ PSQT ブランチ（8 出力バケット）
+  - 活性化関数: **Pairwise 乗算**（v3、`512 → 256` / 視点、計 512 次元）または **SCReLU**（v4、`l1_half` 出力）
+  - 隠れ層: `512 → l2=32 → 32 → 1` × **8 出力バケット**（盤上駒数ベースの進行度で切替）
+- **高速化手法**:
+  - **差分アキュムレータ更新**: 指し手・戻し手ごとに変化した駒特徴のみを `int16` 加減算
+  - **Finny キャッシュ**: 自玉移動時の再計算コストを抑えるため、42 エントリのキャッシュから差分のみ適用
+  - **AVX2 SIMD NNZ（Non-Zero）カーネル**: 活性化後の非ゼロブロックをビットマスク抽出し、疎積和（`vpmaddwd` 等）で高速計算
+
+---
+
+## 3. データ形式と自己対局データ生成
+
+実装ファイル: `src/sdata.h`, `tools/datagen.cpp`, `tools/sdata_loader.cpp`
+
+### 3.1 `.sdata` バイナリ形式（112 バイト固定長）
+`SdataRecord` はパディングなしの 112 バイト固定長構造体で、すべての評価値・勝敗ラベルは**手番側（side-to-move）視点**で統一されています。
+
+| フィールド | 型 | 内容 |
+|---|---|---|
+| `pieces[40]` | `uint16_t[40]` | 盤上駒 `(sq << 5) \| code`（最大 40 駒） |
+| `hands[2][7]` | `uint8_t[2][7]` | 先後の持駒枚数（歩〜飛） |
+| `king_sq[2]` | `int8_t[2]` | 先後玉のマス番号（不在時 `-1`） |
+| `piece_count`, `stm`, `wdl`, `bucket` | `uint8_t × 4` | 盤上駒数、手番、勝敗（`0=負/1=分/2=勝`）、出力バケット（`0..7`） |
+| `score_cp` | `int16_t` | 探索評価値（手番視点・cp） |
+| `ply` | `uint16_t` | 対局手数 |
+| `game_id` | `uint64_t` | 対局固有 ID（訓練／検証分割時の同一対局リーク防止に使用） |
+
+### 3.2 `shidare_datagen` の設計とデータ汚染対策
+ネイティブ C++ 自己対局生成器 `shidare_datagen` では、各ワーカースレッドが独立した置換表（4〜8 MB）と探索器を保持し、プロセス起動オーバーヘッドなしで大量の自己対局を並列生成します。
+
+初期データ生成の分析から、以下の**非汚染フィルタ設定**が評価精度に大きく寄与することを確認しました（Gen 2A で全面適用）：
+- **開局の多様化と極端局面の除外**: `--min-random-plies 2 --max-random-plies 5` でランダム開局しつつ、`--opening-eval-limit 500` で開局直後に大差がついた対局を棄却
+- **中盤の探索ゆらぎ**: `--random-move-prob 0.16` により一定確率で探索ゆらぎを挿入（ゆらぎ手自体は記録対象外としてラベル汚染を防止）
+- **序盤ノイズの除外と間引き**: `--min-record-ply 14`・`--record-prob 0.70` で序盤偏重と同一対局内の強相関を軽減
+- **終盤・詰み帯の安定化**: `--score-limit 3500`・`--adjudicate-cp 2500`・`--adjudicate-count 5` で決定的な終局を早期裁定
+
+---
+
+## 4. GPU 学習パイプライン
+
+実装ファイル: `tools/train_nnue_gpu.py`, `tools/setup_gpu_venv.sh`
+
+### 4.1 仮想 Factorizer と正則化設計
+`HalfKA_hm` の 104,098 特徴量を直接学習すると出現頻度の低い玉位置・駒配置で過学習しやすいため、学習時のみ入力特徴変換層を以下の合成和として表現し、エクスポート時に 1 枚の `int16` 重みテーブルへ畳み込みます：
+
+$$W_{\text{export}}(k, p) = W_{\text{base}}(p) + W_{\text{krel}}(\Delta(k, p)) + W_{\text{king}}(k) + W_{\text{spec}}(k, p)$$
+
+- `FT_base`: 玉位置に依存しない駒・持駒の基本重み
+- `FT_krel`: 自玉との相対座標（9×9 差分）ベースの重み（`--krel-wd 0.08`）
+- `FT_king`: 自玉バケット固有バイアス
+- `FT_spec`: `HalfKA_hm` 固有の残差重み（専用学習率 `--spec-lr 1.5e-3`、周波数減衰 `--spec-eps 8e-7`、`--spec-wd 0.025`、PSQT 勾配スケール `--spec-psqt-grad-scale 0.08`）
+- `FT_kzone` は実験の結果 `--no-kzone` とした方が汎化・速度ともに良好だったため無効化しています。
+
+### 4.2 損失関数・データ拡張・SWA
+- **複合損失関数（Champion レシピ）**:
+  - 主損失: 探索評価値のシグモイド確率と実戦勝敗（WDL）を `--eval-weight 0.88`（評価値 88% : 勝敗 12%）で混合した **BCE（Binary Cross-Entropy）**
+  - 補助アンカー: `--cp-loss-weight 0.08` の Huber CP 損失で評価値スケールのドリフトを防止
+- **訓練／検証分割**: `game_id` のハッシュにより **対局単位で 95% / 5% 分割**（同一対局の局面が訓練と検証に混ざるリークを完全排除）
+- **データ拡張**: `libshidare_sdata.so` 側で 50% の確率による水平鏡像反転（`--mirror-prob 50`）をオンザフライ適用
+- **SWA（Stochastic Weight Averaging）**: 検証損失上位 4 エポックの重みを平均化（`--swa-epochs 4`）し、単一エポックより低い検証損失・MAE を達成したモデルを量子化エクスポート（全採用モデルで `clipped_ft=0, clipped_fc=0`）
+
+---
+
+## 5. 世代別データセットと学習履歴（Gen 0 → Gen 2A）
+
+### 5.1 構築した学習コーパス（累計 35,348,826 局面）
+
+| 世代 | データセット名 | 局面数 | 主な生成条件・役割 |
+|---|---|---:|---|
+| Gen 0 | `gen0_bootstrap.sdata` | 2,000,000 | 初期ブートストラップ局面 |
+| Gen 0 | `gen0_boot2_clean.sdata` | 3,348,826 | クリーン設定による第 2 段ブートストラップ |
+| Gen 0 | `gen0_boot3_d6.sdata` | 10,000,000 | 深さ 6 教師ラベルによる大規模初期基盤 |
+| Gen 1A | `gen1a_selfplay.sdata` | 6,000,000 | Gen 0 512 NNUE を用いたネイティブ自己対局 |
+| Gen 1B | `gen1b_selfplay.sdata` | 8,000,000 | Gen 1A `HalfKA_hm` NNUE を用いた強化自己対局 |
+| **Gen 2A** | **`gen2a_deep8k.sdata`** | **6,000,000** | **Gen 1B 512 NNUE + 最終探索器による深探索 8,000 ノード・非汚染設定自己対局（172,821 局・227.3 pos/s・先勝 87,035 / 分 1,732 / 後勝 84,042）** |
+| **合計** | **全 6 データセット結合** | **35,348,826** | **訓練 33,579,936 局面 / 検証 1,768,890 局面** |
+
+### 5.2 世代別モデル推移と監査済みゲート結果
+
+すべての採用判定は `tools/match_search.py`（先後入替ペア対局）＋ `tools/validate_matches.py`（全棋譜合法手再生監査）で検証しました。
+
+| 世代 | モデル | 学習局面数 | アーキテクチャ | 検証損失 / MAE (SWA) | クリップ (FT/FC) | ゲート結果（監査 PASS） |
+|---|---|---:|---|---:|:---:|---|
+| Gen 0 | `gen0d` | 2.00M | `l1=256`, Pairwise v3 | `0.6418` | 0 / 0 | vs HCE: **18-14-0** (56.2%, 32 局) |
+| Gen 0 | `gen0_15m_512` | 15.35M | `l1=512`, Pairwise v3 | `0.5784` | 0 / 0 | vs 5M: **19-13-0** (59.4%, 32 局) |
+| Gen 1A | `gen1a_512_realhalfka` | 21.35M | `l1=512`, `HalfKA_hm` | `0.5873` | 0 / 0 | vs Gen 0: **34-29-1** → **33-29-2** (64 局) |
+| Gen 1B | `gen1b_512` | 29.35M | `l1=512`, `HalfKA_hm` | `0.5912` / `226.3 cp` | 0 / 0 | vs Gen 1A: **32-31-1** (50.8%, 64 局) |
+| **Gen 2A 最終** | **`shidare_v3_gen2a_final_512`** | **35.35M** | **`l1=512`, `l2=32`, Pairwise v3, 8 buckets** | **`0.59199` / `215.9 cp`** | **0 / 0** | **vs Gen 1B: 37-26-1 (58.6%, +60 Elo, 64 局)** |
+
+#### Gen 2A 最終学習の収束曲線（全 35.35M・5 エポック＋SWA-4・GTX 1060 約 66 分）
+- Epoch 1: `train_loss=0.602110 (253.1 cp)` / `val_loss=0.594959 (229.1 cp)` (`42,766 pos/s`)
+- Epoch 2: `train_loss=0.584878 (205.3 cp)` / `val_loss=0.594053 (225.7 cp)` (`42,914 pos/s`)
+- Epoch 3: `train_loss=0.579933 (190.1 cp)` / `val_loss=0.592984 (221.0 cp)` (`42,941 pos/s`)
+- Epoch 4: `train_loss=0.575784 (175.7 cp)` / `val_loss=0.592630 (217.8 cp)` (`42,698 pos/s`)
+- Epoch 5: `train_loss=0.573201 (165.9 cp)` / `val_loss=0.592644 (217.4 cp)` (`42,140 pos/s`)
+- **SWA-4 平均化**: **`val_loss=0.591993` / `val_mae=215.9 cp`**（過去最良・単一最良比 `-1.9 cp` 改善）
+
+---
+
+## 6. アブレーション実験と重要な知見
+
+### 6.1 ネットワーク幅・活性化の比較
+| 実験構成 | 変更点 | 検証損失 / MAE | NPS 影響 | ゲート結果 | 判定 |
+|---|---|---:|---:|---|---|
+| `l1=512, l2=32` (v3 Pairwise) | 標準採用 | `0.5912` / `226.3 cp` | 基準 | 基準 | **採用** |
+| `l1=512, l2=64` (v4 Pairwise) | 第 2 層倍増 | `0.5913` / `226.7 cp` | `-2.3%` | 31-33-0 (-11 Elo) | 不採用 |
+| `l1=768, l2=32` (v3 Pairwise) | FT 幅 1.5 倍 | `0.5904` / `224.1 cp` | `-21%` | 等時間 32-32-0 / 等ノード 28-36-0 | 不採用 |
+
+- 現在のデータ規模（約 3,500 万局面）および GTX 1060 / Ryzen 7 2700X 環境では、**`l1_half=512, l2=32` Pairwise v3** が精度と探索速度（NPS）のバランスで最も優れていました。`l1_half=768` 以上への拡張はデータ量が 1 億局面規模へ達してから再評価するのが適切です。
+
+### 6.2 学習データ配合・ファインチューニングの比較
+Gen 2A データの活用方法について、以下の 4 方式を比較検証しました：
+
+1. **過去自己対局を除外したクリーン単体学習（`boot2 + boot3_d6 + gen2a×2`）**:
+   - ユニーク局面が 1,680 万へ半減し、Epoch 3 で早期過学習。Gen 1B 比 `30-34-0`（`-22 Elo`）、中盤相関係数も `0.717 → 0.627` へ悪化。
+2. **全データ学習後に `boot2 + boot3_d6 + gen2a` へ低 LR 微調整**:
+   - 構成比の 73% が浅探索ブートストラップへ偏るため、評価値相関こそ上がったものの実戦終盤力が低下し、Gen 1B 比 `26-38-0`・外部 50k vs 10k 基準も `12-20` へ後退。
+3. **全データ学習後に上位自己対局のみ（`gen1b + gen2a`）へ低 LR 微調整**:
+   - Gen 1B に対しては `42-20-2`（`+125 Elo`）と大きく勝ち越したものの、全データ結合版との直接対決で `28-33-3`（`-27 Elo`）、外部 50k vs 10k 基準でも `12-20` と全データ結合版（`15-17`）に劣後。
+4. **全世代ユニーク局面（3,535 万局面）を 1× 均等結合し 5 エポック＋SWA-4 で一括学習（採用）**:
+   - 稀少特徴量の汎化性能を保ったまま深探索 Gen 2A 600 万局面の高精度ラベルを吸収でき、`val_mae` が `226.3 → 215.9 cp` へ大幅改善。Gen 1B 比 **37-26-1（+60 Elo）** を達成。
+
+> **教訓**: `HalfKA_hm` のような大規模疎特徴量空間（10 万次元超）では、古い世代の自己対局データを捨てたり一部データへ偏った微調整を行うと稀少特徴の忘却が起きやすい。**古いデータも含めた全ユニーク局面を広く保持しつつ、新しい深探索データを順次追加し、SWA で滑らかに収束させる**アプローチが最も安定して強くなります。
+
+### 6.3 損失関数・探索との相互作用に関する知見
+- **損失関数**: `sf25` 損失は `24-38-2`、過度な WDL 比率（`eval_w=0.72`）は `20-43-1` と大きく悪化。`bce` + `eval_w=0.88` + `cp_w=0.08` が一貫して最良でした。
+- **探索側の整合性**: NNUE の精度向上に伴い、補正履歴（Correction History）を非正規化のまま複数テーブルで過加算する設計は外部対戦で過補正を引き起こしたため却下し、安定した Pawn / Non-Pawn 補正履歴と 4T Lazy SMP 投票クランプ（NNUE オフセット `40`）および YBWC 浅探索（`iteration_depth_ < 5`）決定性修正に確定しています。
+
+---
+
+## 7. 最終検証結果（Gen 2A 最終モデル）
+
+### 7.1 アイドル CPU ベンチマーク（Hash 256 MB・`go movetime 2000`・3 局面平均）
+| 構成 | スレッド | 平均 NPS | 平均探索深さ | 備考 |
+|---|---:|---:|---:|---|
+| 初期ベースライン（HCE） | 1T | 444,277 | 13.00 | 初期基準 |
+| 最終 `portable`（Gen 2A NNUE） | 1T | 344,942 | 18.67 | 汎用 CPU 向け |
+| **最終 `avx2`（Gen 2A NNUE）** | **1T** | **481,661** | **19.67** | **`portable` 比 1.40倍・初期 HCE 比 +6.67 手** |
+| **最終 `avx2`（Gen 2A NNUE）** | **4T** | **1,873,398** | **20.67** | **3.89倍スケーリング（初期局面 2.05M NPS 超）** |
+
+### 7.2 監査済み対局結果（完全未接触ホールドアウト）
+- **vs 初期ベースライン（1T・100ms・64 局・監査 PASS）**: **63勝1敗0分（勝率 98.44%、+720 Elo、95%CI [95.3%, 100.0%]、pentanomial `[0, 0, 1, 0, 31]`）**
+- **vs 外部参照 USI エンジン（秒読み 5 秒・同一 `Threads` / `Hash=256 MB`・定跡無効・16 局・監査 PASS）**:
+  - **1T**: 0勝16敗（平均 **133.2 手**・最大 180 手、Shidare **583,992 NPS**＝参照比 **89.6%**、平均深さ `18.14` vs `23.36`）
+  - **4T**: 0勝16敗（平均 **122.0 手**・最大 151 手、Shidare **2,195,659 NPS**＝参照比 **84.3%**、平均深さ `19.08` vs `23.42`）
+  - **50k vs 10k 非対称ノード基準（32 局）**: **14勝18敗0分（43.8%、平均 131.8 手）**
+
+---
+
+## 8. 次世代学習（Gen 2B / Gen 3 以降）の再現・継続手順
+
+現在のエンジン実行速度は外部参照エンジンの 85〜90% に到達しており、残る棋力差の主因は **NNUE の学習局面数（現在 3,535 万局面）** とそれに伴う探索枝刈り精度です。以下の手順でそのまま Gen 2B 以降の継続強化学習を回せます。
+
+### ステップ 1: 深探索自己対局データの追加生成（例: Gen 2B・10,000 ノード・800 万局面）
+```bash
+./build-avx2/shidare_datagen \
+  --output build/training/gen2b_deep10k.sdata \
+  --eval-file build/models/shidare_v3_gen2a_final_512.nnue \
+  --positions 8000000 \
+  --threads 13 \
+  --nodes 10000 \
+  --depth 18 \
+  --hash-mb 8 \
+  --min-random-plies 2 \
+  --max-random-plies 5 \
+  --min-record-ply 14 \
+  --random-move-prob 0.16 \
+  --opening-eval-limit 500 \
+  --record-prob 0.70 \
+  --adjudicate-cp 2500 \
+  --adjudicate-count 5 \
+  --score-limit 3500 \
+  --seed 20260701
+```
+
+### ステップ 2: 全ユニーク局面結合＋SWA-4 による GPU 学習
+```bash
+build/gpu-venv/bin/python tools/train_nnue_gpu.py \
+  --data build/training/gen0_bootstrap.sdata \
+         build/training/gen0_boot2_clean.sdata \
+         build/training/gen0_boot3_d6.sdata \
+         build/training/gen1a_selfplay.sdata \
+         build/training/gen1b_selfplay.sdata \
+         build/training/gen2a_deep8k.sdata \
+         build/training/gen2b_deep10k.sdata \
+  --output build/models/shidare_v3_gen2b_512.nnue \
+  --checkpoint build/models/shidare_v3_gen2b_512.pt \
+  --summary-json build/models/shidare_v3_gen2b_512.json \
+  --l1-half 512 --l2 32 --activation pairwise --no-kzone \
+  --epochs 5 --warmup-epochs 0 --batch-size 16384 \
+  --lr 2.5e-3 --min-lr 2e-5 \
+  --spec-lr 1.5e-3 --spec-eps 8e-7 --spec-psqt-grad-scale 0.08 \
+  --spec-wd 0.025 --krel-wd 0.08 \
+  --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce \
+  --swa-epochs 4 --patience 0 --seed 20260710
+```
+
+### ステップ 3: 監査付きゲート対局による採用判定
+```bash
+python3 tools/match_search.py \
+  --engine build-avx2/shidare \
+  --baseline build-avx2/shidare \
+  --openings build/diagnostic-next/openings-development.json \
+  --movetime 100 --threads 1 --hash-mb 64 --workers 6 \
+  --engine-option EvalFile=build/models/shidare_v3_gen2b_512.nnue \
+  --baseline-option EvalFile=build/models/shidare_v3_gen2a_final_512.nnue \
+  --output build/training/gate_gen2b_vs_gen2a
+
+python3 tools/validate_matches.py --output build/training/gate_gen2b_vs_gen2a
+```
