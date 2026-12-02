@@ -21,13 +21,15 @@ flowchart LR
 - **CPU**: AMD Ryzen 7 2700X（8 コア / 16 スレッド, AVX2 / FMA / BMI2 対応）
 - **GPU**: NVIDIA GeForce GTX 1060 6GB（CUDA 12.4 / `.venv-gpu/`）
 - **RAM**: 31 GiB
-- **ビルド構成**:
+- **ビルド構成**（どちらも CMake の出力だけを置くので、いつ削除・再構成してもよい）:
   - `build-avx2/`（`-DSHIDARE_ARCH=avx2`）: 本番・データ生成・ベンチマーク用
   - `build/`（`-DSHIDARE_ARCH=portable`）: 汎用 CPU 互換検証用
-- **成果物の置き場所**（`work/` は Git 管理外。ビルドディレクトリと違い消してはいけない）:
-  - `work/training/`: 自己対局データ（`.sdata`）・各世代のモデル・ゲート対局の記録
-  - `work/models/`: 採用したモデル
-  - `work/experiments/`: 診断・検証の実験記録
+- **成果物の置き場所**（`work/` は Git 管理外で GitHub にも上がらない。作り直せないので消さず、別途バックアップする）:
+  - `work/training/`: 自己対局データ（`.sdata`）、各世代・各実験のモデル（`shidare_v3_*.nnue`）、ゲート対局の記録（`gate_*`・`confirm_*`・`final_*`）
+  - `work/models/`: 採用したモデル（現在は `shidare_v3_gen2a_final_512.nnue`）
+  - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`）
+  - `work/release/`: 配布 ZIP（§8 ステップ 4）。現在の ZIP は Gen 2A 最終モデルを同梱した 2026-12-02 作成のもので、LICENSE は入っていない
+  - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
   - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON 内のパスは `build/yaneuraou-goal/`（現 `work/training/`）などの旧パスのまま
 
 ---
@@ -85,7 +87,7 @@ flowchart LR
 
 ## 4. GPU 学習パイプライン
 
-実装ファイル: `tools/train_nnue_gpu.py`, `tools/setup_gpu_venv.sh`
+実装ファイル: `tools/train_nnue_gpu.py`, `tools/setup_gpu_venv.sh`（`.venv-gpu/` に Python 3.12 + PyTorch 2.6.0 / CUDA 12.4 の環境を作り、uv は `work/tools/` に置く）
 
 ### 4.1 仮想 Factorizer と正則化設計
 `HalfKA_hm` の 104,098 特徴量を直接学習すると出現頻度の低い玉位置・駒配置で過学習しやすいため、学習時のみ入力特徴変換層を以下の合成和として表現し、エクスポート時に 1 枚の `int16` 重みテーブルへ畳み込みます：
@@ -112,6 +114,8 @@ $$W_{\text{export}}(k, p) = W_{\text{base}}(p) + W_{\text{krel}}(\Delta(k, p)) +
 
 ### 5.1 構築した学習コーパス（累計 35,348,826 局面）
 
+データセットはすべて `work/training/` にあります。
+
 | 世代 | データセット名 | 局面数 | 主な生成条件・役割 |
 |---|---|---:|---|
 | Gen 0 | `gen0_bootstrap.sdata` | 2,000,000 | 初期ブートストラップ局面 |
@@ -124,7 +128,7 @@ $$W_{\text{export}}(k, p) = W_{\text{base}}(p) + W_{\text{krel}}(\Delta(k, p)) +
 
 ### 5.2 世代別モデル推移と監査済みゲート結果
 
-すべての採用判定は `tools/match_search.py`（先後入替ペア対局）＋ `tools/validate_matches.py`（全棋譜合法手再生監査）で検証しました。
+すべての採用判定は `tools/match_search.py`（先後入替ペア対局）＋ `tools/validate_matches.py`（全棋譜合法手再生監査）で検証しました。表のモデルのファイルとゲート対局の記録は `work/training/` にあります（例: `gen1b_512` → `shidare_v3_gen1b_512.nnue`）。採用中の Gen 2A 最終モデルは `work/models/` にも置いています。
 
 | 世代 | モデル | 学習局面数 | アーキテクチャ | 検証損失 / MAE (SWA) | クリップ (FT/FC) | ゲート結果（監査 PASS） |
 |---|---|---:|---|---:|:---:|---|
@@ -230,9 +234,9 @@ Gen 2A データの活用方法について、以下の 4 方式を比較検証�
          work/training/gen1b_selfplay.sdata \
          work/training/gen2a_deep8k.sdata \
          work/training/gen2b_deep10k.sdata \
-  --output work/models/shidare_v3_gen2b_512.nnue \
-  --checkpoint work/models/shidare_v3_gen2b_512.pt \
-  --summary-json work/models/shidare_v3_gen2b_512.json \
+  --output work/training/shidare_v3_gen2b_512.nnue \
+  --checkpoint work/training/shidare_v3_gen2b_512.pt \
+  --summary-json work/training/shidare_v3_gen2b_512.json \
   --l1-half 512 --l2 32 --activation pairwise --no-kzone \
   --epochs 5 --warmup-epochs 0 --batch-size 16384 \
   --lr 2.5e-3 --min-lr 2e-5 \
@@ -249,9 +253,25 @@ python3 tools/match_search.py \
   --baseline build-avx2/shidare \
   --openings work/experiments/diagnostic-next/openings-development.json \
   --movetime 100 --threads 1 --hash-mb 64 --workers 6 \
-  --engine-option EvalFile=work/models/shidare_v3_gen2b_512.nnue \
+  --engine-option EvalFile=work/training/shidare_v3_gen2b_512.nnue \
   --baseline-option EvalFile=work/models/shidare_v3_gen2a_final_512.nnue \
   --output work/training/gate_gen2b_vs_gen2a
 
 python3 tools/validate_matches.py --output work/training/gate_gen2b_vs_gen2a
 ```
+
+### ステップ 4: 採用と配布
+ゲートを通過したモデルだけを `work/models/` に置き、配布 ZIP を `work/release/` に作ります。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README、LICENSE（GPL-3.0）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。既存の ZIP を上書きしないよう、ファイル名に世代を入れます。
+
+```bash
+cp work/training/shidare_v3_gen2b_512.nnue work/training/shidare_v3_gen2b_512.json work/models/
+
+python3 tools/package_release.py --engine build-avx2/shidare \
+  --eval-file work/models/shidare_v3_gen2b_512.nnue \
+  --output work/release/shidare-gen2b-linux-x86_64-avx2.zip
+python3 tools/package_release.py --engine build/shidare \
+  --eval-file work/models/shidare_v3_gen2b_512.nnue \
+  --output work/release/shidare-gen2b-linux-x86_64-portable.zip
+```
+
+`work/` は GitHub に上がらないため、世代を採用したら `work/training/` と `work/models/` をバックアップしてください。
