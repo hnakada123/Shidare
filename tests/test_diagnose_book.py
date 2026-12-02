@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Checks for move-attribution selection and exact, matched-depth scoring."""
-from pathlib import Path
-import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import tool_imports  # noqa: F401  tools/ を import 経路に入れる
 import diagnose_book as d
 
 

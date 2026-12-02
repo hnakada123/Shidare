@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Matched-depth diagnosis, score perspective and earliest-error selection."""
-import sys
 from pathlib import Path
 import unittest
 import argparse
@@ -8,7 +7,7 @@ import json
 import tempfile
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import tool_imports  # noqa: F401  tools/ を import 経路に入れる
 from analyze_losses import black_cp, completed_comparison, gap, position_features, select_error
 import analyze_losses
 

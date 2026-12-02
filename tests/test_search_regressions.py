@@ -7,7 +7,7 @@ import re
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import tool_imports  # noqa: F401  tools/ を import 経路に入れる
 from shidare_tools.files import digest_file, write_json
 from shidare_tools.usi import parse_search, position_command
 from shidare_tools.engines import Player, Referee

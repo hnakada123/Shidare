@@ -23,7 +23,7 @@ struct BenchCase {
     const char* position_command;
 };
 
-// bench tsume の固定局面。BENCHMARK.md の計測に使う
+// bench tsume の固定局面。bench/bench_tsume.py も同じ局面を go tsume で計測する
 struct TsumeBenchCase {
     const char* name;
     const char* sfen;

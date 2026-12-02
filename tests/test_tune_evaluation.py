@@ -2,13 +2,12 @@
 """HCE fitting, game separation, parser validation and candidate export."""
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import tool_imports  # noqa: F401  tools/ を import 経路に入れる
 import tune_evaluation as tune
 
 SFEN = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1'

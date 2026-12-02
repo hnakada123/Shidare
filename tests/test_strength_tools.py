@@ -8,8 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from tool_imports import ROOT
 import generate_teacher_batch as batch
 from generate_openings import candidates
 from compare_legal_moves import reference_moves

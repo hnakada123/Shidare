@@ -10,8 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from tool_imports import ROOT
 import compare_books as league
 import validate_book_comparison as audit
 import validate_generated_book as book_audit

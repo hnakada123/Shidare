@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""詰み探索のベンチマーク。BENCHMARK.md の表と同じ局面を go tsume で計測する。
+"""詰み探索のベンチマーク。src/usi_bench.cpp の bench tsume と同じ局面を go tsume で計測する。
 
-Usage: python3 tests/bench_tsume.py build/shidare [--baseline OLD_ENGINE] [--repeat N]
+Usage: python3 bench/bench_tsume.py build/shidare [--baseline OLD_ENGINE] [--repeat N]
 
 各局面について status / move / plies / nodes / 時間を Markdown の表で出力する。
 --baseline を指定すると旧エンジンも同じ局面で計測し、時間の比（旧 / 新）を併記する。

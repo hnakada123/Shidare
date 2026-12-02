@@ -10,8 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from tool_imports import ROOT
 import match_search as match
 import validate_matches as audit
 

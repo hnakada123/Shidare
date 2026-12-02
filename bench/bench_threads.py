@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """同じ通常探索ノード上限・perft 深さで 1/N スレッドの実時間を比較する。
 
-python3 tests/bench_threads.py build/shidare --baseline /path/to/old/shidare
+python3 bench/bench_threads.py build/shidare --baseline /path/to/old/shidare
 起動・Hash の初期化を除くコマンド応答時間の中央値を表示する。
 """
 import argparse
@@ -11,12 +11,18 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from test_engine import Engine
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from shidare_tools.usi import LineProcess
+
+
+def ready(engine):
+    engine.send('isready')
+    engine.until('readyok')
 
 
 def measure(engine, command, prefix):
     engine.send('setoption name Hash value 16\nposition startpos')
-    engine.ready()
+    ready(engine)
     start = time.perf_counter()
     engine.send(command)
     lines = engine.until(prefix, timeout=120)
@@ -33,12 +39,12 @@ def main():
     print('| 計測 | Threads | 旧 ms | 新 ms | 倍率 |', flush=True)
     print('|---|---|---|---|---|', flush=True)
     for threads in args.threads:
-        old, new = Engine(args.baseline.resolve()), Engine(args.engine.resolve())
+        old, new = LineProcess([str(args.baseline.resolve())]), LineProcess([str(args.engine.resolve())])
         try:
             for engine in (old, new):
                 engine.send(f'setoption name Threads value {threads}\n'
                             'setoption name USI_OwnBook value false')
-                engine.ready()
+                ready(engine)
             for command, prefix in [('bench current nodes 400000', 'info string bench total'),
                                     ('perft depth 5', 'info string perft depth')]:
                 samples = [[], []]

@@ -9,8 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from tool_imports import ROOT
 try:
     import generate_leaf_teacher as leaf
 except ImportError:

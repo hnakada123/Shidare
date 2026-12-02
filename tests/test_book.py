@@ -16,12 +16,11 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from tool_imports import ROOT
 import build_book as book
 from shidare_tools import usi
 from test_engine import Engine
 
-ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / 'build/shidare'
 VALIDATOR = ROOT / 'build/shidare_book_positions'
 START = usi.START_KEY + ' 1'

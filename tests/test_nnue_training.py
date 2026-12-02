@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import tool_imports  # noqa: F401  tools/ を import 経路に入れる
 try:
     import numpy as np
     import train_nnue as trainer

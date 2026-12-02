@@ -11,8 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from tool_imports import ROOT
 import match_book as match
 
 ENGINE = ROOT / 'build/shidare'
