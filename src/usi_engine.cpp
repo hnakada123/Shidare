@@ -358,6 +358,37 @@ std::filesystem::path executable_directory() {
     return resolved.parent_path();
 }
 
+std::filesystem::path default_bundled_eval_path() {
+    namespace fs = std::filesystem;
+    const fs::path exe_dir = executable_directory();
+    if (exe_dir.empty()) return {};
+    std::error_code ec;
+    const fs::path candidate = exe_dir / "eval" / "shidare.nnue";
+    if (fs::is_regular_file(candidate, ec) && !ec) {
+        return candidate;
+    }
+    return {};
+}
+
+std::string resolve_eval_file_path(const std::string& raw) {
+    namespace fs = std::filesystem;
+    if (raw.empty() || raw == "<empty>") return raw;
+    fs::path p(raw);
+    std::error_code ec;
+    if (p.is_absolute() || (fs::is_regular_file(p, ec) && !ec)) {
+        return raw;
+    }
+    const fs::path exe_dir = executable_directory();
+    if (!exe_dir.empty()) {
+        const fs::path alt = exe_dir / p;
+        ec.clear();
+        if (fs::is_regular_file(alt, ec) && !ec) {
+            return alt.string();
+        }
+    }
+    return raw;
+}
+
 }  // namespace
 
 UsiEngine::~UsiEngine() {
@@ -408,7 +439,9 @@ void UsiEngine::handle_line(const std::string& line) {
                          << " min " << SearchOptions::kMinStrength << " max " << SearchOptions::kMaxStrength
                          << std::endl;
         ProtocolOutput{} << "option name USI_AnalyseMode type check default false" << std::endl;
-        ProtocolOutput{} << "option name EvalFile type string default <empty>" << std::endl;
+        const auto bundled_eval = default_bundled_eval_path();
+        ProtocolOutput{} << "option name EvalFile type string default "
+                         << (bundled_eval.empty() ? "<empty>" : "eval/shidare.nnue") << std::endl;
         ProtocolOutput{} << "option name EvalWeights type string default <empty>" << std::endl;
         ProtocolOutput{} << "option name Threads type spin default " << kDefaultThreads << " min 1 max "
                   << kMaxThreads << std::endl;
@@ -528,6 +561,22 @@ void UsiEngine::handle_line(const std::string& line) {
         return;
     }
     if (line == "isready") {
+        if (!eval_file_configured_ && !get_nnue_model()) {
+            const auto bundled_eval = default_bundled_eval_path();
+            if (!bundled_eval.empty()) {
+                std::string error;
+                auto model = NnueModel::load(bundled_eval.string(), error);
+                if (!error.empty()) {
+                    ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
+                } else {
+                    set_nnue_model(std::move(model));
+                    Search::set_hash_size_mb(Search::hash_size_mb());
+                    search_.clear_learning();
+                    ProtocolOutput{} << "info string evaluation NNUE " << bundled_eval.string() << std::endl;
+                }
+            }
+            eval_file_configured_ = true;
+        }
         if (!book_loaded_ && usi_own_book_ && book_file_ != "no_book") {
             namespace fs = std::filesystem;
             fs::path book_path;
@@ -669,8 +718,10 @@ void UsiEngine::set_option(const std::string& line) {
         }
     } else if (tokens[2] == "EvalFile") {
         stop_search();
+        eval_file_configured_ = true;
         std::string error;
-        auto model = value_token.empty() || value_token == "<empty>" ? nullptr : NnueModel::load(value_token, error);
+        const std::string resolved_path = resolve_eval_file_path(value_token);
+        auto model = value_token.empty() || value_token == "<empty>" ? nullptr : NnueModel::load(resolved_path, error);
         if (!error.empty()) {
             ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
         } else {

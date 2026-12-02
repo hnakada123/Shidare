@@ -81,8 +81,49 @@ class PackageTests(unittest.TestCase):
             args = SimpleNamespace(engine=ENGINE, book=None, redistribution=None, purpose='release', output=path)
             with contextlib.redirect_stdout(io.StringIO()): report = package.build_package(args)
             self.assertFalse(report['book_included'])
+            self.assertFalse(report['eval_included'])
             with zipfile.ZipFile(path) as archive:
                 self.assertFalse(any('/book/' in name for name in archive.namelist()))
+                self.assertFalse(any('/eval/' in name for name in archive.namelist()))
+
+    def test_bundled_nnue_autoload_from_unrelated_cwd(self):
+        import numpy as np
+        import train_nnue as trainer
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nnue = root / 'sample.nnue'
+            rng = np.random.default_rng(7)
+            weights = rng.normal(0.0, 0.04, size=(trainer.FEATURES + 1, trainer.HIDDEN)).astype(np.float32)
+            weights[-1] = 0
+            bias = np.linspace(0.3, 0.7, trainer.HIDDEN, dtype=np.float32)
+            output = rng.normal(0.0, 0.1, size=trainer.HIDDEN).astype(np.float32)
+            trainer.export(nnue, weights, bias, output)
+            pkg = root / 'with_nnue.zip'
+            args = SimpleNamespace(engine=ENGINE, eval_file=nnue, book=None, redistribution=None,
+                                   purpose='release', output=pkg)
+            with contextlib.redirect_stdout(io.StringIO()): report = package.build_package(args)
+            self.assertTrue(report['eval_included'])
+            extracted = root / 'dist dir'
+            with zipfile.ZipFile(pkg) as archive:
+                archive.extractall(extracted)
+                for info in archive.infolist():
+                    path = extracted / info.filename
+                    path.chmod((info.external_attr >> 16) & 0o777)
+            engine = next(extracted.rglob('shidare.exe' if os.name == 'nt' else 'shidare'))
+            outside = root / 'other cwd'
+            outside.mkdir()
+            # 1) Auto-load on isready without explicit setoption
+            res1 = subprocess.run([str(engine)], input='usi\nisready\nposition startpos\ngo nodes 50\nquit\n',
+                                  text=True, capture_output=True, check=True, cwd=outside)
+            self.assertIn('option name EvalFile type string default eval/shidare.nnue', res1.stdout)
+            self.assertIn('info string evaluation NNUE', res1.stdout)
+            # 2) Explicit relative setoption (as sent by GUIs echoing defaults) and explicit reset to <empty>
+            res2 = subprocess.run([str(engine)],
+                                  input='usi\nsetoption name EvalFile value eval/shidare.nnue\nisready\n'
+                                        'setoption name EvalFile value <empty>\nisready\nquit\n',
+                                  text=True, capture_output=True, check=True, cwd=outside)
+            self.assertIn('info string evaluation NNUE', res2.stdout)
+            self.assertIn('info string evaluation handcrafted', res2.stdout)
 
 
 if __name__ == '__main__':

@@ -23,6 +23,11 @@ def build_package(args):
     if not match:
         raise ValueError(f'Unexpected engine version: {version!r}')
     contents = {('shidare.exe' if args.engine.suffix.lower() == '.exe' else 'shidare'): args.engine}
+    eval_file = getattr(args, 'eval_file', None)
+    if eval_file:
+        if not eval_file.is_file():
+            raise FileNotFoundError(f'EvalFile not found: {eval_file}')
+        contents['eval/shidare.nnue'] = eval_file
     if (ROOT / 'README.md').is_file():
         contents['README.md'] = ROOT / 'README.md'
     metadata, permission = None, None
@@ -55,6 +60,9 @@ def build_package(args):
         raise RuntimeError('Book or permission metadata changed while validating')
     usage = [version, f'{platform.system()} / {platform.machine()}', '',
              'ZIP全体を展開し、将棋GUIのUSIエンジン登録で同梱の実行ファイルを選んでください。']
+    if eval_file:
+        usage.extend(['実行ファイルとevalフォルダーの位置関係を保ってください。',
+                      '同梱のNNUE評価関数（eval/shidare.nnue）は起動時に自動で読み込まれます。'])
     if args.book:
         usage.extend(['実行ファイルとbookフォルダーの位置関係を保ってください。',
                       '標準設定（USI_OwnBook=true、BookDir=book、BookFile=shidare_book.db）で定跡を読み込みます。',
@@ -67,10 +75,11 @@ def build_package(args):
     hashes['USAGE.txt'] = hashlib.sha256(payloads['USAGE.txt']).hexdigest()
     report = {'schema_version': 1, 'engine_version': version, 'purpose': args.purpose,
               'platform': platform.system(), 'machine': platform.machine(),
+              'eval_included': eval_file is not None,
               'book_included': args.book is not None,
               'book_redistribution_confirmed': bool(confirmed),
               'files': hashes,
-              'instructions': 'Extract the entire directory. Keep book/ next to the executable. Select that executable in the USI GUI.'}
+              'instructions': 'Extract the entire directory. Keep eval/ and book/ next to the executable. Select that executable in the USI GUI.'}
     label = f'shidare-{match[1]}-{platform.system().lower()}-{platform.machine()}-{args.purpose}'
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temp = args.output.with_name(args.output.name + '.tmp')
@@ -90,6 +99,7 @@ def build_package(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', type=Path, default=Path('build/shidare'))
+    parser.add_argument('--eval-file', type=Path)
     parser.add_argument('--book', type=Path)
     parser.add_argument('--redistribution', type=Path, default=ROOT / 'book/redistribution.json')
     parser.add_argument('--notice', type=Path, default=ROOT / 'book/NOTICE.txt')

@@ -61,6 +61,7 @@ private:
     std::string book_dir_ = "book";
     std::string book_file_ = "shidare_book.db";
     bool book_loaded_ = false;
+    bool eval_file_configured_ = false;
 
     void handle_line(const std::string& line);
     void set_option(const std::string& line);
