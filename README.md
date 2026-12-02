@@ -25,14 +25,14 @@ ctest --test-dir build-avx2 --output-on-failure
 実行ファイルは `build/shidare`、合法手・終局の検証器は `build/shidare_match_referee` です。Python 3 があると Python の検証も CTest に登録されます。NumPy がない場合は NNUE 学習テストの該当項目がスキップされ、NumPy/SciPy がない場合は HCE 調整テストが登録されません。学習まで検証する環境は次の手順で用意できます。
 
 ```sh
-python3 -m venv build/strength-venv
-. build/strength-venv/bin/activate
+python3 -m venv .venv
+. .venv/bin/activate
 python -m pip install numpy scipy
-mkdir -p build/strength
-python -m pip freeze > build/strength/requirements.txt
+mkdir -p work/experiments/strength
+python -m pip freeze > work/experiments/strength/requirements.txt
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON \
-  -DPython3_EXECUTABLE="$PWD/build/strength-venv/bin/python"
+  -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
@@ -93,16 +93,16 @@ NNUE は玉位置を条件とする量子化ネットワークで、従来の単
 python tools/generate_teacher.py \
   --engine build/shidare --referee build/shidare_match_referee \
   --games 4 --plies 40 --random-plies 8 --sample-every 2 --depth 2 \
-  --seed 2026 --output build/strength/pilot.jsonl
+  --seed 2026 --output work/experiments/strength/pilot.jsonl
 
 python tools/train_nnue.py \
-  --data build/strength/pilot.jsonl --output build/strength/pilot.nnue \
+  --data work/experiments/strength/pilot.jsonl --output work/experiments/strength/pilot.nnue \
   --epochs 3 --batch-size 64 --learning-rate 0.003 \
   --validation-fraction 0.25 --seed 2026
 
 python tools/tune_evaluation.py \
-  --engine build/shidare --data build/strength/pilot.jsonl \
-  --output build/strength/pilot.weights \
+  --engine build/shidare --data work/experiments/strength/pilot.jsonl \
+  --output work/experiments/strength/pilot.weights \
   --validation-fraction 0.25 --ridge 0.01 --seed 2026
 ```
 
@@ -123,16 +123,16 @@ python tools/generate_teacher_batch.py \
   --engine /absolute/path/to/teacher --referee build/shidare_match_referee \
   --option EvalDir=/absolute/path/to/eval \
   --shards 64 --games 64 --workers 4 --nodes 10000 \
-  --seed 71000 --output build/strength/teacher-run1
+  --seed 71000 --output work/experiments/strength/teacher-run1
 
 python tools/prepare_nnue_data.py \
-  --data build/strength/teacher-run1/shard-*.jsonl \
-  --output build/strength/dataset-run1 --validation-fraction 0.2 --seed 32026
+  --data work/experiments/strength/teacher-run1/shard-*.jsonl \
+  --output work/experiments/strength/dataset-run1 --validation-fraction 0.2 --seed 32026
 
 python tools/train_nnue.py \
-  --data build/strength/dataset-run1 --hidden 256 \
+  --data work/experiments/strength/dataset-run1 --hidden 256 \
   --epochs 10 --batch-size 128 --learning-rate 0.003 \
-  --seed 2026 --output build/strength/candidate256.nnue
+  --seed 2026 --output work/experiments/strength/candidate256.nnue
 ```
 
 データ準備ではSQLiteを使って重複局面を除き、対局IDのハッシュで学習・検証を分離します。手数や持駒の表記順だけが違う局面、および左右反転した局面も同一と扱い、学習時の反転で検証局面が混入するのを防ぎます。準備済みディレクトリの学習はメモリマップとブロック単位のシャッフルを使い、全局面の特徴量や並べ替え添字を一括保持しません。分割は準備時に固定されるため、学習側の `--validation-fraction` は準備済みデータには適用しません。`tools/train_nnue.py` は CPU/NumPy 向けの v1/v2 学習ツールです。
@@ -142,21 +142,21 @@ python tools/train_nnue.py \
 大規模な NNUE v3/v4 モデルの生成・学習には、C++ ネイティブ高速データ生成器 `shidare_datagen`（バイナリ `.sdata` 形式）および PyTorch CUDA 学習スクリプト `tools/train_nnue_gpu.py`（C++ 共有ライブラリ `libshidare_sdata.so` 連携・仮想ファクタライザ・SWA 対応）を使用できます。
 
 ```sh
-# 1. PyTorch CUDA 学習用仮想環境をセットアップ（build/gpu-venv）
+# 1. PyTorch CUDA 学習用仮想環境をセットアップ（.venv-gpu）
 bash tools/setup_gpu_venv.sh
 
 # 2. Shidare 自身によるマルチスレッド自己対局データの生成（.sdata）
 ./build-avx2/shidare_datagen \
-  --output build/strength/selfplay.sdata \
+  --output work/experiments/strength/selfplay.sdata \
   --eval-file /absolute/path/to/model.nnue \
   --positions 2000000 --threads 8 --nodes 8000 --depth 16 \
   --min-random-plies 2 --max-random-plies 5 --min-record-ply 14 \
   --random-move-prob 0.16 --opening-eval-limit 500 --record-prob 0.70
 
 # 3. GPU での NNUE v3/v4 学習（SHIDNN01 v3/v4 出力）
-build/gpu-venv/bin/python tools/train_nnue_gpu.py \
-  --data build/strength/selfplay.sdata \
-  --output build/strength/shidare_v3_512.nnue \
+.venv-gpu/bin/python tools/train_nnue_gpu.py \
+  --data work/experiments/strength/selfplay.sdata \
+  --output work/experiments/strength/shidare_v3_512.nnue \
   --l1-half 512 --l2 32 --activation pairwise --no-kzone \
   --epochs 5 --warmup-epochs 0 --batch-size 16384 \
   --lr 2.5e-3 --spec-lr 1.5e-3 --spec-eps 8e-7 --spec-wd 0.025 \
@@ -178,7 +178,7 @@ python tools/generate_teacher_batch.py \
   --shards 16 --games 32 --workers 4 --nodes 20000 --plies 192 \
   --random-plies 12 --multipv 4 --exploration-rate 0.25 --exploration-margin 120 \
   --random-move-rate 0.03 --min-depth 4 --max-score 2500 --skip-capture-targets \
-  --seed 81000 --output build/strength/teacher-diverse
+  --seed 81000 --output work/experiments/strength/teacher-diverse
 ```
 
 `--exploration-rate` は、同一深さで確定評価が揃ったMultiPV候補のうち、最良値との差が `--exploration-margin` 以内の手を選ぶ確率です。`--random-move-rate` は、それに先立って任意の合法手を選ぶ確率で、不利な局面や立て直しの局面を増やすために使います。採取する評価は探索で得た最良手の値です。`--skip-capture-targets` は最良手が駒取り・成りの局面を除きますが、王手や全ての戦術的局面を除くものではありません。各分割の報告には、除外理由、採用した評価値・深さの分布、探索による変化とランダムな手の数が残ります。
@@ -195,10 +195,10 @@ NNUE学習は既定で「駒の種類」「玉位置に依存しない駒位置�
 
 ```sh
 python tools/score_teacher.py \
-  --eval-file build/strength/candidate256.nnue \
-  --data build/strength/test-games/shard-*.jsonl \
-  --exclude build/strength/teacher-diverse/shard-*.jsonl \
-  --output build/strength/candidate256-test.json
+  --eval-file work/experiments/strength/candidate256.nnue \
+  --data work/experiments/strength/test-games/shard-*.jsonl \
+  --exclude work/experiments/strength/teacher-diverse/shard-*.jsonl \
+  --output work/experiments/strength/candidate256-test.json
 ```
 
 ### 敗局と探索中の評価局面を調べる
@@ -207,15 +207,15 @@ python tools/score_teacher.py \
 
 ```sh
 python tools/analyze_losses.py \
-  --matches build/strength/match --teacher /absolute/path/to/teacher \
+  --matches work/experiments/strength/match --teacher /absolute/path/to/teacher \
   --option EvalDir=/absolute/path/to/eval --nodes 100000 --compare-nodes 200000 \
-  --workers 4 --output build/strength/loss-analysis
+  --workers 4 --output work/experiments/strength/loss-analysis
 
 python tools/ablate_search.py \
-  --positions build/strength/loss-analysis/regressions.json \
-  --engine build/shidare --eval-file build/strength/candidate64.nnue \
+  --positions work/experiments/strength/loss-analysis/regressions.json \
+  --engine build/shidare --eval-file work/experiments/strength/candidate64.nnue \
   --teacher /absolute/path/to/teacher --teacher-option EvalDir=/absolute/path/to/eval \
-  --nodes 30000 --workers 4 --output build/strength/ablations
+  --nodes 30000 --workers 4 --output work/experiments/strength/ablations
 ```
 
 `UseReverseFutility`、`UseNullMove`、`UseQsearchPruning` は既定で有効です。実験では個別に無効化でき、設定の変更時は置換表と探索履歴を消去します。`ablate_search.py` は候補ごと・局面ごとに新しいプロセスで探索します。敗局から選んだ回帰集は原因調査用なので、採用判定には別の開始局面の対局を使ってください。
@@ -226,16 +226,16 @@ python tools/ablate_search.py \
 
 ```sh
 python tools/generate_leaf_teacher.py \
-  --engine build/shidare --eval-file build/strength/candidate64.nnue \
+  --engine build/shidare --eval-file work/experiments/strength/candidate64.nnue \
   --teacher /absolute/path/to/teacher --teacher-option EvalDir=/absolute/path/to/eval \
-  --matches build/strength/match --match-positions roots \
+  --matches work/experiments/strength/match --match-positions roots \
   --sample-leaves 4 --sample-nodes 3000 --nodes 20000 --max-score 6000 \
-  --exclude build/strength/reserved-test.jsonl \
-  --workers 4 --output build/strength/leaf-teacher
+  --exclude work/experiments/strength/reserved-test.jsonl \
+  --workers 4 --output work/experiments/strength/leaf-teacher
 
 python tools/prepare_nnue_data.py \
-  --data build/strength/leaf-teacher/data.jsonl --score-clip 6000 \
-  --output build/strength/leaf-dataset --seed 32026
+  --data work/experiments/strength/leaf-teacher/data.jsonl --score-clip 6000 \
+  --output work/experiments/strength/leaf-dataset --seed 32026
 ```
 
 教師生成はSQLiteのキャッシュから再開でき、各末端までの手順を審判で検証します。派生局面は元の `source_game` を維持し、対局データの先後交換は同じ開始局面ファミリーにまとめます。`--exclude` は対局ID・同一局面・反転局面を、元局面と末端の両方で除外します。最終評価用の教師も別に変換し、変換後の重複が学習データにないことを `score_teacher.py --exclude` で再確認してください。
@@ -252,7 +252,7 @@ python tools/generate_openings.py \
   --option EvalDir=/absolute/path/to/eval \
   --count 1000 --nodes 10000 --multipv 4 --margin 100 --max-score 150 \
   --min-plies 12 --max-plies 24 --seed 91000 \
-  --output build/strength/holdout.json
+  --output work/experiments/strength/holdout.json
 ```
 
 これは教師が選ぶ戦型に偏りがある局面集で、戦型間の独立性や外部レーティングを保証するものではありません。選択には同じ深さの全候補が揃った確定評価だけを使い、詰み・終局・重複局面を除きます。最終判定には別の戦型・持ち時間でも確認してください。
@@ -263,26 +263,26 @@ python tools/generate_openings.py \
 python tools/compare_legal_moves.py \
   --engine /absolute/path/to/usi-engine --option EvalDir=/absolute/path/to/eval \
   --referee build/shidare_match_referee \
-  --data build/strength/teacher-run1/shard-*.jsonl \
-  --output build/strength/legal-move-audit.json
+  --data work/experiments/strength/teacher-run1/shard-*.jsonl \
+  --output work/experiments/strength/legal-move-audit.json
 ```
 
 ### 対局条件を指定する
 
 `match_search.py` は同じ開始局面で候補の先後を交換し、2局を1組として比較します。定跡・ponder・棋力制限を無効にし、MultiPV=1、入玉ルール=CSARule24で実行します。`--threads` は両エンジンに同じ値を適用します。
 
-次は同じ実行ファイルの「NNUE 候補」と「既定 HCE」を比較する例です。ソース変更の比較では `--baseline` を変更前に保存した実行ファイルに置き換え、評価を同条件に揃えてください。HCE 調整候補を比べる場合は `--engine-option EvalFile=...` を `--engine-option EvalWeights=build/strength/pilot.weights` に置き換えます。
+次は同じ実行ファイルの「NNUE 候補」と「既定 HCE」を比較する例です。ソース変更の比較では `--baseline` を変更前に保存した実行ファイルに置き換え、評価を同条件に揃えてください。HCE 調整候補を比べる場合は `--engine-option EvalFile=...` を `--engine-option EvalWeights=work/experiments/strength/pilot.weights` に置き換えます。
 
 固定ノード数で、探索・評価の選択を比較します。
 
 ```sh
 python tools/match_search.py \
   --engine build/shidare --baseline build/shidare \
-  --engine-option EvalFile=build/strength/pilot.nnue \
+  --engine-option EvalFile=work/experiments/strength/pilot.nnue \
   --openings tests/fixtures/search_openings.json \
   --nodes 10000 50000 --threads 1 4 --workers 1 --max-plies 320 \
-  --output build/strength/match-nodes
-python tools/validate_matches.py --output build/strength/match-nodes
+  --output work/experiments/strength/match-nodes
+python tools/validate_matches.py --output work/experiments/strength/match-nodes
 ```
 
 固定時間では、実装速度も含めて比較します。
@@ -290,11 +290,11 @@ python tools/validate_matches.py --output build/strength/match-nodes
 ```sh
 python tools/match_search.py \
   --engine build/shidare --baseline build/shidare \
-  --engine-option EvalFile=build/strength/pilot.nnue \
+  --engine-option EvalFile=work/experiments/strength/pilot.nnue \
   --openings tests/fixtures/search_openings.json \
   --movetime 100 1000 --threads 1 4 --workers 1 --clock-tolerance-ms 20 \
-  --output build/strength/match-time
-python tools/validate_matches.py --output build/strength/match-time
+  --output work/experiments/strength/match-time
+python tools/validate_matches.py --output work/experiments/strength/match-time
 ```
 
 持ち時間を実測して減算する対局では、時間配分も比較できます。次は各側10秒、1手ごとに100ミリ秒加算です。秒読みを使う場合は `--byoyomi 1000` などを追加します。
@@ -302,11 +302,11 @@ python tools/validate_matches.py --output build/strength/match-time
 ```sh
 python tools/match_search.py \
   --engine build/shidare --baseline build/shidare \
-  --engine-option EvalFile=build/strength/pilot.nnue \
+  --engine-option EvalFile=work/experiments/strength/pilot.nnue \
   --openings tests/fixtures/search_openings.json \
   --time-control 10000+100 --threads 1 4 --workers 1 --clock-tolerance-ms 20 \
-  --output build/strength/match-clock
-python tools/validate_matches.py --output build/strength/match-clock
+  --output work/experiments/strength/match-clock
+python tools/validate_matches.py --output work/experiments/strength/match-clock
 ```
 
 `--workers` は同時進行する対局ペア数で、既定は8です。時間比較では他プロセスの負荷を抑え、まず1を推奨します。実測時間にはコマンド送受信の費用を含み、許容超過は `--clock-tolerance-ms`（既定100ミリ秒）として記録します。時間切れ・異常終了・違法手・投了は負けとして保存されます。
@@ -317,7 +317,7 @@ python tools/validate_matches.py --output build/strength/match-clock
 
 ## Holdout と SPRT
 
-同梱の `tests/fixtures/search_openings.json` は手書きの小規模な開発用局面集です。`development` と `startpos` を分けて集計し、独立した棋力検証用 holdout とは扱いません。最終比較では学習・調整に使っていない開始局面を十分な数用意し、次の構造で `build/strength/holdout.json` などに保存します。
+同梱の `tests/fixtures/search_openings.json` は手書きの小規模な開発用局面集です。`development` と `startpos` を分けて集計し、独立した棋力検証用 holdout とは扱いません。最終比較では学習・調整に使っていない開始局面を十分な数用意し、次の構造で `work/experiments/strength/holdout.json` などに保存します。
 
 ```json
 {"schema_version":1,"openings":[{"id":"heldout_0001","group":"holdout","moves":["7g7f","3c3d"]}]}
@@ -328,13 +328,13 @@ python tools/validate_matches.py --output build/strength/match-clock
 ```sh
 python tools/match_search.py \
   --engine build/shidare --baseline build/shidare \
-  --engine-option EvalFile=build/strength/pilot.nnue \
-  --openings build/strength/holdout.json \
+  --engine-option EvalFile=work/experiments/strength/pilot.nnue \
+  --openings work/experiments/strength/holdout.json \
   --time-control 10000+100 --threads 4 --workers 1 --clock-tolerance-ms 20 \
   --sprt 0 5 --sprt-group holdout --sprt-min-pairs 20 \
   --sprt-alpha 0.05 --sprt-beta 0.05 \
-  --output build/strength/match-sprt
-python tools/validate_matches.py --output build/strength/match-sprt
+  --output work/experiments/strength/match-sprt
+python tools/validate_matches.py --output work/experiments/strength/match-sprt
 ```
 
 SPRT は先後2局の5種類の結果を観測単位とする、正則化した一般化尤度比による検定です。`--sprt 0 5` は対比較相手の Elo 差0と5を仮説として指定するもので、外部レーティングの測定値ではありません。既定の誤り率目標は各5%で、有限標本での厳密な保証ではありません。事前に決めたペアのバッチごとに判定し、局面を使い切っても境界に達しなければ `inconclusive` と記録します。動作だけを同梱局面集で試す場合は `--sprt-group development` を指定できますが、棋力の採用判定には使わないでください。

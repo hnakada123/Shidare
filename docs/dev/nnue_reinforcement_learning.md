@@ -19,11 +19,16 @@ flowchart LR
 
 ### 1.2 検証・学習環境
 - **CPU**: AMD Ryzen 7 2700X（8 コア / 16 スレッド, AVX2 / FMA / BMI2 対応）
-- **GPU**: NVIDIA GeForce GTX 1060 6GB（CUDA 12.4 / `build/gpu-venv/`）
+- **GPU**: NVIDIA GeForce GTX 1060 6GB（CUDA 12.4 / `.venv-gpu/`）
 - **RAM**: 31 GiB
 - **ビルド構成**:
   - `build-avx2/`（`-DSHIDARE_ARCH=avx2`）: 本番・データ生成・ベンチマーク用
   - `build/`（`-DSHIDARE_ARCH=portable`）: 汎用 CPU 互換検証用
+- **成果物の置き場所**（`work/` は Git 管理外。ビルドディレクトリと違い消してはいけない）:
+  - `work/training/`: 自己対局データ（`.sdata`）・各世代のモデル・ゲート対局の記録
+  - `work/models/`: 採用したモデル
+  - `work/experiments/`: 診断・検証の実験記録
+  - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON 内のパスは `build/yaneuraou-goal/`（現 `work/training/`）などの旧パスのまま
 
 ---
 
@@ -196,8 +201,8 @@ Gen 2A データの活用方法について、以下の 4 方式を比較検証�
 ### ステップ 1: 深探索自己対局データの追加生成（例: Gen 2B・10,000 ノード・800 万局面）
 ```bash
 ./build-avx2/shidare_datagen \
-  --output build/training/gen2b_deep10k.sdata \
-  --eval-file build/models/shidare_v3_gen2a_final_512.nnue \
+  --output work/training/gen2b_deep10k.sdata \
+  --eval-file work/models/shidare_v3_gen2a_final_512.nnue \
   --positions 8000000 \
   --threads 13 \
   --nodes 10000 \
@@ -217,17 +222,17 @@ Gen 2A データの活用方法について、以下の 4 方式を比較検証�
 
 ### ステップ 2: 全ユニーク局面結合＋SWA-4 による GPU 学習
 ```bash
-build/gpu-venv/bin/python tools/train_nnue_gpu.py \
-  --data build/training/gen0_bootstrap.sdata \
-         build/training/gen0_boot2_clean.sdata \
-         build/training/gen0_boot3_d6.sdata \
-         build/training/gen1a_selfplay.sdata \
-         build/training/gen1b_selfplay.sdata \
-         build/training/gen2a_deep8k.sdata \
-         build/training/gen2b_deep10k.sdata \
-  --output build/models/shidare_v3_gen2b_512.nnue \
-  --checkpoint build/models/shidare_v3_gen2b_512.pt \
-  --summary-json build/models/shidare_v3_gen2b_512.json \
+.venv-gpu/bin/python tools/train_nnue_gpu.py \
+  --data work/training/gen0_bootstrap.sdata \
+         work/training/gen0_boot2_clean.sdata \
+         work/training/gen0_boot3_d6.sdata \
+         work/training/gen1a_selfplay.sdata \
+         work/training/gen1b_selfplay.sdata \
+         work/training/gen2a_deep8k.sdata \
+         work/training/gen2b_deep10k.sdata \
+  --output work/models/shidare_v3_gen2b_512.nnue \
+  --checkpoint work/models/shidare_v3_gen2b_512.pt \
+  --summary-json work/models/shidare_v3_gen2b_512.json \
   --l1-half 512 --l2 32 --activation pairwise --no-kzone \
   --epochs 5 --warmup-epochs 0 --batch-size 16384 \
   --lr 2.5e-3 --min-lr 2e-5 \
@@ -242,11 +247,11 @@ build/gpu-venv/bin/python tools/train_nnue_gpu.py \
 python3 tools/match_search.py \
   --engine build-avx2/shidare \
   --baseline build-avx2/shidare \
-  --openings build/diagnostic-next/openings-development.json \
+  --openings work/experiments/diagnostic-next/openings-development.json \
   --movetime 100 --threads 1 --hash-mb 64 --workers 6 \
-  --engine-option EvalFile=build/models/shidare_v3_gen2b_512.nnue \
-  --baseline-option EvalFile=build/models/shidare_v3_gen2a_final_512.nnue \
-  --output build/training/gate_gen2b_vs_gen2a
+  --engine-option EvalFile=work/models/shidare_v3_gen2b_512.nnue \
+  --baseline-option EvalFile=work/models/shidare_v3_gen2a_final_512.nnue \
+  --output work/training/gate_gen2b_vs_gen2a
 
-python3 tools/validate_matches.py --output build/training/gate_gen2b_vs_gen2a
+python3 tools/validate_matches.py --output work/training/gate_gen2b_vs_gen2a
 ```

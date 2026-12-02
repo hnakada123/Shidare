@@ -1,10 +1,16 @@
-build/
-build-avx2/
-build-shidare/
-
-# CMake and local build outputs
+# CMake のビルド出力（いつ消してもよい。成果物は置かない）
+/build/
+/build-*/
 CMakeUserPresets.json
 compile_commands.json
+
+# 作り直せない成果物（学習データ・モデル・実験記録・配布物）。GitHub には上げない
+/work/
+
+# Python
+/.venv/
+/.venv-gpu/
+__pycache__/
 
 # Editor / OS noise
 .DS_Store
@@ -16,4 +22,3 @@ compile_commands.json
 /book/variants/*/*.positions.jsonl
 # 比較棋譜は検証済みgames.zipを保存し、展開済みの個別JSONはローカルに保持する。
 /book/evaluation/*/comparison/games/
-__pycache__/

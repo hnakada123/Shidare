@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sets up an isolated Python 3.12 + PyTorch CUDA 12.4 virtualenv in build/gpu-venv
+# Sets up an isolated Python 3.12 + PyTorch CUDA 12.4 virtualenv in .venv-gpu
 # for Pascal/Turing/Ampere+ GPUs (including GTX 1060 sm_61, which requires <= cu124).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOOLS_DIR="${ROOT_DIR}/build/tools"
+TOOLS_DIR="${ROOT_DIR}/work/tools"
 UV_BIN="${TOOLS_DIR}/uv"
-VENV_DIR="${ROOT_DIR}/build/gpu-venv"
+VENV_DIR="${ROOT_DIR}/.venv-gpu"
 
 mkdir -p "${TOOLS_DIR}"
 
