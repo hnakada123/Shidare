@@ -47,11 +47,14 @@ target_include_directories(shidare PRIVATE src)
 target_link_libraries(shidare PRIVATE shidare_search)
 set_target_properties(shidare PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
-# 実行ファイルと説明書の配置。定跡同梱物は出典確認付きのpackage_release.pyで作成する。
+# 実行ファイル・説明書・ライセンスの配置。定跡同梱物は出典確認付きのpackage_release.pyで作成する。
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     install(TARGETS shidare RUNTIME DESTINATION . COMPONENT Runtime)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
         install(FILES README.md DESTINATION . COMPONENT Runtime)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+        install(FILES LICENSE DESTINATION . COMPONENT Runtime)
     endif()
 endif()
 
