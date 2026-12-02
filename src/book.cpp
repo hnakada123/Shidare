@@ -1,5 +1,6 @@
 #include "book.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <string_view>
@@ -77,6 +78,21 @@ const std::vector<BookEntry>* Book::lookup(const std::string& sfen) const {
         return nullptr;
     }
     return &it->second;
+}
+
+std::optional<BookMove> Book::select(const Position& position, const std::vector<std::string>* allowed) const {
+    const auto* entries = lookup(position.to_sfen());
+    if (!entries || entries->empty() || position.terminal_status().is_terminal()) return std::nullopt;
+    for (const BookEntry& entry : *entries) {
+        if (allowed && std::find(allowed->begin(), allowed->end(), entry.best_move) == allowed->end()) continue;
+        Position after = position;
+        if (!after.apply_usi_move(entry.best_move)) continue;
+        BookMove move{entry, false};
+        move.ponder_playable = entry.ponder_move != "none" && !after.terminal_status().is_terminal() &&
+                               after.apply_usi_move(entry.ponder_move);
+        return move;
+    }
+    return std::nullopt;
 }
 
 }  // namespace shogi

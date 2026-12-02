@@ -14,14 +14,13 @@
 using namespace shogi;
 
 int run_evaluation_weights_tests() {
-    const auto previous = get_evaluation_weights();
-    reset_evaluation_weights();
+    Evaluator evaluator;
     Position position;
     std::mt19937 random(714);
     for (int ply = 0; ply < 150; ++ply) {
         const auto features = extract_evaluation_features(position);
         const int score = std::accumulate(features.begin(), features.end(), 0);
-        CHECK(evaluate_handcrafted_position(position) ==
+        CHECK(evaluator.evaluate_handcrafted(position) ==
               (position.side_to_move() == Color::Black ? score : -score));
         const auto moves = position.generate_legal_moves();
         if (moves.empty()) break;
@@ -31,20 +30,24 @@ int run_evaluation_weights_tests() {
     auto weights = kDefaultEvaluationWeights;
     weights.back() = 2;
     std::string error;
-    const auto generation = get_evaluation_generation();
-    CHECK(set_evaluation_weights(weights, &error));
+    const auto id = evaluator.id();
+    CHECK(evaluator.set_weights(weights, &error));
     CHECK(error.empty());
-    CHECK(get_evaluation_generation() > generation);
-    CHECK(evaluate_handcrafted_position(position) == 24);
-    const auto valid_generation = get_evaluation_generation();
+    CHECK(evaluator.id() != id);
+    CHECK(evaluator.evaluate_handcrafted(position) == 24);
+    CHECK(evaluator.evaluate(position) == 24);
+    // 他の Evaluator と既定の手作り評価には影響しない。
+    CHECK(evaluate_handcrafted_position(position) == 12);
+    CHECK(Evaluator{}.evaluate(position) == 12);
+    const auto valid_id = evaluator.id();
     for (double invalid : {-1.0, 4.01, std::numeric_limits<double>::quiet_NaN(),
                           std::numeric_limits<double>::infinity()}) {
         auto bad = weights;
         bad[0] = invalid;
-        CHECK(!set_evaluation_weights(bad, &error));
+        CHECK(!evaluator.set_weights(bad, &error));
         CHECK(!error.empty());
-        CHECK(get_evaluation_weights() == weights);
-        CHECK(get_evaluation_generation() == valid_generation);
+        CHECK(evaluator.weights() == weights);
+        CHECK(evaluator.id() == valid_id);
     }
     const auto path = std::filesystem::temp_directory_path() /
         ("shidare-hce-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -54,20 +57,24 @@ int run_evaluation_weights_tests() {
         contents << kEvaluationFeatureNames[i] << ' ' << weights[i] << '\n';
     const auto write = [&](const std::string& text) { std::ofstream file(path); file << text; };
     write(contents.str());
-    CHECK(load_evaluation_weights(path.string(), error));
-    CHECK(get_evaluation_weights() == weights);
-    const auto loaded_generation = get_evaluation_generation();
+    Evaluator loaded;
+    CHECK(loaded.load_weights(path.string(), error));
+    CHECK(loaded.weights() == weights);
+    const auto loaded_id = loaded.id();
+    CHECK(loaded_id != 0);
     for (const auto& invalid : {std::string("SHIDARE_HCE 2\n"), std::string("SHIDARE_HCE 1\nmaterial nan\n"),
                                contents.str() + "unexpected 1\n", contents.str().substr(0, 40)}) {
         write(invalid);
-        CHECK(!load_evaluation_weights(path.string(), error));
+        CHECK(!loaded.load_weights(path.string(), error));
         CHECK(!error.empty());
-        CHECK(get_evaluation_weights() == weights);
-        CHECK(get_evaluation_generation() == loaded_generation);
+        CHECK(loaded.weights() == weights);
+        CHECK(loaded.id() == loaded_id);
     }
     std::filesystem::remove(path);
-    CHECK(!load_evaluation_weights(path.string(), error));
-    CHECK(get_evaluation_generation() == loaded_generation);
-    CHECK(set_evaluation_weights(previous));
+    CHECK(!loaded.load_weights(path.string(), error));
+    CHECK(loaded.id() == loaded_id);
+    loaded.reset_weights();
+    CHECK(loaded.default_weights());
+    CHECK(loaded.id() != loaded_id);
     return test_support::failure_count();
 }

@@ -113,6 +113,10 @@ bool Search::set_hash_size_mb(std::size_t hash_size_mb) {
     return shared_tt().resize_mb(hash_size_mb);
 }
 
+bool Search::clear_hash() {
+    return shared_tt().clear();
+}
+
 bool Search::set_private_hash_mb(std::size_t hash_size_mb) {
     if (hash_size_mb == 0) {
         own_tt_.reset();
@@ -141,7 +145,7 @@ void Search::reset_state(const SearchOptions& options,
     local_stop_ = nullptr;
     shared_nodes_ = shared_nodes;
     options_ = options;
-    start_time_ = start_time;
+    time_.start(options, start_time);
     nodes_ = 0;
     pending_nodes_ = 0;
     next_time_check_ = 0;
@@ -161,15 +165,15 @@ void Search::reset_state(const SearchOptions& options,
     mate_probe_node_limit_ = 0;
     mate_probe_time_limit_ms_ = 0;
     tt_generation_ = tt_generation;
-    tt_key_salt_ = mix_search_salt(get_evaluation_generation() + 0x94d049bb133111ebULL);
+    tt_key_salt_ = mix_search_salt(evaluator_.id() + 0x94d049bb133111ebULL);
     const unsigned pruning_variant = (!options.use_reverse_futility) |
         ((!options.use_null_move) << 1) | ((!options.use_qsearch_pruning) << 2);
     if (pruning_variant) tt_key_salt_ ^= mix_search_salt(0x184ecab739ULL + pruning_variant);
-    nnue_model_ = get_nnue_model();
-    eval_weights_ = get_evaluation_weights();
-    default_eval_weights_ = (eval_weights_ == kDefaultEvaluationWeights);
+    nnue_model_ = evaluator_.nnue_model();
+    eval_weights_ = evaluator_.weights();
+    default_eval_weights_ = evaluator_.default_weights();
     if (!nnue_model_) {
-        const auto gen = get_evaluation_generation();
+        const auto gen = evaluator_.id();
         if (eval_cache_.empty()) {
             eval_cache_.resize(kEvalCacheSize);
             eval_cache_eval_gen_ = gen;
@@ -188,81 +192,12 @@ void Search::reset_state(const SearchOptions& options,
     for (auto& ply_killers : killer_moves_) {
         ply_killers = {Move{}, Move{}};
     }
-    for (auto& color_history : history_) {
-        for (auto& from_history : color_history) {
-            for (int& value : from_history) value = options.limit_strength ? 0 : value / 2;
-        }
-    }
-    for (auto& side : piece_to_history_) {
-        for (auto& pt : side) {
-            for (auto& value : pt) value = static_cast<std::int16_t>(options.limit_strength ? 0 : value / 2);
-        }
-    }
-    constexpr std::size_t kPawnHistTotal = kPawnHistBuckets * 2 * 15 * kSquareCount;
-    if (pawn_history_.size() != kPawnHistTotal) {
-        pawn_history_.assign(kPawnHistTotal, 0);
-    } else {
-        for (auto& value : pawn_history_) value = static_cast<std::int16_t>(options.limit_strength ? 0 : value / 2);
-    }
-    constexpr std::size_t kContTotal = kContBuckets * kContRowStride;
-    auto reset_cont = [&](std::vector<std::int16_t>& tbl) {
-        if (tbl.size() != kContTotal) {
-            tbl.assign(kContTotal, 0);
-        } else {
-            for (auto& value : tbl) value = static_cast<std::int16_t>(options.limit_strength ? 0 : value / 2);
-        }
-    };
-    reset_cont(continuation_);
-    reset_cont(followup_);
-    reset_cont(followup4_);
-    for (auto& side : low_ply_history_) {
-        for (auto& p : side) {
-            for (auto& f : p) {
-                for (auto& value : f) value = static_cast<std::int16_t>(options.limit_strength ? 0 : value / 2);
-            }
-        }
-    }
-    for (auto& side : pawn_corr_) {
-        for (auto& value : side) value = static_cast<std::int16_t>(options.limit_strength ? 0 : (value * 3) / 4);
-    }
-    for (auto& side : non_pawn_corr_) {
-        for (auto& pc : side) {
-            for (auto& value : pc) value = static_cast<std::int16_t>(options.limit_strength ? 0 : (value * 3) / 4);
-        }
-    }
-    for (auto& side : cont_corr_) {
-        for (auto& value : side) value = static_cast<std::int16_t>(options.limit_strength ? 0 : (value * 3) / 4);
-    }
-    for (auto& side : king_corr_) {
-        for (auto& value : side) value = static_cast<std::int16_t>(options.limit_strength ? 0 : (value * 3) / 4);
-    }
-    for (auto& side : capture_history_) {
-        for (auto& c : side) {
-            for (auto& s : c) {
-                for (auto& value : s) value = static_cast<std::int16_t>(options.limit_strength ? 0 : value / 2);
-            }
-        }
-    }
-    if (options.limit_strength) {
-        for (auto& c : countermoves_) for (auto& p : c) p.fill(Move{});
-    }
+    hist_.begin_search(options.limit_strength);
     repetition_hit_ = false;
 }
 
 void Search::clear_learning() {
-    for (auto& color : history_) for (auto& from : color) from.fill(0);
-    for (auto& side : piece_to_history_) for (auto& pt : side) pt.fill(0);
-    std::fill(pawn_history_.begin(), pawn_history_.end(), 0);
-    std::fill(continuation_.begin(), continuation_.end(), 0);
-    std::fill(followup_.begin(), followup_.end(), 0);
-    std::fill(followup4_.begin(), followup4_.end(), 0);
-    for (auto& side : low_ply_history_) for (auto& p : side) for (auto& f : p) f.fill(0);
-    for (auto& side : pawn_corr_) side.fill(0);
-    for (auto& side : non_pawn_corr_) for (auto& pc : side) pc.fill(0);
-    for (auto& side : cont_corr_) side.fill(0);
-    for (auto& side : king_corr_) side.fill(0);
-    for (auto& c : countermoves_) for (auto& p : c) p.fill(Move{});
-    for (auto& side : capture_history_) for (auto& c : side) for (auto& s : c) s.fill(0);
+    hist_.clear();
     for (auto& w : workers_) {
         if (w) w->clear_learning();
     }
@@ -324,7 +259,7 @@ EvaluationSamples Search::sample_qsearch_positions(const Position& root, const S
         root.is_in_check(opposite(root.side_to_move()))) return {};
     // Reproducible reservoir membership requires the same cold search, not a
     // shortened search satisfied by a previous diagnostic's cached scores.
-    if (!set_hash_size_mb(hash_size_mb())) return {};
+    if (!clear_hash()) return {};
     clear_learning();
     SearchOptions options = requested;
     options.threads = 1;
@@ -514,7 +449,7 @@ SearchResult Search::find_best_move(const Position& root,
     result.terminal = root.terminal_status();
     if (result.terminal.is_terminal()) {
         result.score_cp = terminal_score(result.terminal, 0);
-        result.elapsed_ms = elapsed_ms();
+        result.elapsed_ms = time_.elapsed_ms();
         result.hashfull_permille = hashfull_permille();
         return result;
     }
@@ -528,7 +463,7 @@ SearchResult Search::find_best_move(const Position& root,
         }), legal_moves.end());
     }
     if (legal_moves.empty()) {
-        result.elapsed_ms = elapsed_ms();
+        result.elapsed_ms = time_.elapsed_ms();
         if (root.is_in_check(root.side_to_move()) && !root.has_legal_move()) {
             result.score_cp = -kMateScore;
             SearchInfo info;
@@ -578,23 +513,10 @@ SearchResult Search::find_best_move(const Position& root,
         }
         for (std::size_t i = 0; i < worker_count; ++i) {
             Search& worker = *workers_[i];
-            worker.reset_state(options, stop, start_time_, &shared_nodes, tt_generation);
+            worker.evaluator_ = evaluator_;
+            worker.reset_state(options, stop, time_.start_time(), &shared_nodes, tt_generation);
             worker.tt_key_salt_ = tt_key_salt_;
-            if (!use_lazy_smp) {
-                worker.history_ = history_;
-                worker.piece_to_history_ = piece_to_history_;
-                worker.pawn_history_ = pawn_history_;
-                worker.continuation_ = continuation_;
-                worker.followup_ = followup_;
-                worker.followup4_ = followup4_;
-                worker.low_ply_history_ = low_ply_history_;
-                worker.pawn_corr_ = pawn_corr_;
-                worker.non_pawn_corr_ = non_pawn_corr_;
-                worker.cont_corr_ = cont_corr_;
-                worker.king_corr_ = king_corr_;
-                worker.countermoves_ = countermoves_;
-                worker.capture_history_ = capture_history_;
-            }
+            if (!use_lazy_smp) worker.hist_ = hist_;
             worker.static_evals_[0] = static_evals_[0];
             worker.progress_ = progress_;
             worker.worker_index_ = i;
@@ -655,7 +577,7 @@ SearchResult Search::find_best_move(const Position& root,
         ? std::max<std::uint64_t>(1, options.node_limit / (deep_search ? 16 : 8)) : max_probe_nodes;
     mate_probe_node_limit_ = current_nodes() + std::min<std::uint64_t>(max_probe_nodes, probe_nodes);
     mate_probe_time_limit_ms_ = (!options.infinite && options.time_limit_ms > 0)
-        ? elapsed_ms() + std::max(1, options.time_limit_ms / (deep_search ? 32 : 8)) : 0;
+        ? time_.elapsed_ms() + std::max(1, options.time_limit_ms / (deep_search ? 32 : 8)) : 0;
     if (thread_count > 1) {
         for (std::size_t i = 0; i < worker_count; ++i) {
             workers_[i]->mate_probe_node_limit_ = mate_probe_node_limit_;
@@ -687,7 +609,7 @@ SearchResult Search::find_best_move(const Position& root,
         result.score_cp = kMateScore - static_cast<int>(mating_line.size());
         result.completed_depth = kMateSearchMaxPly;
         result.nodes = current_nodes();
-        result.elapsed_ms = elapsed_ms();
+        result.elapsed_ms = time_.elapsed_ms();
         result.hashfull_permille = hashfull_permille();
         SearchInfo info;
         info.depth = kMateSearchMaxPly;
@@ -735,10 +657,7 @@ SearchResult Search::find_best_move(const Position& root,
         if (options.node_limit > 0 && reported_nodes() >= options.node_limit) {
             return true;
         }
-        if (!options.infinite && hard_time_limit() > 0 && thinking_ms() >= hard_time_limit()) {
-            return true;
-        }
-        return false;
+        return time_.hard_limit_reached();
     };
 
     Move previous_best = fallback;
@@ -972,7 +891,7 @@ SearchResult Search::find_best_move(const Position& root,
                     info.seldepth = seldepth_;
                     info.score_cp = best_score;
                     info.score_bound = best_score <= window_alpha ? ScoreBound::Upper : ScoreBound::Lower;
-                    info.elapsed_ms = elapsed_ms();
+                    info.elapsed_ms = time_.elapsed_ms();
                     info.nodes = reported_nodes();
                     info.hashfull_permille = last_hashfull;
                     info.pv = build_pv(root, best_move, std::max(depth, std::abs(mate_distance(best_score).value_or(0))));
@@ -1014,19 +933,7 @@ SearchResult Search::find_best_move(const Position& root,
             }
             if (ybwc && !options.limit_strength) {
                 const auto& winner = *workers_[root_moves[best_index].worker_index];
-                history_ = winner.history_;
-                piece_to_history_ = winner.piece_to_history_;
-                pawn_history_ = winner.pawn_history_;
-                continuation_ = winner.continuation_;
-                followup_ = winner.followup_;
-                followup4_ = winner.followup4_;
-                low_ply_history_ = winner.low_ply_history_;
-                pawn_corr_ = winner.pawn_corr_;
-                non_pawn_corr_ = winner.non_pawn_corr_;
-                cont_corr_ = winner.cont_corr_;
-                king_corr_ = winner.king_corr_;
-                countermoves_ = winner.countermoves_;
-                capture_history_ = winner.capture_history_;
+                hist_ = winner.hist_;
             }
             // 初手を制限した値は、全合法手を探索した局面の確定値として保存しない。
             if (!options.restrict_searchmoves) {
@@ -1050,7 +957,7 @@ SearchResult Search::find_best_move(const Position& root,
                 (*smp_depth_counts_)[static_cast<std::size_t>(depth)].fetch_add(1, std::memory_order_relaxed);
             }
             result.nodes = reported_nodes();
-            result.elapsed_ms = elapsed_ms();
+            result.elapsed_ms = time_.elapsed_ms();
             result.hashfull_permille = last_hashfull;
 
             if (multi_pv == 1) {
@@ -1095,56 +1002,24 @@ SearchResult Search::find_best_move(const Position& root,
                 }
                 result.pv = root_moves.front().pv;
             }
-            if (options.byoyomi_only && !options.infinite && options.time_limit_ms > 0) {
-                const int thinking = thinking_ms();
-                if (legal_moves.size() == 1 && (!options.ponder || thinking > 0) &&
-                    multi_pv == 1 && depth >= 6) {
-                    break;
+            IterationSummary iteration;
+            iteration.depth = depth;
+            iteration.stable_iterations = stable_iterations;
+            iteration.score_drop = score_drop;
+            iteration.iteration_ms = result.elapsed_ms - previous_iteration_ms;
+            iteration.mate_found = std::abs(best_score) >= kMateThreshold;
+            iteration.single_legal_move = legal_moves.size() == 1;
+            iteration.multi_pv = multi_pv != 1;
+            if (depth >= 5 && !ybwc && multi_pv == 1) {
+                std::uint64_t total_rm_nodes = 0;
+                for (const auto& rm : root_moves) total_rm_nodes += rm.nodes;
+                if (total_rm_nodes > 0) {
+                    iteration.best_move_node_fraction = static_cast<double>(root_moves[best_index].nodes) /
+                                                        static_cast<double>(total_rm_nodes);
                 }
-                if ((!options.ponder || thinking > 0) && multi_pv == 1 &&
-                    std::abs(best_score) >= kMateThreshold && stable_iterations >= 2 && depth >= 6) {
-                    break;
-                }
-            } else if (options.adaptive_time && !options.infinite && options.time_limit_ms > 0) {
-                const int thinking = thinking_ms();
-                if (legal_moves.size() == 1 && (!options.ponder || thinking > 0) &&
-                    multi_pv == 1 && depth >= 4) {
-                    break;
-                }
-                if ((!options.ponder || thinking > 0) && multi_pv == 1 &&
-                    std::abs(best_score) >= kMateThreshold && stable_iterations >= 2 && depth >= 6) {
-                    break;
-                }
-                if (depth >= 2 && thinking > 0) {
-                    double factor = 1.0;
-                    if (stable_iterations == 0) factor = 1.45;
-                    else if (stable_iterations == 1) factor = 1.10;
-                    else if (stable_iterations == 2) factor = 0.90;
-                    else if (stable_iterations == 3) factor = 0.75;
-                    else factor = 0.62;
-
-                    if (score_drop > 50) {
-                        factor = std::min(2.6, factor + static_cast<double>(score_drop) / 180.0);
-                    }
-                    if (depth >= 5 && !ybwc && multi_pv == 1) {
-                        std::uint64_t total_rm_nodes = 0;
-                        for (const auto& rm : root_moves) total_rm_nodes += rm.nodes;
-                        if (total_rm_nodes > 0) {
-                            const double best_frac =
-                                static_cast<double>(root_moves[best_index].nodes) /
-                                static_cast<double>(total_rm_nodes);
-                            const double node_scale = std::clamp(1.45 - 0.85 * best_frac, 0.60, 1.35);
-                            factor = std::clamp(factor * node_scale, 0.45, 2.6);
-                        }
-                    }
-                    const int target = static_cast<int>(
-                        std::min<double>(hard_time_limit(), options.time_limit_ms * factor));
-                    const int iteration_ms = result.elapsed_ms - previous_iteration_ms;
-                    if (thinking >= target ||
-                        (stable_iterations >= 1 && thinking + iteration_ms * 1.35 >= target)) {
-                        break;
-                    }
-                }
+            }
+            if (time_.should_stop_after_iteration(iteration)) {
+                break;
             }
             previous_iteration_ms = result.elapsed_ms;
         }
@@ -1263,7 +1138,7 @@ SearchResult Search::find_best_move(const Position& root,
                 result.score_cp = chosen.score;
                 result.completed_depth = std::max(result.completed_depth, chosen.depth);
                 result.nodes = shared_nodes.load(std::memory_order_relaxed);
-                result.elapsed_ms = elapsed_ms();
+                result.elapsed_ms = time_.elapsed_ms();
                 result.pv = build_pv(
                     root, chosen.move,
                     std::max(result.completed_depth, std::abs(mate_distance(chosen.score).value_or(0))));
@@ -1288,7 +1163,7 @@ SearchResult Search::find_best_move(const Position& root,
     if (!result.has_best_move) {
         result.best_move = fallback;
         result.has_best_move = true;
-        result.elapsed_ms = elapsed_ms();
+        result.elapsed_ms = time_.elapsed_ms();
         result.nodes = reported_nodes();
     }
     result.hashfull_permille = last_hashfull;
@@ -1297,7 +1172,7 @@ SearchResult Search::find_best_move(const Position& root,
         info.has_score = false;
         info.depth = result.completed_depth;
         info.seldepth = seldepth_;
-        info.elapsed_ms = elapsed_ms();
+        info.elapsed_ms = time_.elapsed_ms();
         info.nodes = reported_nodes();
         info.hashfull_permille = last_hashfull;
         {
@@ -2311,7 +2186,7 @@ int Search::quiescence(Position& position, int ply, int alpha, int beta, int qpl
 
 int Search::evaluate(const Position& position) const {
     // 静的評価が詰み・入玉などの確定スコアの値域に入らないようにする。
-    return std::clamp(evaluate_position(position), -kDecisiveThreshold + 1, kDecisiveThreshold - 1);
+    return std::clamp(evaluator_.evaluate(position), -kDecisiveThreshold + 1, kDecisiveThreshold - 1);
 }
 
 int Search::evaluate_at(const Position& position, int ply) const {
@@ -2347,26 +2222,6 @@ void Search::update_accumulator(const Position& child, const Move& move, int cap
     }
 }
 
-int Search::hard_time_limit() const {
-    return options_.adaptive_time && options_.hard_time_limit_ms > 0
-        ? options_.hard_time_limit_ms : options_.time_limit_ms;
-}
-
-int Search::elapsed_ms() const {
-    const auto now = std::chrono::steady_clock::now();
-    return static_cast<int>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count());
-}
-
-int Search::thinking_ms() const {
-    if (!options_.ponder || !options_.ponder_hit_time) return elapsed_ms();
-    const auto start = options_.ponder_hit_time->load(std::memory_order_acquire);
-    if (start == 0) return 0;
-    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    return static_cast<int>(std::min<std::int64_t>((now - start) / 1000000, 2147483647));
-}
-
 bool Search::should_stop() {
     if ((stop_ != nullptr && stop_->load(std::memory_order_relaxed)) ||
         (local_stop_ != nullptr && local_stop_->load(std::memory_order_relaxed))) {
@@ -2380,11 +2235,9 @@ bool Search::should_stop() {
     }
     if (mate_probe_node_limit_ > 0 && current_nodes() >= mate_probe_node_limit_) return true;
     if (nodes_ >= next_time_check_) {
-        const int millis = elapsed_ms();
+        const int millis = time_.elapsed_ms();
         if (mate_probe_time_limit_ms_ > 0 && millis >= mate_probe_time_limit_ms_) return true;
-        if (!options_.infinite && hard_time_limit() > 0 && thinking_ms() >= hard_time_limit()) {
-            return true;
-        }
+        if (time_.hard_limit_reached()) return true;
         next_time_check_ = nodes_ + 128;
         if (options_.show_currline && millis >= next_line_ms_) {
             next_line_ms_ = millis + 100;
@@ -2470,28 +2323,6 @@ std::vector<Search::OrderedMove> Search::score_moves(const Position& position,
                   return lhs.score > rhs.score;
               });
     return ordered_moves;
-}
-
-bool Search::is_quiet(const Position& position, const Move& move) const {
-    return !move.promote && position.piece_at(move.to) == 0;
-}
-
-bool Search::can_try_null_move(const Position& position,
-                               int depth,
-                               int beta) const {
-    if (depth < 3) {
-        return false;
-    }
-    if (beta >= kDecisiveThreshold || beta <= -kDecisiveThreshold) {
-        return false;
-    }
-    if (position.is_in_check(position.side_to_move())) {
-        return false;
-    }
-    if (!has_non_pawn_material(position, position.side_to_move())) {
-        return false;
-    }
-    return evaluate(position) >= beta - 96 - depth * 16;
 }
 
 bool Search::has_non_pawn_material(const Position& position, Color color) const {
@@ -2853,24 +2684,24 @@ void Search::record_killer(int ply, const Move& move) {
 void Search::record_countermove(Color color, const Move& move, int ply) {
     if (ply <= 0 || !current_path_[ply - 1].is_valid()) return;
     const auto& prev = current_path_[ply - 1];
-    countermoves_[static_cast<int>(color)][static_cast<int>(prev.piece)][prev.to] = move;
+    hist_.countermoves[static_cast<int>(color)][static_cast<int>(prev.piece)][prev.to] = move;
 }
 
 Move Search::countermove_for(Color color, int ply) const {
     if (ply <= 0 || !current_path_[ply - 1].is_valid()) return Move{};
     const auto& prev = current_path_[ply - 1];
-    return countermoves_[static_cast<int>(color)][static_cast<int>(prev.piece)][prev.to];
+    return hist_.countermoves[static_cast<int>(color)][static_cast<int>(prev.piece)][prev.to];
 }
 
 std::size_t Search::continuation_bucket(Color color, int ply, int back) const {
     const auto& previous = current_path_[ply - back];
     const auto a = static_cast<unsigned>(previous.to * 64 + static_cast<int>(previous.piece) * 4 +
                                          (previous.drop ? 2 : 0) + static_cast<int>(color));
-    return static_cast<std::size_t>((a * 0x9e3779b9U) >> 26) & (kContBuckets - 1);
+    return static_cast<std::size_t>((a * 0x9e3779b9U) >> 26) & (SearchHistories::kContBuckets - 1);
 }
 
 std::size_t Search::continuation_index(Color color, const Move& move, int ply, int back) const {
-    return continuation_bucket(color, ply, back) * kContRowStride +
+    return continuation_bucket(color, ply, back) * SearchHistories::kContRowStride +
            static_cast<std::size_t>(move.piece) * kSquareCount +
            static_cast<std::size_t>(move.to);
 }
@@ -2879,19 +2710,19 @@ int Search::continuation_score(Color color, const Move& move, int ply) const {
     int total = 0;
     const std::size_t col = static_cast<std::size_t>(move.piece) * kSquareCount +
                             static_cast<std::size_t>(move.to);
-    if (!continuation_.empty()) {
+    if (!hist_.continuation.empty()) {
         if (ply >= 1 && current_path_[ply - 1].is_valid()) {
-            total += continuation_[continuation_bucket(color, ply, 1) * kContRowStride + col];
+            total += hist_.continuation[continuation_bucket(color, ply, 1) * SearchHistories::kContRowStride + col];
         }
         if (ply >= 2 && current_path_[ply - 2].is_valid()) {
-            total += followup_[continuation_bucket(color, ply, 2) * kContRowStride + col];
+            total += hist_.followup[continuation_bucket(color, ply, 2) * SearchHistories::kContRowStride + col];
         }
         if (ply >= 4 && current_path_[ply - 4].is_valid()) {
-            total += followup4_[continuation_bucket(color, ply, 4) * kContRowStride + col] / 2;
+            total += hist_.followup4[continuation_bucket(color, ply, 4) * SearchHistories::kContRowStride + col] / 2;
         }
     }
     if (ply < 4) {
-        total += low_ply_history_[static_cast<int>(color)][ply][from_bucket(move)][move.to] * 2;
+        total += hist_.low_ply_history[static_cast<int>(color)][ply][from_bucket(move)][move.to] * 2;
     }
     return total;
 }
@@ -2901,21 +2732,21 @@ std::size_t Search::cont_corr_index(int ply) const {
     const auto& p2 = current_path_[ply - 2];
     const auto a = static_cast<unsigned>(p1.to * 32 + static_cast<int>(p1.piece) * 2 + p1.drop);
     const auto b = static_cast<unsigned>(p2.to * 32 + static_cast<int>(p2.piece) * 2 + p2.drop);
-    return ((a * 0x9e3779b9U) ^ (b * 0x85ebca6bU)) & (kCorrSize - 1);
+    return ((a * 0x9e3779b9U) ^ (b * 0x85ebca6bU)) & (SearchHistories::kCorrSize - 1);
 }
 
 int Search::eval_correction(const Position& position, int ply) const {
     const int stm = static_cast<int>(position.side_to_move());
-    int corr = pawn_corr_[stm][position.pawn_key() & (kCorrSize - 1)] * 6 +
-               non_pawn_corr_[stm][0][position.non_pawn_key(Color::Black) & (kCorrSize - 1)] * 5 +
-               non_pawn_corr_[stm][1][position.non_pawn_key(Color::White) & (kCorrSize - 1)] * 5;
+    int corr = hist_.pawn_corr[stm][position.pawn_key() & (SearchHistories::kCorrSize - 1)] * 6 +
+               hist_.non_pawn_corr[stm][0][position.non_pawn_key(Color::Black) & (SearchHistories::kCorrSize - 1)] * 5 +
+               hist_.non_pawn_corr[stm][1][position.non_pawn_key(Color::White) & (SearchHistories::kCorrSize - 1)] * 5;
     const int bk = position.find_king(Color::Black);
     const int wk = position.find_king(Color::White);
     if (bk >= 0 && wk >= 0) {
-        corr += king_corr_[stm][static_cast<std::size_t>(bk * kSquareCount + wk)] * 6;
+        corr += hist_.king_corr[stm][static_cast<std::size_t>(bk * kSquareCount + wk)] * 6;
     }
     if (ply >= 2 && current_path_[ply - 1].is_valid() && current_path_[ply - 2].is_valid()) {
-        corr += cont_corr_[stm][cont_corr_index(ply)] * 4;
+        corr += hist_.cont_corr[stm][cont_corr_index(ply)] * 4;
     }
     const int max_corr = nnue_model_ ? 512 : 384;
     return std::clamp(corr / 256, -max_corr, max_corr);
@@ -2932,16 +2763,16 @@ void Search::update_correction(const Position& position, int ply, int depth, int
         const int next = (entry * (256 - weight) + target * weight) / 256;
         entry = static_cast<std::int16_t>(std::clamp(next, -max_entry, max_entry));
     };
-    update_entry(pawn_corr_[stm][position.pawn_key() & (kCorrSize - 1)]);
-    update_entry(non_pawn_corr_[stm][0][position.non_pawn_key(Color::Black) & (kCorrSize - 1)]);
-    update_entry(non_pawn_corr_[stm][1][position.non_pawn_key(Color::White) & (kCorrSize - 1)]);
+    update_entry(hist_.pawn_corr[stm][position.pawn_key() & (SearchHistories::kCorrSize - 1)]);
+    update_entry(hist_.non_pawn_corr[stm][0][position.non_pawn_key(Color::Black) & (SearchHistories::kCorrSize - 1)]);
+    update_entry(hist_.non_pawn_corr[stm][1][position.non_pawn_key(Color::White) & (SearchHistories::kCorrSize - 1)]);
     const int bk = position.find_king(Color::Black);
     const int wk = position.find_king(Color::White);
     if (bk >= 0 && wk >= 0) {
-        update_entry(king_corr_[stm][static_cast<std::size_t>(bk * kSquareCount + wk)]);
+        update_entry(hist_.king_corr[stm][static_cast<std::size_t>(bk * kSquareCount + wk)]);
     }
     if (ply >= 2 && current_path_[ply - 1].is_valid() && current_path_[ply - 2].is_valid()) {
-        update_entry(cont_corr_[stm][cont_corr_index(ply)]);
+        update_entry(hist_.cont_corr[stm][cont_corr_index(ply)]);
     }
 }
 
@@ -2950,34 +2781,34 @@ void Search::record_history(Color color, std::uint64_t pawn_key, const Move& mov
     const int fb = from_bucket(move);
     const int c = static_cast<int>(color);
     const int pt = static_cast<int>(move.piece);
-    int& value = history_[c][fb][move.to];
+    int& value = hist_.history[c][fb][move.to];
     value = update(value);
-    auto& p2 = piece_to_history_[c][pt][move.to];
+    auto& p2 = hist_.piece_to_history[c][pt][move.to];
     p2 = static_cast<std::int16_t>(update(p2));
-    if (!pawn_history_.empty()) {
-        const std::size_t pb = static_cast<std::size_t>(pawn_key & (kPawnHistBuckets - 1));
-        auto& ph = pawn_history_[((pb * 2 + static_cast<std::size_t>(c)) * 15 +
+    if (!hist_.pawn_history.empty()) {
+        const std::size_t pb = static_cast<std::size_t>(pawn_key & (SearchHistories::kPawnHistBuckets - 1));
+        auto& ph = hist_.pawn_history[((pb * 2 + static_cast<std::size_t>(c)) * 15 +
                                   static_cast<std::size_t>(pt)) * kSquareCount +
                                  static_cast<std::size_t>(move.to)];
         ph = static_cast<std::int16_t>(update(ph));
     }
     if (ply < 4) {
-        auto& lp = low_ply_history_[c][ply][fb][move.to];
+        auto& lp = hist_.low_ply_history[c][ply][fb][move.to];
         lp = static_cast<std::int16_t>(update(lp));
     }
-    if (!continuation_.empty()) {
+    if (!hist_.continuation.empty()) {
         const std::size_t col = static_cast<std::size_t>(pt) * kSquareCount +
                                 static_cast<std::size_t>(move.to);
         if (ply >= 1 && current_path_[ply - 1].is_valid()) {
-            auto& continuation = continuation_[continuation_bucket(color, ply, 1) * kContRowStride + col];
+            auto& continuation = hist_.continuation[continuation_bucket(color, ply, 1) * SearchHistories::kContRowStride + col];
             continuation = static_cast<std::int16_t>(update(continuation));
         }
         if (ply >= 2 && current_path_[ply - 2].is_valid()) {
-            auto& followup = followup_[continuation_bucket(color, ply, 2) * kContRowStride + col];
+            auto& followup = hist_.followup[continuation_bucket(color, ply, 2) * SearchHistories::kContRowStride + col];
             followup = static_cast<std::int16_t>(update(followup));
         }
         if (ply >= 4 && current_path_[ply - 4].is_valid()) {
-            auto& followup4 = followup4_[continuation_bucket(color, ply, 4) * kContRowStride + col];
+            auto& followup4 = hist_.followup4[continuation_bucket(color, ply, 4) * SearchHistories::kContRowStride + col];
             followup4 = static_cast<std::int16_t>(update(followup4));
         }
     }
@@ -2986,23 +2817,23 @@ void Search::record_history(Color color, std::uint64_t pawn_key, const Move& mov
 void Search::record_capture_history(Color color, const Move& move, int captured, int bonus) {
     if (captured == 0) return;
     const auto update = [bonus](int value) { return value + bonus - value * std::abs(bonus) / 16384; };
-    auto& entry = capture_history_[static_cast<int>(color)][static_cast<int>(move.piece)][move.to][static_cast<int>(piece_type(captured))];
+    auto& entry = hist_.capture_history[static_cast<int>(color)][static_cast<int>(move.piece)][move.to][static_cast<int>(piece_type(captured))];
     entry = static_cast<std::int16_t>(update(entry));
 }
 
 int Search::capture_history_score(Color color, const Move& move, int captured) const {
     if (captured == 0) return 0;
-    return capture_history_[static_cast<int>(color)][static_cast<int>(move.piece)][move.to][static_cast<int>(piece_type(captured))];
+    return hist_.capture_history[static_cast<int>(color)][static_cast<int>(move.piece)][move.to][static_cast<int>(piece_type(captured))];
 }
 
 int Search::history_score(Color color, std::uint64_t pawn_key, const Move& move) const {
     const int c = static_cast<int>(color);
     const int pt = static_cast<int>(move.piece);
-    int total = history_[c][from_bucket(move)][move.to] +
-                piece_to_history_[c][pt][move.to] / 2;
-    if (!pawn_history_.empty()) {
-        const std::size_t pb = static_cast<std::size_t>(pawn_key & (kPawnHistBuckets - 1));
-        total += pawn_history_[((pb * 2 + static_cast<std::size_t>(c)) * 15 +
+    int total = hist_.history[c][from_bucket(move)][move.to] +
+                hist_.piece_to_history[c][pt][move.to] / 2;
+    if (!hist_.pawn_history.empty()) {
+        const std::size_t pb = static_cast<std::size_t>(pawn_key & (SearchHistories::kPawnHistBuckets - 1));
+        total += hist_.pawn_history[((pb * 2 + static_cast<std::size_t>(c)) * 15 +
                                 static_cast<std::size_t>(pt)) * kSquareCount +
                                static_cast<std::size_t>(move.to)] / 2;
     }
@@ -3018,19 +2849,19 @@ std::vector<Search::OrderedMove>& Search::fill_scored_moves(const Position& posi
     const std::uint64_t pkey = position.pawn_key();
     const Move countermove = countermove_for(mover, ply);
     const bool in_check = position.side_to_move_in_check();
-    const auto& hist_c = history_[c];
-    const auto& p2_c = piece_to_history_[c];
-    const std::int16_t* ph_row = !pawn_history_.empty()
-        ? (pawn_history_.data() + ((static_cast<std::size_t>(pkey & (kPawnHistBuckets - 1)) * 2 +
+    const auto& hist_c = hist_.history[c];
+    const auto& p2_c = hist_.piece_to_history[c];
+    const std::int16_t* ph_row = !hist_.pawn_history.empty()
+        ? (hist_.pawn_history.data() + ((static_cast<std::size_t>(pkey & (SearchHistories::kPawnHistBuckets - 1)) * 2 +
                                     static_cast<std::size_t>(c)) * 15 * kSquareCount))
         : nullptr;
-    const std::int16_t* c1_row = (!continuation_.empty() && ply >= 1 && current_path_[ply - 1].is_valid())
-        ? (continuation_.data() + continuation_bucket(mover, ply, 1) * kContRowStride) : nullptr;
-    const std::int16_t* c2_row = (!followup_.empty() && ply >= 2 && current_path_[ply - 2].is_valid())
-        ? (followup_.data() + continuation_bucket(mover, ply, 2) * kContRowStride) : nullptr;
-    const std::int16_t* c4_row = (!followup4_.empty() && ply >= 4 && current_path_[ply - 4].is_valid())
-        ? (followup4_.data() + continuation_bucket(mover, ply, 4) * kContRowStride) : nullptr;
-    const auto* lp_ply = (ply < 4) ? &low_ply_history_[c][ply] : nullptr;
+    const std::int16_t* c1_row = (!hist_.continuation.empty() && ply >= 1 && current_path_[ply - 1].is_valid())
+        ? (hist_.continuation.data() + continuation_bucket(mover, ply, 1) * SearchHistories::kContRowStride) : nullptr;
+    const std::int16_t* c2_row = (!hist_.followup.empty() && ply >= 2 && current_path_[ply - 2].is_valid())
+        ? (hist_.followup.data() + continuation_bucket(mover, ply, 2) * SearchHistories::kContRowStride) : nullptr;
+    const std::int16_t* c4_row = (!hist_.followup4.empty() && ply >= 4 && current_path_[ply - 4].is_valid())
+        ? (hist_.followup4.data() + continuation_bucket(mover, ply, 4) * SearchHistories::kContRowStride) : nullptr;
+    const auto* lp_ply = (ply < 4) ? &hist_.low_ply_history[c][ply] : nullptr;
     const Move k0 = ply < kMaxDepth ? killer_moves_[ply][0] : Move{};
     const Move k1 = ply < kMaxDepth ? killer_moves_[ply][1] : Move{};
 

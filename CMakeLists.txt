@@ -26,14 +26,19 @@ target_link_libraries(shidare_tsume PUBLIC Threads::Threads)
 set_target_properties(shidare_tsume PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 # 通常探索と評価を本体・単体テストで共有し、同じソースの二重コンパイルを避ける。
-add_library(shidare_search STATIC src/search.cpp src/evaluation.cpp src/nnue.cpp)
+add_library(shidare_search STATIC src/search.cpp src/time_manager.cpp src/evaluation.cpp src/nnue.cpp)
 target_link_libraries(shidare_search PUBLIC shidare_tsume)
 set_target_properties(shidare_search PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 add_executable(shidare
     src/main.cpp
     src/book.cpp
+    src/engine_paths.cpp
+    src/usi_bench.cpp
+    src/usi_diagnostics.cpp
     src/usi_engine.cpp
+    src/usi_options.cpp
+    src/usi_protocol.cpp
 )
 
 target_include_directories(shidare PRIVATE src)
@@ -103,8 +108,11 @@ if(SHIDARE_BUILD_TESTS)
         tests/test_transposition.cpp
         tests/test_evaluation.cpp
         tests/test_evaluation_weights.cpp
+        tests/test_time_manager.cpp
     )
     target_link_libraries(shidare_tests PRIVATE shidare_search)
+    # 学習データ形式（tools/sdata.h）と特徴量定義の一致を単体テストで確かめる
+    target_include_directories(shidare_tests PRIVATE tools)
     set_target_properties(shidare_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_test(NAME shidare_tests COMMAND shidare_tests)
     if(SHIDARE_BUILD_BOOK_TOOLS)

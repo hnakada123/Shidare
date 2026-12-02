@@ -208,7 +208,6 @@ private:
     void remove_piece(int square);
     void add_hand_piece(Color color, PieceType type);
     void remove_hand_piece(Color color, PieceType type);
-    std::vector<Move> generate_pseudo_legal_moves(Color color, bool include_drops) const;
     void generate_moves(std::vector<Move>& moves,
                         bool include_drops,
                         bool enforce_pawn_drop_mate,

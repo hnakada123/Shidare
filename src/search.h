@@ -11,12 +11,15 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "position.h"
 #include "parallel.h"
 #include "evaluation.h"
 #include "nnue.h"
+#include "search_histories.h"
+#include "time_manager.h"
 #include "transposition.h"
 
 namespace shogi {
@@ -123,8 +126,16 @@ struct EvaluationSamples {
 
 class Search {
 public:
+    Search() = default;
+    explicit Search(Evaluator evaluator) : evaluator_(std::move(evaluator)) {}
+    // 次の探索から使う評価関数。探索中には呼ばない。
+    void set_evaluator(Evaluator evaluator) { evaluator_ = std::move(evaluator); }
+    const Evaluator& evaluator() const { return evaluator_; }
+
     static std::size_t hash_size_mb();
     static bool set_hash_size_mb(std::size_t hash_size_mb);
+    // 共有置換表を容量そのままで空にする。評価関数や探索設定の変更時に使う。
+    static bool clear_hash();
     bool set_private_hash_mb(std::size_t hash_size_mb);
     static std::optional<int> mate_distance(int score);
     void clear_learning();
@@ -140,8 +151,6 @@ public:
                                 const std::function<void(const SearchInfo&)>& on_info);
 
 private:
-    static constexpr int kHistoryFromBuckets = kSquareCount + kHandPieceKinds;
-
     struct Progress {
         std::atomic_int next_ms{1000};
         std::mutex mutex;
@@ -174,7 +183,7 @@ private:
     const std::atomic_bool* local_stop_ = nullptr;
     std::atomic<std::uint64_t>* shared_nodes_ = nullptr;
     SearchOptions options_{};
-    std::chrono::steady_clock::time_point start_time_{};
+    TimeManager time_;
     std::uint64_t nodes_ = 0;
     std::uint8_t tt_generation_ = 0;
     std::uint64_t tt_key_salt_ = 0;
@@ -201,10 +210,8 @@ private:
     std::uint64_t mate_probe_node_limit_ = 0;
     int mate_probe_time_limit_ms_ = 0;
     std::array<std::array<Move, 2>, kMaxDepth> killer_moves_{};
-    std::array<std::array<std::array<int, kSquareCount>, kHistoryFromBuckets>, 2> history_{};
-    std::array<std::array<std::array<std::int16_t, kSquareCount>, 15>, 2> piece_to_history_{};
-    static constexpr std::size_t kPawnHistBuckets = 64;
-    std::vector<std::int16_t> pawn_history_;
+    // 探索をまたいで引き継ぐ履歴・補正表（ワーカー間ではコピーで共有する）
+    SearchHistories hist_;
 
     class MovePicker;
     std::array<std::vector<Move>, kMaxDepth + 1> move_buffers_;
@@ -217,25 +224,11 @@ private:
     std::array<std::vector<std::pair<Move, int>>, kMaxDepth + 1> tried_capture_buffers_;
     std::array<std::vector<OrderedMove>, kMaxDepth + 1> ordered_buffers_;
     std::array<int, kMaxDepth + 1> static_evals_{};
-    static constexpr std::size_t kContBuckets = 64;
-    static constexpr std::size_t kContRowStride = 15 * kSquareCount;
-    std::vector<std::int16_t> continuation_;
-    std::vector<std::int16_t> followup_;
-    std::vector<std::int16_t> followup4_;
-    std::array<std::array<std::array<std::array<std::int16_t, kSquareCount>, kHistoryFromBuckets>, 4>, 2> low_ply_history_{};
     int smp_completed_depth_ = 0;
     Move smp_best_move_{};
     int smp_best_score_ = -kInfinity;
     std::array<std::atomic_int, kMaxDepth + 1>* smp_depth_counts_ = nullptr;
     std::size_t smp_worker_count_ = 1;
-    static constexpr std::size_t kCorrSize = 16384;
-    static constexpr std::size_t kKingCorrSize = kSquareCount * kSquareCount;
-    std::array<std::array<std::int16_t, kCorrSize>, 2> pawn_corr_{};
-    std::array<std::array<std::array<std::int16_t, kCorrSize>, 2>, 2> non_pawn_corr_{};
-    std::array<std::array<std::int16_t, kCorrSize>, 2> cont_corr_{};
-    std::array<std::array<std::int16_t, kKingCorrSize>, 2> king_corr_{};
-    std::array<std::array<std::array<Move, kSquareCount>, 15>, 2> countermoves_{};
-    std::array<std::array<std::array<std::array<std::int16_t, 15>, kSquareCount>, 15>, 2> capture_history_{};
     bool repetition_hit_ = false;
     struct EvalCacheEntry {
         std::uint64_t key = 0;
@@ -246,6 +239,8 @@ private:
     mutable std::vector<EvalCacheEntry> eval_cache_;
     std::uint64_t eval_cache_eval_gen_ = 0;
     std::uint32_t eval_cache_gen_ = 0;
+    Evaluator evaluator_;
+    // 探索開始時に evaluator_ から写す（ホットパスで参照する）。
     EvaluationWeights eval_weights_{kDefaultEvaluationWeights};
     bool default_eval_weights_ = true;
     std::shared_ptr<const NnueModel> nnue_model_;
@@ -276,9 +271,6 @@ private:
     int evaluate(const Position& position) const;
     int evaluate_at(const Position& position, int ply) const;
     void update_accumulator(const Position& child, const Move& move, int captured, int ply);
-    int hard_time_limit() const;
-    int elapsed_ms() const;
-    int thinking_ms() const;
     bool should_stop();
     int move_order_score(const Position& position,
                          const Move& move,
@@ -289,8 +281,6 @@ private:
                                          const std::vector<Move>& moves,
                                          int ply,
                                          const Move& tt_move) const;
-    bool is_quiet(const Position& position, const Move& move) const;
-    bool can_try_null_move(const Position& position, int depth, int beta) const;
     bool has_non_pawn_material(const Position& position, Color color) const;
     bool find_forced_mate(const Position& position, int max_ply, std::vector<Move>& pv);
     bool find_forced_mate_parallel(const Position& position, int max_ply,

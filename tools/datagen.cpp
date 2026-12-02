@@ -1,7 +1,7 @@
 #include "evaluation.h"
 #include "nnue.h"
 #include "position.h"
-#include "sdata.h"
+#include "sdata_encode.h"
 #include "search.h"
 
 #include <atomic>
@@ -445,6 +445,7 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    shogi::Evaluator evaluator;
     if (!use_usi_teacher) {
         if (!cfg.eval_file.empty()) {
             std::string error;
@@ -453,7 +454,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Failed to load eval file '" << cfg.eval_file << "': " << error << "\n";
                 return 1;
             }
-            shogi::set_nnue_model(std::move(model));
+            evaluator.set_nnue_model(std::move(model));
             std::cerr << "[datagen] native mode loaded NNUE: " << cfg.eval_file << "\n";
         } else {
             std::cerr << "[datagen] native mode using default HCE\n";
@@ -497,7 +498,7 @@ int main(int argc, char** argv) {
         std::mt19937_64 rng(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL));
         std::uniform_real_distribution<double> uni(0.0, 1.0);
 
-        shogi::Search search;
+        shogi::Search search(evaluator);
         if (!use_usi_teacher) search.set_private_hash_mb(cfg.hash_mb);
         std::atomic_bool stop{false};
 

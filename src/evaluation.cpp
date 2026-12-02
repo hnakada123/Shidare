@@ -13,10 +13,12 @@ namespace shogi {
 namespace {
 
 constexpr int kTempoBonus = 12;
-std::shared_ptr<const NnueModel> nnue_model;
-std::atomic<std::uint64_t> evaluation_generation{0};
-std::shared_ptr<const EvaluationWeights> evaluation_weights =
-    std::make_shared<const EvaluationWeights>(kDefaultEvaluationWeights);
+// Evaluator の設定番号の払い出し。0 は既定の手作り評価に予約する。
+std::atomic<std::uint64_t> last_evaluator_id{0};
+
+std::uint64_t next_evaluator_id() {
+    return last_evaluator_id.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 enum EvaluationFeature : std::size_t {
     Material, PieceSquare, Mobility, Camp, Hanging, RookConfinement,
@@ -582,26 +584,21 @@ int evaluate_handcrafted_position(const Position& position,
 }
 
 int evaluate_handcrafted_position(const Position& position) {
-    const auto weights = std::atomic_load(&evaluation_weights);
-    return evaluate_handcrafted_position(position, *weights, *weights == kDefaultEvaluationWeights);
+    return evaluate_handcrafted_position(position, kDefaultEvaluationWeights, true);
 }
 
-EvaluationWeights get_evaluation_weights() { return *std::atomic_load(&evaluation_weights); }
-
-bool set_evaluation_weights(const EvaluationWeights& weights, std::string* error) {
+bool validate_evaluation_weights(const EvaluationWeights& weights, std::string* error) {
     for (std::size_t i = 0; i < weights.size(); ++i) {
         if (!std::isfinite(weights[i]) || weights[i] < 0 || weights[i] > 4) {
             if (error) *error = std::string("Invalid evaluation weight: ") + kEvaluationFeatureNames[i];
             return false;
         }
     }
-    std::atomic_store(&evaluation_weights, std::make_shared<const EvaluationWeights>(weights));
-    evaluation_generation.fetch_add(1, std::memory_order_relaxed);
     if (error) error->clear();
     return true;
 }
 
-bool load_evaluation_weights(const std::string& path, std::string& error) {
+bool read_evaluation_weights(const std::string& path, EvaluationWeights& weights, std::string& error) {
     std::ifstream input(path);
     if (!input) { error = "Cannot open evaluation weights: " + path; return false; }
     std::string magic;
@@ -610,41 +607,51 @@ bool load_evaluation_weights(const std::string& path, std::string& error) {
         error = "Invalid evaluation weights header (expected SHIDARE_HCE 1)";
         return false;
     }
-    EvaluationWeights weights{};
-    for (std::size_t i = 0; i < weights.size(); ++i) {
+    EvaluationWeights read{};
+    for (std::size_t i = 0; i < read.size(); ++i) {
         std::string name;
-        if (!(input >> name >> weights[i]) || name != kEvaluationFeatureNames[i]) {
+        if (!(input >> name >> read[i]) || name != kEvaluationFeatureNames[i]) {
             error = std::string("Missing, invalid or out-of-order evaluation weight: ") + kEvaluationFeatureNames[i];
             return false;
         }
     }
     std::string extra;
     if (input >> extra) { error = "Unexpected data after evaluation weights"; return false; }
-    return set_evaluation_weights(weights, &error);
+    weights = read;
+    return true;
 }
 
-void reset_evaluation_weights() { set_evaluation_weights(kDefaultEvaluationWeights); }
-
-void set_nnue_model(std::shared_ptr<const NnueModel> model) {
-    std::atomic_store(&nnue_model, std::move(model));
-    evaluation_generation.fetch_add(1, std::memory_order_relaxed);
+void Evaluator::set_nnue_model(std::shared_ptr<const NnueModel> model) {
+    nnue_model_ = std::move(model);
+    id_ = next_evaluator_id();
 }
 
-std::shared_ptr<const NnueModel> get_nnue_model() {
-    return std::atomic_load(&nnue_model);
+bool Evaluator::set_weights(const EvaluationWeights& weights, std::string* error) {
+    if (!validate_evaluation_weights(weights, error)) return false;
+    weights_ = weights;
+    id_ = next_evaluator_id();
+    return true;
 }
 
-std::uint64_t get_evaluation_generation() {
-    return evaluation_generation.load(std::memory_order_relaxed);
+bool Evaluator::load_weights(const std::string& path, std::string& error) {
+    EvaluationWeights weights{};
+    if (!read_evaluation_weights(path, weights, error)) return false;
+    return set_weights(weights, &error);
 }
 
-int evaluate_position(const Position& position) {
-    if (const auto model = get_nnue_model()) {
+void Evaluator::reset_weights() { set_weights(kDefaultEvaluationWeights); }
+
+int Evaluator::evaluate_handcrafted(const Position& position) const {
+    return evaluate_handcrafted_position(position, weights_, default_weights());
+}
+
+int Evaluator::evaluate(const Position& position) const {
+    if (nnue_model_) {
         NnueAccumulator accumulator;
-        model->refresh(position, accumulator);
-        return model->evaluate(position, accumulator);
+        nnue_model_->refresh(position, accumulator);
+        return nnue_model_->evaluate(position, accumulator);
     }
-    return evaluate_handcrafted_position(position);
+    return evaluate_handcrafted(position);
 }
 
 }  // namespace shogi

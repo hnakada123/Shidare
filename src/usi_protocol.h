@@ -1,0 +1,43 @@
+#pragma once
+
+// USI の入出力に共通する小さな部品: 1 行単位の排他出力、字句の分割、数値と真偽値の読み取り、
+// position コマンドの解釈、終局理由・詰み探索結果の表記。
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "position.h"
+#include "tsume.h"
+
+namespace shogi::usi {
+
+// 一行分を組み立ててから排他出力する。isready と探索通知の混在を防ぐ。
+class ProtocolOutput : public std::ostringstream {
+public:
+    ~ProtocolOutput() override;
+};
+
+std::vector<std::string> split_tokens(const std::string& line);
+// 読めない値は fallback を返す。
+int parse_int(const std::string& token, int fallback = 0);
+std::uint64_t parse_uint64(const std::string& token, std::uint64_t fallback = 0);
+// true/1 と false/0 以外は fallback を返す。
+bool parse_bool_option(const std::string& token, bool fallback = false);
+std::optional<EnteringKingRule> parse_entering_king_rule(const std::string& token);
+
+// tokens[index] 以降の "startpos|sfen ... [moves ...]" を next に読み込む。
+bool load_position_from_tokens(const std::vector<std::string>& tokens, std::size_t index, Position& next,
+                               bool tsume = false);
+// "position ..." の 1 行を next に読み込む。
+bool load_position_from_command(const std::string& line, Position& next);
+
+std::uint64_t compute_nps(std::uint64_t nodes, std::uint64_t elapsed_ms);
+const char* terminal_reason_text(const TerminalStatus& status);
+const char* terminal_outcome_text(const TerminalStatus& status);
+const char* tsume_status_text(TsumeStatus status);
+
+}  // namespace shogi::usi

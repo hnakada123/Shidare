@@ -1,8 +1,11 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "position.h"
 
 namespace shogi {
 
@@ -14,11 +17,21 @@ struct BookEntry {
     int count = 0;
 };
 
+// 定跡から選んだ手。予想手（ponder）は着手後の局面で指せるときだけ使える。
+struct BookMove {
+    BookEntry entry;
+    bool ponder_playable = false;
+};
+
 class Book {
 public:
     bool load(const std::string& path);
     bool is_loaded() const { return loaded_; }
     const std::vector<BookEntry>* lookup(const std::string& sfen) const;
+    // 局面の定跡手のうち、合法で、allowed を渡したときはその中に含まれる最初の手を選ぶ。
+    // 定跡にない局面や終局している局面では nullopt。
+    std::optional<BookMove> select(const Position& position,
+                                   const std::vector<std::string>* allowed = nullptr) const;
 
 private:
     std::unordered_map<std::string, std::vector<BookEntry>> entries_;

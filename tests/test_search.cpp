@@ -78,7 +78,7 @@ void test_qsearch_diagnostics() {
         Position replay = root;
         for (const auto& move : result.pv) CHECK(replay.apply_usi_move(move));
         CHECK(replay.to_sfen() == result.leaf_sfen);
-        CHECK(evaluate_position(replay) == result.leaf_score_cp);
+        CHECK(Evaluator{}.evaluate(replay) == result.leaf_score_cp);
         CHECK(result.score_cp == (result.pv.size() % 2 ? -1 : 1) * result.leaf_score_cp);
         CHECK(result.nodes > 0 && result.nodes <= options.node_limit);
         CHECK(search.qsearch_leaf(root, options, stop, 0).reason == "horizon_limit");
@@ -104,7 +104,7 @@ void test_qsearch_diagnostics() {
         for (const auto& move : sample.moves) CHECK(replay.apply_usi_move(move));
         CHECK(replay.to_sfen() == sample.sfen);
         CHECK(!replay.is_in_check(replay.side_to_move()));
-        CHECK(evaluate_position(replay) == sample.score_cp);
+        CHECK(Evaluator{}.evaluate(replay) == sample.score_cp);
     }
     const auto repeated = search.sample_qsearch_positions(root, options, stop, 8, 42);
     CHECK(repeated.eligible_positions == samples.eligible_positions);
@@ -270,8 +270,9 @@ int run_search_tests() {
     // Evaluation revisions and strength-limit nonces have distinct namespaces.
     // A first limited search after a model change must not read deep normal TT.
     {
-        set_nnue_model(nullptr);
-        Search search;
+        Evaluator evaluator;
+        evaluator.set_nnue_model(nullptr);
+        Search search(evaluator);
         SearchOptions normal;
         normal.max_depth = 4;
         normal.restrict_searchmoves = true;

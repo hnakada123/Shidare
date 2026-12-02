@@ -1832,16 +1832,6 @@ void Position::generate_moves(std::vector<Move>& moves,
     }
 }
 
-std::vector<Move> Position::generate_pseudo_legal_moves(Color color, bool include_drops) const {
-    Position copy = *this;
-    if (copy.side_to_move_ != color) {
-        copy.position_key_ ^= zobrist().side_to_move;
-        copy.board_key_ ^= zobrist().side_to_move;
-    }
-    copy.side_to_move_ = color;
-    return copy.generate_legal_moves(include_drops, false, MoveSelection::All);
-}
-
 bool Position::should_keep_generated_move(const Move& move,
                                           MoveSelection selection,
                                           bool in_check) const {

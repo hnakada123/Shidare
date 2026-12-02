@@ -1,7 +1,7 @@
 #include "evaluation.h"
 #include "nnue.h"
 #include "position.h"
-#include "sdata.h"
+#include "sdata_encode.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -232,12 +232,17 @@ int run_evaluation_tests() {
         CHECK(evaluate_handcrafted_position(position) == evaluate_handcrafted_position(rotate(position)));
     }
 
-    const auto generation = get_evaluation_generation();
-    set_nnue_model(model);
-    CHECK(get_evaluation_generation() != generation);
-    CHECK(evaluate_position(position) == model->evaluate(position, parent));
-    set_nnue_model({});
-    CHECK(evaluate_position(position) == evaluate_handcrafted_position(position));
+    Evaluator evaluator;
+    CHECK(evaluator.id() == 0);
+    evaluator.set_nnue_model(model);
+    const auto nnue_id = evaluator.id();
+    CHECK(nnue_id != 0);
+    CHECK(evaluator.evaluate(position) == model->evaluate(position, parent));
+    // 評価関数の設定は Evaluator ごとに独立している。
+    CHECK(Evaluator{}.evaluate(position) == evaluate_handcrafted_position(position));
+    evaluator.set_nnue_model({});
+    CHECK(evaluator.id() != nnue_id);
+    CHECK(evaluator.evaluate(position) == evaluate_handcrafted_position(position));
 
     const auto name = std::string("shidare-nnue-test-") +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());

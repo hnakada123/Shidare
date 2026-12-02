@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nnue_features.h"
 #include "types.h"
 
 #include <array>
@@ -14,24 +15,18 @@ class Position;
 // Legacy v1/v2 constants (HalfKP-style single hidden layer, kept for 100% backward compatibility).
 constexpr int kNnueHidden = 32;
 constexpr int kNnueMaxHidden = 512;
-constexpr int kNnueFeaturesPerKing = 26 * 81 + 76;
-constexpr int kNnueFeatureCount = 82 * kNnueFeaturesPerKing;
 constexpr int kNnueOutputScale = 4096;
 constexpr int kNnueActivationMax = 127;
 
 // NNUE v3 constants: HalfKA_hm (horizontally mirrored own king + enemy king)
 // -> FT(104098 -> l1_half) + Pairwise ClippedReLU -> FC1(l1_half -> 32)
 // -> FC2(32 -> 32) -> FC3(32 -> 1) x 8 phase buckets + Direct PSQT(104098 -> 8).
-constexpr int kNnueV3KingBuckets = 46;  // 9 ranks x 5 mirrored files + 1 missing-king bucket
-constexpr int kNnueV3FeaturesPerKing = 27 * 81 + 76;  // 13 own + 13 enemy + 1 enemy king + 76 hand
-constexpr int kNnueV3FeatureCount = kNnueV3KingBuckets * kNnueV3FeaturesPerKing;  // 104,098
 constexpr int kNnueV3MinL1 = 64;
 constexpr int kNnueV3DefaultL1 = 256;
 constexpr int kNnueV3MaxL1 = 1024;
 constexpr int kNnueV3L2 = 32;
 constexpr int kNnueV3MaxL2 = 64;
 constexpr int kNnueV3L3 = 32;
-constexpr int kNnueV3Buckets = 8;
 constexpr int kNnueV3FtScale = 128;
 constexpr int kNnueV3WeightScale = 64;
 constexpr int kNnueV3PsqtScale = 128;

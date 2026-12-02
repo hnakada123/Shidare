@@ -131,6 +131,11 @@ public:
         return hash_size_mb_.load(std::memory_order_relaxed);
     }
 
+    // 現在の容量のまま全エントリーと手のヒントを消去する（新しい領域を確保し直す）。
+    bool clear() {
+        return resize_mb(size_mb());
+    }
+
     bool resize_mb(std::size_t hash_size_mb) {
         hash_size_mb = std::max<std::size_t>(1, hash_size_mb);
         const std::size_t requested_bytes = hash_size_mb * 1024ULL * 1024ULL;

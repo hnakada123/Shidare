@@ -16,18 +16,8 @@
 namespace shogi {
 namespace {
 constexpr char kMagic[] = "SHIDNN01";
-constexpr int kHandOffsets[] = {0, 0, 18, 22, 26, 30, 34, 36};
-constexpr int kHandLimits[] = {0, 18, 4, 4, 4, 4, 2, 2};
-
-constexpr std::array<int, kSquareCount> kMirrorSquare = [] {
-    std::array<int, kSquareCount> table{};
-    for (int r = 0; r < kBoardSize; ++r) {
-        for (int c = 0; c < kBoardSize; ++c) {
-            table[r * kBoardSize + c] = r * kBoardSize + (kBoardSize - 1 - c);
-        }
-    }
-    return table;
-}();
+using nnue_features::kHandLimits;
+using nnue_features::kHandOffsets;
 
 std::uint32_t payload_size(int hidden) {
     return static_cast<std::uint32_t>(hidden * 4 + kNnueFeatureCount * hidden * 2 + hidden * 2 + 4);
@@ -77,24 +67,11 @@ constexpr std::uint32_t kV3HeaderScales =
     static_cast<std::uint32_t>(kNnueV3FtScale) |
     (static_cast<std::uint32_t>(kNnueV3WeightScale) << 16);
 
-int oriented_square(int square, Color perspective) {
-    return square < 0 ? 81 : (perspective == Color::Black ? square : 80 - square);
-}
-int feature_base(int king, Color perspective) {
-    return oriented_square(king, perspective) * kNnueFeaturesPerKing;
-}
 int board_feature(int king, Color perspective, int piece, int square) {
-    const int type = static_cast<int>(piece_type(piece));
-    if (type == 0 || type == static_cast<int>(PieceType::King)) return -1;
-    const int kind = type <= 7 ? type - 1 : type - 2;
-    const int side = piece_color(piece) == perspective ? 0 : 1;
-    return feature_base(king, perspective) + (side * 13 + kind) * 81 + oriented_square(square, perspective);
+    return nnue_features::legacy_board_feature(king, perspective, piece, square);
 }
 int hand_feature(int king, Color perspective, Color owner, PieceType piece, int slot) {
-    const int type = static_cast<int>(unpromote(piece));
-    if (type < 1 || type > 7 || slot < 0 || slot >= kHandLimits[type]) return -1;
-    return feature_base(king, perspective) + 26 * 81 +
-           (owner == perspective ? 0 : 38) + kHandOffsets[type] + slot;
+    return nnue_features::legacy_hand_feature(king, perspective, owner, piece, slot);
 }
 std::uint32_t crc32(const std::vector<std::uint8_t>& data) {
     static const auto table = [] {
@@ -480,44 +457,15 @@ bool NnueModel::save(const std::string& path, std::string& error) const {
 }
 
 int NnueModel::v3_king_bucket(int king_square, Color perspective, bool& mirror) {
-    if (king_square < 0 || king_square >= kSquareCount) {
-        mirror = false;
-        return 45;
-    }
-    const int o_sq = (perspective == Color::Black) ? king_square : (80 - king_square);
-    const int row = o_sq / kBoardSize;
-    const int col = o_sq % kBoardSize;
-    mirror = (col < 4);
-    const int m_col = mirror ? (8 - col) : col;  // in 4..8
-    return row * 5 + (m_col - 4);
+    return nnue_features::v3_king_bucket(king_square, perspective, mirror);
 }
 
 int NnueModel::v3_board_feature(int king_square, Color perspective, int piece, int square) {
-    const int type = static_cast<int>(piece_type(piece));
-    if (type == 0) return -1;
-    const bool own = (piece_color(piece) == perspective);
-    int plane = 0;
-    if (type == static_cast<int>(PieceType::King)) {
-        if (own) return -1;
-        plane = 26;  // Enemy king plane
-    } else {
-        const int kind = type <= 7 ? type - 1 : type - 2;
-        plane = (own ? 0 : 13) + kind;
-    }
-    bool mirror = false;
-    const int bucket = v3_king_bucket(king_square, perspective, mirror);
-    int p_sq = (perspective == Color::Black) ? square : (80 - square);
-    if (mirror) p_sq = kMirrorSquare[p_sq];
-    return bucket * kNnueV3FeaturesPerKing + plane * kSquareCount + p_sq;
+    return nnue_features::v3_board_feature(king_square, perspective, piece, square);
 }
 
 int NnueModel::v3_hand_feature(int king_square, Color perspective, Color owner, PieceType piece, int slot) {
-    const int type = static_cast<int>(unpromote(piece));
-    if (type < 1 || type > 7 || slot < 0 || slot >= kHandLimits[type]) return -1;
-    bool mirror = false;
-    const int bucket = v3_king_bucket(king_square, perspective, mirror);
-    return bucket * kNnueV3FeaturesPerKing + 27 * kSquareCount +
-           (owner == perspective ? 0 : 38) + kHandOffsets[type] + slot;
+    return nnue_features::v3_hand_feature(king_square, perspective, owner, piece, slot);
 }
 
 int NnueModel::v3_bucket(const Position& position) {
@@ -532,15 +480,7 @@ int NnueModel::v3_bucket(const Position& position) {
         promoted |= position.piece_bb(Color::Black, pt);
         promoted |= position.piece_bb(Color::White, pt);
     }
-    const int score = hand_total + promoted.count() * 2;
-    if (score <= 0) return 0;
-    if (score <= 2) return 1;
-    if (score <= 4) return 2;
-    if (score <= 6) return 3;
-    if (score <= 8) return 4;
-    if (score <= 11) return 5;
-    if (score <= 14) return 6;
-    return 7;
+    return nnue_features::v3_bucket_from_material(hand_total, promoted.count());
 }
 
 std::vector<int> NnueModel::active_features(const Position& position, Color perspective) {

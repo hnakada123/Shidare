@@ -9,6 +9,7 @@
 
 #include "book.h"
 #include "search.h"
+#include "usi_options.h"
 
 namespace shogi {
 
@@ -26,6 +27,8 @@ private:
     bool mate_position_valid_ = true;
     void start_tsume(const std::string& line);
     void start_mate(const std::string& line);
+    // 評価関数（EvalFile と EvalWeights）。変更したら search_ にも渡す。
+    Evaluator evaluator_;
     Search search_;
     std::unique_ptr<ParallelTeam> perft_team_;
     Book book_;
@@ -34,22 +37,19 @@ private:
     std::condition_variable search_state_cv_;
     std::thread search_thread_;
     std::atomic_bool stop_requested_{false};
-    std::atomic_bool usi_ponder_{false};
+    std::atomic_bool usi_ponder_{usi::kDefaultUsiPonder};
     std::atomic_bool debug_{false};
     std::atomic_bool show_currline_{false};
     std::atomic_bool show_refutations_{false};
-    std::atomic_int multi_pv_{1};
-    std::atomic_int threads_{1};
+    std::atomic_int multi_pv_{usi::kDefaultMultiPv};
+    std::atomic_int threads_{usi::kDefaultThreads};
     PositionRules position_rules_{};
     bool pondering_ = false;
     bool ponderhit_ = false;
     std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time_;
     bool suppress_bestmove_ = false;
-    int minimum_thinking_time_ms_ = 0;
-    int network_delay_ms_ = 0;
-    int network_delay2_ms_ = 0;
-    int slow_mover_ = 100;
-    int resign_value_ = 99999;
+    TimeSettings time_settings_{};
+    int resign_value_ = usi::kDefaultResignValue;
     bool limit_strength_ = false;
     bool use_move_hints_ = false;
     bool use_reverse_futility_ = true;
@@ -57,17 +57,26 @@ private:
     bool use_qsearch_pruning_ = true;
     int strength_ = SearchOptions::kDefaultStrength;
     bool analyse_mode_ = false;
-    bool usi_own_book_ = true;
-    std::string book_dir_ = "book";
-    std::string book_file_ = "shidare_book.db";
+    bool usi_own_book_ = usi::kDefaultOwnBook;
+    std::string book_dir_ = usi::kDefaultBookDir;
+    std::string book_file_ = usi::kDefaultBookFile;
     bool book_loaded_ = false;
     bool eval_file_configured_ = false;
 
     void handle_line(const std::string& line);
     void set_option(const std::string& line);
+    // USI オプションの表。usi の応答と setoption の両方に使う（既定値の一部は現在の設定を示す）。
+    std::vector<usi::Option> options();
+    void update_position_rules();
+    // 評価関数を変えた後に探索へ渡し、以前の評価で得た置換表と履歴を捨てる。
+    void install_evaluator();
+    bool book_enabled_for(const SearchOptions& options) const;
+    // eval 系の診断コマンドを処理したら true（usi_diagnostics.cpp）。
+    bool handle_diagnostic_command(const std::string& line);
     void apply_position_rules(Position& position) const;
     void stop_search(bool report_bestmove = false);
     void start_search(const std::string& line);
+    // bench と perft は usi_bench.cpp。
     void run_bench(const std::string& line);
     void run_tsume_bench(const std::vector<std::string>& tokens);
     void run_perft(const std::string& line);
