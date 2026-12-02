@@ -218,6 +218,25 @@ class ImportTests(unittest.TestCase):
         self.assertIn('reserve one MultiPV slot', result.stderr)
 
 
+class BookTextTests(unittest.TestCase):
+    def test_write_then_read_round_trip_and_duplicates(self):
+        from shidare_tools.book import read_book, write_book
+        entry = {'move': '7g7f', 'ponder': '3c3d', 'score': 12, 'depth': 9, 'count': 3}
+        text = write_book([{'sfen': START, 'entries': [entry]}], 24)
+        self.assertTrue(text.startswith(b'#YANEURAOU-DB2016 1.00\n'))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.db'
+            path.write_bytes(text + f'sfen {START}\n2g2f none 0 1 1\n# SHIDARE_MAX_PLY 30\n'.encode())
+            parsed = read_book(path)
+            self.assertEqual(parsed.entries, {usi.START_KEY: [('7g7f', '3c3d', '12', '9', '3'),
+                                                             ('2g2f', 'none', '0', '1', '1')]})
+            self.assertEqual(parsed.duplicates, [usi.START_KEY])
+            self.assertEqual((parsed.max_ply_headers, parsed.max_ply), ([24, 30], 30))
+            path.write_text('7g7f none 0 1 1\n')
+            with self.assertRaisesRegex(ValueError, 'Invalid book record'):
+                read_book(path)
+
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

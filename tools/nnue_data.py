@@ -6,101 +6,35 @@ import sqlite3
 import tempfile
 
 import numpy as np
-from shidare_tools.files import digest_file
+from shidare_tools.files import changed_sources, digest_file
+from shidare_tools.teacher_data import check_row, parse_sfen, position_key
 
 HIDDEN = 32
 PER_KING = 26 * 81 + 76
 FEATURES = 82 * PER_KING
-HAND_LIMITS = (18, 4, 4, 4, 4, 2, 2)
 HAND_OFFSETS = (0, 18, 22, 26, 30, 34, 36)
-PIECES = 'PLNSGBRK'
-PROMOTED = {'P': 7, 'L': 8, 'N': 9, 'S': 10, 'B': 11, 'R': 12}
 SCALE = 64
 CP_SCALE = 600.0
 
 
 def features(sfen, *, with_key=False, mirror_key=False):
-    if '\n' in sfen or '\r' in sfen:
-        raise ValueError('SFEN must be a single line')
-    fields = sfen.split()
-    if len(fields) != 4 or fields[1] not in ('b', 'w'):
-        raise ValueError('Invalid SFEN fields')
-    if not fields[3].isdigit() or int(fields[3]) < 1:
-        raise ValueError('Invalid SFEN move number')
-    rows = fields[0].split('/')
-    if len(rows) != 9:
-        raise ValueError('Invalid SFEN rank count')
-    board, kings = [], [None, None]
-    for row, text in enumerate(rows):
-        col, promoted = 0, False
-        for char in text:
-            if char == '+':
-                if promoted:
-                    raise ValueError('Repeated promotion marker')
-                promoted = True
-                continue
-            if char.isdigit():
-                if promoted or char == '0':
-                    raise ValueError('Invalid SFEN empty squares')
-                col += int(char)
-                continue
-            kind = char.upper()
-            if kind not in PIECES or col >= 9:
-                raise ValueError('Invalid SFEN board piece')
-            side, square = int(char.islower()), row * 9 + col
-            if kind == 'K':
-                if promoted or kings[side] is not None:
-                    raise ValueError('Invalid SFEN king')
-                kings[side] = square
-            else:
-                if promoted and kind not in PROMOTED:
-                    raise ValueError('Invalid promotion')
-                board.append((side, PROMOTED[kind] if promoted else PIECES.index(kind), square))
-            col += 1
-            promoted = False
-        if col != 9 or promoted:
-            raise ValueError('Invalid SFEN rank width')
-    hands = [[0] * 7 for _ in range(2)]
-    count = ''
-    if fields[2] != '-':
-        for char in fields[2]:
-            if char.isdigit():
-                count += char
-                continue
-            if char.upper() not in PIECES[:7]:
-                raise ValueError('Invalid SFEN hand piece')
-            side, kind = int(char.islower()), PIECES.index(char.upper())
-            if hands[side][kind]:
-                raise ValueError('Repeated hand piece')
-            hands[side][kind] = int(count) if count else 1
-            if not 1 <= hands[side][kind] <= HAND_LIMITS[kind]:
-                raise ValueError('Invalid hand count')
-            count = ''
-        if count:
-            raise ValueError('Trailing hand count')
+    """両視点の有効特徴量の添字。with_key なら teacher_data.position_key も返す。"""
+    position = parse_sfen(sfen)
     result = []
     for perspective in (0, 1):
-        king = kings[perspective]
+        king = position.kings[perspective]
         anchor = 81 if king is None else (king if perspective == 0 else 80 - king)
         base = anchor * PER_KING
         active = [base + ((int(side != perspective) * 13 + kind) * 81) +
                   (square if perspective == 0 else 80 - square)
-                  for side, kind, square in board]
+                  for side, kind, square in position.board]
         for side in (0, 1):
-            for kind, n in enumerate(hands[side]):
+            for kind, n in enumerate(position.hands[side]):
                 active.extend(base + 26 * 81 + int(side != perspective) * 38 + HAND_OFFSETS[kind] + slot
                               for slot in range(n))
         result.append(active)
     if with_key:
-        # Ignore move numbers and equivalent hand ordering/empty-square spelling.
-        canonical = json.dumps((board, kings, hands, fields[1]), separators=(',', ':'))
-        if mirror_key:
-            reflect = lambda square: square // 9 * 9 + 8 - square % 9
-            mirrored_board = sorted(((s, k, reflect(q)) for s, k, q in board), key=lambda p: p[2])
-            mirrored_kings = [None if q is None else reflect(q) for q in kings]
-            canonical = min(canonical, json.dumps((mirrored_board, mirrored_kings, hands, fields[1]),
-                                                 separators=(',', ':')))
-        return result, hashlib.sha256(canonical.encode()).digest()
+        return result, position_key(position, mirror=mirror_key)
     return result
 
 
@@ -151,14 +85,8 @@ def prepare(paths, output, seed=2026, validation_fraction=.2, score_clip_cp=3000
                         for number, line in enumerate(source, 1):
                             if not line.strip():
                                 continue
-                            row = json.loads(line)
-                            game, score = row.get('source_game'), float(row['score_cp'])
-                            if row.get('perspective', 'black') != 'black':
-                                raise ValueError(f'{path}:{number}: expected Black-perspective scores')
-                            if not isinstance(game, str) or not game.strip():
-                                raise ValueError(f'{path}:{number}: source_game must be a nonempty string')
-                            if not np.isfinite(score) or abs(score) >= 29000:
-                                raise ValueError(f'{path}:{number}: invalid or decisive CP target')
+                            row = check_row(json.loads(line), f'{path}:{number}')
+                            game, score = row['source_game'], row['score_cp']
                             active, key = features(row['sfen'], with_key=True, mirror_key=True)
                             if any(len(f) > 38 for f in active):
                                 raise ValueError(f'{path}:{number}: too many non-king pieces')
@@ -182,7 +110,7 @@ def prepare(paths, output, seed=2026, validation_fraction=.2, score_clip_cp=3000
             groups = dict(db.execute('SELECT split, COUNT(*) FROM games GROUP BY split'))
         if not all(counts):
             raise ValueError('Empty training or validation split; use more source games or another seed')
-        if any(digest_file(Path(p)) != digest for p, digest in sources.items()):
+        if changed_sources(sources):
             raise RuntimeError('Input data changed during preparation')
         manifest = dict(schema_version=DATA_VERSION, feature_count=FEATURES, record_bytes=RECORD.itemsize,
                         seed=seed, validation_fraction=validation_fraction, split='sha256(source_game, seed)',

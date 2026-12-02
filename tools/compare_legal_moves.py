@@ -7,13 +7,11 @@ entering-king adjudication, playing strength or an entire independent referee.
 import argparse
 import json
 from pathlib import Path
-import re
 
-from shidare_tools.files import digest_file, option_files
+from shidare_tools.files import changed_sources, code_fingerprint, digest_files, option_files
 from shidare_tools.cli import positive
 from shidare_tools.engines import Referee, Teacher
-
-MOVE = re.compile(r'(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])')
+from shidare_tools.usi import MOVE
 
 
 def reference_moves(engine, sfen):
@@ -35,7 +33,7 @@ def run(args):
     if args.output.exists():
         raise ValueError('Audit output already exists')
     options = args.option + ['GenerateAllLegalMoves=true']
-    sources = {str(p.resolve()): digest_file(p) for p in (*args.data, args.engine, args.referee, Path(__file__))}
+    sources = digest_files((*args.data, args.engine, args.referee)) | code_fingerprint(__file__)
     sources.update(option_files(dict(option.split('=', 1) for option in options)))
     checked, mismatches = 0, []
     with Teacher(args.engine, options) as engine, Referee([str(args.referee.resolve())]) as referee:
@@ -64,7 +62,7 @@ def run(args):
                 break
     if not checked:
         raise ValueError('No positions to audit')
-    if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+    if changed_sources(sources):
         raise RuntimeError('Audit inputs changed')
     result = dict(success=not mismatches, positions=checked, mismatches=mismatches,
                   reference=engine.identity, sources=sources, options=options,

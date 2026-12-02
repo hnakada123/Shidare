@@ -9,7 +9,6 @@ teacher-score error does not establish a gain in playing strength.
 Requires NumPy and SciPy.
 """
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -18,23 +17,16 @@ import numpy as np
 from scipy.optimize import lsq_linear
 
 from shidare_tools.files import digest_file
-from shidare_tools.usi import LineProcess
+from shidare_tools.engines import Engine
+from shidare_tools.teacher_data import position_key, read_rows, split_by_game
 
 FEATURE_NAMES = ('material', 'piece_square', 'mobility', 'camp', 'hanging',
                  'rook_confinement', 'hand_bonus', 'king_safety', 'check', 'tempo')
 
 
-class FeatureEngine(LineProcess):
-    def __init__(self, executable):
-        super().__init__([str(executable.resolve())])
-        try:
-            self.send('usi')
-            self.until('usiok')
-            self.send('isready')
-            self.until('readyok', timeout=120)
-        except BaseException:
-            self.close()
-            raise
+class FeatureEngine(Engine):
+    """既定のオプションのまま HCE の特徴量を読む。"""
+    label = 'Feature engine'
 
     def extract(self, sfen):
         self.send('position sfen ' + sfen)
@@ -54,43 +46,21 @@ class FeatureEngine(LineProcess):
 
 def load_data(path):
     rows, seen = [], set()
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        fields = row['sfen'].split()
-        if (len(fields) != 4 or fields[1] not in ('b', 'w') or
-                not fields[3].isdigit() or int(fields[3]) < 1 or
-                '\n' in row['sfen'] or '\r' in row['sfen']):
-            raise ValueError(f'Line {number}: invalid SFEN')
-        score = float(row['score_cp'])
-        source = row.get('source_game')
-        if not isinstance(source, str) or not source.strip():
-            raise ValueError(f'Line {number}: source_game must be a nonempty string')
-        if not math.isfinite(score) or abs(score) >= 29000:
-            raise ValueError(f'Line {number}: expected a finite nondecisive CP score')
-        if row.get('perspective', 'black') != 'black':
-            raise ValueError(f'Line {number}: scores must be from Black\'s perspective')
-        key = ' '.join(fields[:3])
+    for row in read_rows([path]):
+        # 左右反転は別局面として残す（HCE の調整データは従来どおり）。
+        key = position_key(row['sfen'], mirror=False)
         if key in seen:
             continue
         seen.add(key)
-        rows.append(dict(sfen=' '.join(fields), source_game=source, score_cp=score))
+        rows.append(dict(sfen=' '.join(row['sfen'].split()), source_game=row['source_game'], score_cp=row['score_cp']))
     if not rows:
         raise ValueError('No teacher positions')
     return rows
 
 
 def split_games(rows, fraction, seed):
-    if not math.isfinite(fraction) or not 0 < fraction < 1:
-        raise ValueError('validation-fraction must be between 0 and 1')
-    groups = sorted({row['source_game'] for row in rows})
-    if len(groups) < 2:
-        raise ValueError('At least two source games are required')
-    np.random.default_rng(seed).shuffle(groups)
-    count = min(len(groups) - 1, max(1, round(len(groups) * fraction)))
-    validation = set(groups[:count])
-    return np.asarray([row['source_game'] in validation for row in rows]), validation
+    mask, validation = split_by_game(rows, fraction, np.random.default_rng(seed))
+    return np.asarray(mask), validation
 
 
 def fit_weights(features, scores, ridge):

@@ -2,14 +2,13 @@
 """Replay saved book/engine matches and verify pairing, adjudication and scores."""
 import argparse
 import math
-from types import SimpleNamespace
 from collections import Counter
 from pathlib import Path
 
 from shidare_tools.files import digest_file, read_json, write_json
 from shidare_tools.cli import positive
-from shidare_tools.usi import position_command
 from shidare_tools.engines import Referee
+from shidare_tools.match import FORFEITS, Replay, candidate_summary, command_and_deadline, game_id, sprt_status
 from shidare_tools.stats import book_score
 from shidare_tools.parallel import parallel_jobs
 
@@ -31,12 +30,10 @@ def verify(args, game, opening, manifest):
     side = game.get('candidate_side', game.get('book_side'))
     missing = Counter()
     with Referee([str(args.referee.resolve())]) as ref:
-        state = ref.state(position_command(prefix))
+        replay = Replay(ref, prefix, manifest['max_plies'], game['id'])
         for ply, event in enumerate(game['events'], len(prefix) + 1):
-            if state['outcome'] != 'none':
-                raise ValueError(f'{game["id"]}: event after terminal state at {ply}')
-            if event['ply'] != ply or event['side'] != state['side']:
-                raise ValueError(f'{game["id"]}: event mismatch at {ply}')
+            replay.check(event)
+            state = replay.state
             if 'candidate_side' in game:
                 expected = 'candidate' if event['side'] == side else 'baseline'
                 if event['engine'] != expected or event['book_hit']:
@@ -46,10 +43,8 @@ def verify(args, game, opening, manifest):
                 if event['player'] != expected or (event['book_hit'] and expected != 'book'):
                     raise ValueError(f'{game["id"]}: player/book mismatch')
             if modern:
-                from match_search import command_and_deadline
-                timing = SimpleNamespace(clock_tolerance_ms=manifest['clock_tolerance_ms'],
-                                         response_timeout_ms=manifest['response_timeout_ms'])
-                command, deadline, available = command_and_deadline(config, clocks, state['side'], timing)
+                command, deadline, available = command_and_deadline(
+                    config, clocks, state['side'], manifest['clock_tolerance_ms'], manifest['response_timeout_ms'])
                 elapsed = event['elapsed_ms']
                 if (not math.isfinite(elapsed) or elapsed < 0 or event['command'] != command or
                         event['response_timeout_ms'] != deadline or event['available_ms'] != available):
@@ -61,7 +56,7 @@ def verify(args, game, opening, manifest):
                 if not event['applied']:
                     failure = event['failure']
                     if (event is not game['events'][-1] or
-                            failure not in {'timeout', 'engine_exit', 'illegal_move', 'resignation'} or
+                            failure not in FORFEITS or
                             game['forfeit_side'] != state['side']):
                         raise ValueError(f'{game["id"]}: invalid forfeit')
                     if failure == 'timeout' and elapsed < deadline:
@@ -75,18 +70,13 @@ def verify(args, game, opening, manifest):
                     clocks[state['side']] = max(0, clocks[state['side']] - elapsed) + config['increment_ms']
                     if event['clock_after_ms'] != clocks[state['side']]:
                         raise ValueError(f'{game["id"]}: invalid clock after move')
-            if event['move'] not in state['legal'] or event['move'] != moves[ply - 1]:
-                raise ValueError(f'{game["id"]}: illegal or mismatched move at {ply}')
+            if event['move'] != moves[ply - 1]:
+                raise ValueError(f'{game["id"]}: mismatched move at {ply}')
             if not event['book_hit'] and event['score'] is None:
                 missing[f'{game["nodes_per_move"]}:{expected}'] += 1
-            state = ref.state('move ' + event['move'])
-        outcome, reason = ('loss', failure) if failure else (state['outcome'], state['reason'])
-        if outcome == 'none':
-            if len(moves) != manifest['max_plies']:
-                raise ValueError(f'{game["id"]}: unfinished game')
-            outcome, reason = 'draw', 'runner_ply_cap'
-        if len(moves) > manifest['max_plies']:
-            raise ValueError(f'{game["id"]}: exceeded ply cap')
+            replay.apply(event['move'])
+        state = replay.state
+        outcome, reason = replay.result(failure)
         score = game.get('candidate_score', game.get('book_score'))
         if (game['final_sfen'] != state['sfen'] or game['terminal_reason'] != reason or
                 score != book_score(outcome, state['side'], side)):
@@ -112,7 +102,6 @@ def run(args):
     suite = read_json(args.output / 'openings.json')
     modern = manifest.get('schema_version', 1) >= 2
     if modern:
-        from match_search import game_id
         jobs = [(game_id(c, o, s), o, c, s) for c in manifest['conditions']
                 for o in suite['openings'] for s in ('b', 'w')]
     else:
@@ -136,11 +125,8 @@ def run(args):
         loaded.append((game, opening))
     sequential_results = {}
     if modern and manifest.get('sprt'):
-        from match_search import sprt_status
         specification = manifest['sprt']
-        settings = SimpleNamespace(sprt=(specification['elo0'], specification['elo1']),
-                                   sprt_alpha=specification['alpha'], sprt_beta=specification['beta'],
-                                   sprt_min_pairs=specification['minimum_pairs'], sprt_group=specification['group'])
+        settings = [specification[name] for name in ('group', 'elo0', 'elo1', 'alpha', 'beta', 'minimum_pairs')]
         batch_size = manifest['pairs_per_batch']
         for condition in manifest['conditions']:
             by_id = {g['id']: g for g, _ in loaded if g['condition'] == condition}
@@ -151,7 +137,7 @@ def run(args):
                 if not set(ids) <= by_id.keys():
                     raise ValueError('SPRT run is missing a complete ordered batch')
                 prefix.extend(by_id[i] for i in ids)
-                decision = sprt_status(prefix, settings)
+                decision = sprt_status(prefix, *settings)
                 if decision['status'] != 'running':
                     break
             if {g['id'] for g in prefix} != by_id.keys():
@@ -166,11 +152,10 @@ def run(args):
         reasons[r['reason']] += 1
         missing.update(r['missing'])
     if modern:
-        from match_search import summarize
         report = read_json(args.output / 'summary.json')
         groups = sorted({'holdout', 'startpos'} | {o['group'] for o in suite['openings']})
         conditions = {condition['id']: {
-            group: summarize([g for g, _ in loaded if g['condition'] == condition and g['group'] == group])
+            group: candidate_summary([g for g, _ in loaded if g['condition'] == condition and g['group'] == group])
             for group in groups} for condition in manifest['conditions']}
         if (report.get('manifest') != manifest or not report.get('complete') or
                 report.get('completed_games') != len(loaded) or

@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """Paired strength-test controls, resume/audit, clock failures, and pentanomial SPRT."""
 import argparse
-import json
 import math
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 
 from tool_imports import ROOT
 import match_search as match
-import validate_matches as audit
+from shidare_tools.stats import constrained_distribution, pentanomial_llr
 
 ENGINE = ROOT / 'build/shidare'
 REFEREE = ROOT / 'build/shidare_match_referee'
@@ -23,24 +21,24 @@ class StatisticsTests(unittest.TestCase):
         # For these counts the mean-.5 MLE is exactly uniform: the empirical
         # probabilities are p_i * (1 + .4 * (x_i - .5)).
         counts = [8, 9, 10, 11, 12]
-        distribution = match.constrained_distribution(counts, 0.5)
+        distribution = constrained_distribution(counts, 0.5)
         for probability in distribution:
             self.assertAlmostEqual(probability, 0.2, places=12)
         mean = sum(i / 4 * c for i, c in enumerate(counts)) / sum(counts)
         elo = 400 * math.log10(mean / (1 - mean))
         expected = sum(c * math.log(c / 10) for c in counts)
-        self.assertAlmostEqual(match.pentanomial_llr(counts, 0, elo), expected, places=10)
+        self.assertAlmostEqual(pentanomial_llr(counts, 0, elo), expected, places=10)
 
     def test_sparse_results_and_color_symmetry(self):
         for counts in ([0, 0, 0, 0, 10], [0, 20, 1, 0, 3], [0, 0, 100, 0, 0]):
-            score = match.pentanomial_llr(counts, -5, 5)
+            score = pentanomial_llr(counts, -5, 5)
             self.assertTrue(math.isfinite(score))
-            self.assertAlmostEqual(score, -match.pentanomial_llr(counts[::-1], -5, 5), places=7)
+            self.assertAlmostEqual(score, -pentanomial_llr(counts[::-1], -5, 5), places=7)
             for mean in (.1, .5, .9):
-                probabilities = match.constrained_distribution(counts, mean)
+                probabilities = constrained_distribution(counts, mean)
                 self.assertAlmostEqual(sum(probabilities), 1, places=8)
                 self.assertAlmostEqual(sum(i / 4 * p for i, p in enumerate(probabilities)), mean, places=8)
-        self.assertEqual(match.pentanomial_llr([0] * 5, 0, 5), 0)
+        self.assertEqual(pentanomial_llr([0] * 5, 0, 5), 0)
 
     def test_pairing_and_grouped_sequential_decision(self):
         games = []
@@ -50,10 +48,9 @@ class StatisticsTests(unittest.TestCase):
                                   candidate_score=1, terminal_reason='checkmate'))
         stats = match.summarize(games)
         self.assertEqual(stats['pentanomial'], [0, 0, 0, 0, 20])
-        settings = SimpleNamespace(sprt=(0, 100), sprt_group='holdout',
-                                   sprt_alpha=.05, sprt_beta=.05, sprt_min_pairs=20)
-        self.assertEqual(match.sprt_status(games[:38], settings)['status'], 'running')
-        self.assertEqual(match.sprt_status(games, settings)['status'], 'accepted_h1')
+        settings = dict(group='holdout', elo0=0, elo1=100, alpha=.05, beta=.05, min_pairs=20)
+        self.assertEqual(match.sprt_status(games[:38], **settings)['status'], 'running')
+        self.assertEqual(match.sprt_status(games, **settings)['status'], 'accepted_h1')
         with self.assertRaises(ValueError):
             match.summarize(games[:-1])
 
@@ -74,9 +71,9 @@ class StatisticsTests(unittest.TestCase):
             self.assertEqual(len(files), 1)
             self.assertEqual(files[str((eval_dir / 'nn.bin').resolve())], match.digest_file(eval_dir / 'nn.bin'))
             self.assertEqual(set(match.option_files(values)), {str(model.resolve())})
-        args = SimpleNamespace(clock_tolerance_ms=10, response_timeout_ms=1000)
         control = dict(mode='clock', increment_ms=30, byoyomi_ms=50)
-        command, deadline, available = match.command_and_deadline(control, {'b': 70, 'w': 90}, 'b', args)
+        command, deadline, available = match.command_and_deadline(
+            control, {'b': 70, 'w': 90}, 'b', clock_tolerance_ms=10, response_timeout_ms=1000)
         self.assertEqual(command, 'go btime 70 wtime 90 binc 30 winc 30 byoyomi 50')
         self.assertEqual((deadline, available), (130, 120))  # Increment is credited after moving.
 

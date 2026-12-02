@@ -9,29 +9,22 @@ from pathlib import Path
 import sqlite3
 import zipfile
 
+from shidare_tools.book import read_book as read_book_text
 from shidare_tools.files import digest_file, read_json, write_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import key, position_command
 from shidare_tools.engines import Referee
+from shidare_tools.match import Replay
 from shidare_tools.stats import book_score
 from shidare_tools.parallel import parallel_jobs
 from compare_books import PAIRS, charge_clock, jobs_for, statistics_for
 
 
 def read_book(path):
-    entries, current, max_ply = {}, None, 0
-    for line in path.read_text().splitlines():
-        if line.startswith('# SHIDARE_MAX_PLY '):
-            max_ply = int(line.split()[-1])
-        elif line.startswith('sfen '):
-            current = key(line[5:])
-            entries.setdefault(current, [])
-        elif line and not line.startswith('#'):
-            fields = line.split()
-            if current is None or len(fields) != 5:
-                raise ValueError(f'Invalid book record: {line!r}')
-            entries[current].append(fields[0])
-    return {'entries': entries, 'max_ply': max_ply}
+    """エンジンと同じ解釈での {'entries': {局面キー: [指し手]}, 'max_ply'}。"""
+    book = read_book_text(path)
+    return {'entries': {k: [fields[0] for fields in entries] for k, entries in book.entries.items()},
+            'max_ply': book.max_ply}
 
 
 def verify_holdout(suite, work_db):
@@ -118,18 +111,17 @@ def verify(args, game, job, manifest, books):
         require(game[name] == job[name], f'wrong {name}')
     require(game['opening_id'] == opening['id'] and game['group'] == opening['group'], 'wrong opening/group')
     require(game['opening_moves'] == opening['moves'], 'wrong opening moves')
-    moves, remaining = list(opening['moves']), {'b': manifest['main_ms'], 'w': manifest['main_ms']}
+    remaining = {'b': manifest['main_ms'], 'w': manifest['main_ms']}
     expired, missing, hit_count = False, Counter(), Counter()
     with Referee([str(args.referee.resolve())]) as referee:
-        state = referee.state(position_command(moves))
+        replay = Replay(referee, opening['moves'], manifest['max_plies'], job['id'])
         if 'sfen' in opening:
-            require(state['sfen'] == opening['sfen'], 'wrong opening SFEN')
+            require(replay.state['sfen'] == opening['sfen'], 'wrong opening SFEN')
         for number, event in enumerate(game['events']):
-            side = state['side']
+            replay.check(event)
+            state, side = replay.state, replay.state['side']
             variant = game['a'] if side == game['a_side'] else game['b']
-            require(state['outcome'] == 'none' and len(moves) < manifest['max_plies'], 'event after terminal/cap')
-            require(event['side'] == side and event['variant'] == variant and
-                    event['ply'] == len(moves) + 1, 'wrong event identity')
+            require(event['variant'] == variant, 'wrong event identity')
             require(math.isfinite(event['elapsed_ms']) and event['elapsed_ms'] >= 0, 'invalid elapsed time')
             if game['mode'] == 'clock':
                 command = f'go btime {remaining["b"]} wtime {remaining["w"]} byoyomi {manifest["byoyomi_ms"]}'
@@ -153,15 +145,9 @@ def verify(args, game, job, manifest, books):
                 hit_count[variant] += 1
             elif event['score'] is None:
                 missing[variant] += 1
-            require(event['move'] in state['legal'], 'illegal move')
-            moves.append(event['move'])
-            state = referee.state('move ' + event['move'])
-        outcome, reason = state['outcome'], state['reason']
-        if expired:
-            outcome, reason = 'loss', 'time_forfeit'
-        elif outcome == 'none':
-            require(len(moves) == manifest['max_plies'], 'unfinished game')
-            outcome, reason = 'draw', 'runner_ply_cap'
+            replay.apply(event['move'])
+        state, moves = replay.state, replay.moves
+        outcome, reason = replay.result('time_forfeit' if expired else None)
         require(game['remaining_ms'] == (remaining if game['mode'] == 'clock' else None), 'wrong final clock')
         require(game['moves'] == moves and game['plies'] == len(moves), 'wrong full moves/plies')
         require(game['final_sfen'] == state['sfen'] and game['terminal_reason'] == reason, 'wrong final position/reason')

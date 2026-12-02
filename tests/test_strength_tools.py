@@ -38,7 +38,7 @@ class StrengthToolsTests(unittest.TestCase):
                         '--engine', str(ENGINE), '--referee', str(REFEREE), '--output', str(output),
                         '--depth', '1', '--games', '4', '--plies', '10', '--random-plies', '2',
                         '--sample-every', str(interval), '--seed', '81000'])
-                    report = teacher.generate(args)
+                    report = teacher.generate(**vars(args))
                     rows = [json.loads(line) for line in output.read_text().splitlines()]
                     offsets = report['sampling']['game_offsets']
                     self.assertEqual(report['sampling']['phase_policy'], 'seeded_phase_cycle_v1')
@@ -116,7 +116,7 @@ class StrengthToolsTests(unittest.TestCase):
                 '--games', '1', '--plies', '6', '--random-plies', '0', '--sample-every', '1',
                 '--min-depth', '4', '--max-score', '2000', '--skip-capture-targets'])
             with patch.object(teacher, 'Teacher', FakeTeacher), patch.object(teacher, 'Referee', FakeReferee):
-                report = teacher.generate(args)
+                report = teacher.generate(**vars(args))
             self.assertEqual([json.loads(line)['score_cp'] for line in output.read_text().splitlines()], [-100, 120])
             self.assertEqual(report['statistics']['accepted'], 2)
             for reason in ('below_min_depth', 'outside_score_range', 'capture_or_promotion', 'missing_exact_cp'):
@@ -176,6 +176,36 @@ class StrengthToolsTests(unittest.TestCase):
             shard.write_text(shard.read_text() + '\n')
             with self.assertRaisesRegex(ValueError, 'Cached shard mismatch'):
                 batch.run(args)
+
+
+class ProvenanceTests(unittest.TestCase):
+    def test_code_fingerprint_follows_static_imports_under_tools(self):
+        from shidare_tools import files
+        tools = ROOT / 'tools'
+        sources = files.code_fingerprint(tools / 'analyze_book_changes.py')
+        # build_book は別スクリプト、book・usi は build_book の import 先、__init__ はパッケージ本体。
+        for name in ('analyze_book_changes.py', 'build_book.py', 'shidare_tools/__init__.py',
+                     'shidare_tools/book.py', 'shidare_tools/usi.py', 'shidare_tools/engines.py'):
+            self.assertIn(str((tools / name).resolve()), sources)
+        self.assertTrue(all(Path(path).is_relative_to(tools.resolve()) for path in sources))
+        self.assertNotIn(str((tools / 'train_nnue.py').resolve()), sources)
+        self.assertEqual(files.changed_sources(sources), [])
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / 'entry.py'
+            script.write_text('def late():\n    from shidare_tools import stats\n')
+            self.assertIn(str((tools / 'shidare_tools/stats.py').resolve()), files.code_fingerprint(script))
+            self.assertEqual(files.changed_sources({str(script): '0' * 64}), [str(script)])
+
+    def test_output_lock_refuses_a_second_holder(self):
+        from shidare_tools.files import output_lock
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '.lock'
+            with output_lock(path):
+                with self.assertRaisesRegex(RuntimeError, 'Another generator'):
+                    with output_lock(path):
+                        pass
+            with output_lock(path):
+                pass
 
 
 if __name__ == '__main__':

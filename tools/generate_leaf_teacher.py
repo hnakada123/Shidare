@@ -8,29 +8,23 @@ The teacher analyzes the resulting leaf again; root labels are never copied.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import hashlib
 import itertools
 import json
 import math
-import os
 from pathlib import Path
-import re
 import sqlite3
 import threading
 
-from shidare_tools.files import digest_file, frozen_manifest, option_files, write_json
+from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, fingerprint,
+                                 frozen_manifest, option_files, output_lock, write_json)
 from shidare_tools.cli import positive
 from shidare_tools.usi import position_command
-from shidare_tools.engines import Referee, Teacher
-from nnue_data import features
+from shidare_tools.engines import Referee, Teacher, replay
+from shidare_tools.teacher_data import position_key
 
-MOVE = re.compile(r'(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])')
 VERSION = 1
-
-
-def position_key(sfen):
-    return features(sfen, with_key=True, mirror_key=True)[1]
 
 
 def append_moves(command, moves):
@@ -97,11 +91,7 @@ def match_roots(directories, referee, selection='pv', side='candidate'):
                     if not pv or not isinstance(pv, list):
                         continue
                     # A consumer can run its own replay after the root yield.
-                    state = referee.state(position_command(history))
-                    for move in pv:
-                        if not isinstance(move, str) or not MOVE.fullmatch(move) or move not in state['legal']:
-                            raise ValueError(f'Illegal stored search PV in {path}: {pv}')
-                        state = referee.state('move ' + move)
+                    for state in replay(referee, position_command(history), pv, f'Stored search PV in {path}'):
                         if state['outcome'] != 'none':
                             break
                     if state['outcome'] == 'none':
@@ -115,7 +105,7 @@ def own_search_roots(rows, args, engine, referee, db):
     for index, row in enumerate(rows):
         row = normalized_input(row)
         seed = (args.seed + index) % (1 << 32)
-        key = hashlib.sha256(json.dumps([row, seed], sort_keys=True).encode()).hexdigest()
+        key = fingerprint([row, seed], compact=False)
         cached = db.execute('SELECT payload,checksum FROM samples WHERE id=?', (key,)).fetchone()
         if cached:
             if hashlib.sha256(cached[0].encode()).hexdigest() != cached[1]:
@@ -142,12 +132,9 @@ def own_search_roots(rows, args, engine, referee, db):
             moves = sample.get('moves')
             if not isinstance(moves, list) or len(moves) > 256:
                 raise ValueError('Search sample is missing a bounded root-to-sample path')
-            state = referee.state(row['position_command'])
-            for move in moves:
-                if not isinstance(move, str) or not MOVE.fullmatch(move) or move not in state['legal']:
-                    raise ValueError('Search sample contains an illegal root-to-sample move')
-                state = referee.state('move ' + move)
-                if state['outcome'] != 'none':
+            for ply, state in enumerate(replay(referee, row['position_command'], moves,
+                                               'Search sample root-to-sample path')):
+                if ply and state['outcome'] != 'none':
                     raise ValueError('Search sample path reached a terminal position')
             if state['sfen'].split() != sample['sfen'].split():
                 raise ValueError('Search sample SFEN disagrees with its replayed path')
@@ -200,11 +187,8 @@ class LeafWorker:
         pv = diagnostic.get('pv')
         if not isinstance(pv, list) or len(pv) > self.args.qmaxply:
             raise ValueError('Invalid qsearch PV')
-        for move in pv:
-            if not isinstance(move, str) or not MOVE.fullmatch(move) or move not in state['legal']:
-                raise ValueError('Diagnostic qsearch PV contains an illegal move')
-            state = self.referee.state('move ' + move)
-            if state['outcome'] != 'none':
+        for ply, state in enumerate(replay(self.referee, command, pv, 'Diagnostic qsearch PV')):
+            if ply and state['outcome'] != 'none':
                 return dict(skip='replayed_leaf_terminal')
         if state['sfen'].split() != diagnostic.get('leaf_sfen', '').split():
             raise ValueError('Diagnostic leaf does not match replayed PV')
@@ -240,24 +224,6 @@ class LeafWorker:
         return dict(row=result)
 
 
-@contextmanager
-def output_lock(path):
-    with path.open('a') as lock:
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                if lock.tell() == 0:
-                    lock.write('0'); lock.flush()
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise RuntimeError('Another leaf generator is using the output') from None
-        yield
-
-
 def run(args):
     if not args.data and not args.matches:
         raise ValueError('Supply --data and/or --matches')
@@ -268,9 +234,8 @@ def run(args):
     inputs = [*args.data, *args.exclude, *match_files(args.matches)]
     if len(set(p.resolve() for p in args.data)) != len(args.data):
         raise ValueError('Duplicate --data path')
-    dependencies = [Path(__file__), *(Path(__file__).with_name(name) for name in
-                    ('build_book.py', 'generate_teacher.py', 'match_book.py', 'match_search.py', 'nnue_data.py'))]
-    sources = {str(p.resolve()): digest_file(p) for p in (*inputs, *dependencies, args.engine, args.teacher, args.referee)}
+    sources = digest_files((*inputs, args.engine, args.teacher, args.referee))
+    sources.update(code_fingerprint(__file__))
     engine_options = list(args.engine_option)
     if args.eval_file:
         engine_options.append('EvalFile=' + str(args.eval_file.resolve()))
@@ -343,7 +308,7 @@ def run(args):
                             if reason := excluded(row):
                                 records.append((None, dict(skip=reason)))
                                 continue
-                            key = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+                            key = fingerprint(row, compact=False)
                             cached = db.execute('SELECT payload, checksum FROM work WHERE id=?', (key,)).fetchone()
                             if cached:
                                 if hashlib.sha256(cached[0].encode()).hexdigest() != cached[1]:
@@ -379,7 +344,7 @@ def run(args):
                     worker.close()
         if not statistics['accepted']:
             raise ValueError('No safe nonterminal qsearch leaves were labeled')
-        if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+        if changed_sources(sources):
             raise RuntimeError('Leaf-generation sources changed')
         (args.output / 'data.jsonl.tmp').replace(data_path)
         summary = dict(schema_version=VERSION, complete=True, positions=statistics['accepted'],

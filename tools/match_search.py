@@ -12,24 +12,21 @@ Use a sufficiently large, independently sampled held-out opening suite; the smal
 bundled development suite is for functional checks and exploratory comparisons.
 """
 import argparse
-from collections import Counter, defaultdict
 from contextlib import ExitStack
 import math
 from pathlib import Path
-import queue
 import re
-import statistics
-import time
 
-from shidare_tools.files import digest_file, frozen_manifest, option_files, read_json, write_json
+from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, frozen_manifest, option_files,
+                                 read_json, write_json)
 from shidare_tools.cli import positive
-from shidare_tools.usi import LineProcess, parse_search, position_command
-from shidare_tools.engines import Referee
-from shidare_tools.stats import book_score, paired_interval
+from shidare_tools.engines import Referee, SearchPlayer
+from shidare_tools.match import (FORFEITS, SIDES, candidate_summary as summarize, check_openings,
+                                 command_and_deadline, game_id, play_game, sprt_status)
 from shidare_tools.parallel import parallel_jobs
+from validate_matches import verify
 
 VERSION = 2
-SIDES = ('b', 'w')
 CONTROL_OPTIONS = {'Threads', 'Hash', 'USI_Hash', 'MultiPV', 'USI_MultiPV',
                    'USI_Ponder', 'USI_OwnBook', 'BookFile', 'MaxMovesToDraw',
                    'EnteringKingRule', 'ResignValue', 'USI_LimitStrength', 'USI_AnalyseMode'}
@@ -48,88 +45,6 @@ def custom_options(values):
     return result
 
 
-class SearchPlayer(LineProcess):
-    """Dedicated match player; the book comparison tools keep their old behavior."""
-    def __init__(self, executable, threads, hash_mb, options):
-        super().__init__([str(executable.resolve())])
-        try:
-            self.send('usi')
-            lines = self.until('usiok')
-            self.identity = [line for line in lines if line.startswith('id ')]
-            specifications = {m[1]: m[2] for line in lines
-                              if (m := re.match(r'^option name (.+?) type (.+)$', line))}
-            names = specifications.keys()
-            defaults = {'Threads': threads, 'Hash' if 'Hash' in names else 'USI_Hash': hash_mb,
-                        'MultiPV': 1, 'USI_Ponder': 'false', 'USI_OwnBook': 'false', 'BookFile': 'no_book',
-                        'USI_LimitStrength': 'false', 'USI_AnalyseMode': 'false',
-                        'ResignValue': 99999, 'MaxMovesToDraw': 0, 'EnteringKingRule': 'CSARule24'}
-            if threads > 1 and 'Threads' not in names:
-                raise ValueError(f'Engine does not expose Threads: {executable}')
-            missing = options.keys() - names
-            if missing:
-                raise ValueError(f'Engine does not expose requested options: {sorted(missing)}')
-            self.options = {name: value for name, value in defaults.items() if name in names}
-            self.options.update(options)
-            for name, value in self.options.items():
-                limits = re.search(r'^spin .*\bmin (-?\d+) max (-?\d+)\b', specifications[name])
-                if limits and (not re.fullmatch(r'-?\d+', str(value)) or
-                               not int(limits[1]) <= int(value) <= int(limits[2])):
-                    raise ValueError(f'Option outside advertised range: {name}={value}')
-                self.send(f'setoption name {name} value {value}')
-            self.send('isready')
-            self.ready_output = self.until('readyok')
-            # An engine must not silently substitute a different evaluator in an A/B test.
-            if any(re.search(r'\b(error|failed|failure|invalid)\b', line, re.I)
-                   for line in self.ready_output):
-                raise RuntimeError(f'Engine initialization failed: {self.ready_output}')
-            self.send('usinewgame')
-        except BaseException:
-            self.close()
-            raise
-
-    def search(self, history, command, timeout_ms):
-        self.send(position_command(history))
-        started = time.monotonic()
-        self.send(command)
-        lines, failure = [], None
-        deadline = started + timeout_ms / 1000
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                failure = 'timeout'
-                break
-            try:
-                line = self.lines.get(timeout=remaining)
-            except queue.Empty:
-                failure = 'timeout'
-                break
-            if line is None:
-                failure = 'engine_exit'
-                break
-            lines.append(line)
-            if line.startswith('bestmove '):
-                break
-        elapsed_ms = (time.monotonic() - started) * 1000
-        if failure == 'timeout' and self.process.poll() is None:
-            self.process.kill()
-        parsed = parse_search(lines)
-        scores = parsed[max(parsed)] if parsed else {}
-        move = lines[-1].split()[1] if not failure and len(lines[-1].split()) > 1 else None
-        score = scores.get(move) or (max(scores.values(), key=lambda s: s['score']) if scores else None)
-        metrics = {}
-        for line in lines:
-            if line.startswith('info ') and not line.startswith('info string '):
-                for name in ('depth', 'seldepth', 'nodes', 'time', 'nps', 'hashfull'):
-                    m = re.search(rf'\b{name} (\d+)\b', line)
-                    if m:
-                        metrics[name] = int(m[1])
-        return {'move': move, 'book_hit': any('book hit' in line for line in lines),
-                'score': score, 'completed_depth': score['depth'] if score else 0,
-                'nodes': metrics.get('nodes', 0), 'engine_time_ms': metrics.get('time'),
-                'metrics': metrics, 'elapsed_ms': elapsed_ms, 'failure': failure,
-                'command': command, 'response_timeout_ms': timeout_ms}
-
-
 def conditions(args):
     budgets = []
     if args.movetime:
@@ -145,32 +60,11 @@ def conditions(args):
             for budget in budgets for threads in args.threads]
 
 
-def command_and_deadline(condition, clocks, side, args):
-    mode = condition['mode']
-    if mode == 'nodes':
-        return f'go nodes {condition["nodes"]}', args.response_timeout_ms, None
-    if mode == 'movetime':
-        available = condition['movetime_ms']
-        command = f'go movetime {available}'
-    else:
-        increment, byoyomi = condition['increment_ms'], condition['byoyomi_ms']
-        available = clocks[side] + byoyomi
-        command = (f'go btime {max(0, int(clocks["b"]))} wtime {max(0, int(clocks["w"]))}'
-                   f' binc {increment} winc {increment} byoyomi {byoyomi}')
-    return command, max(1, available + args.clock_tolerance_ms), available
-
-
-def game_id(condition, opening, side):
-    return f'{condition["id"]}-{opening["id"]}-{side}'
-
-
 def play(args, opening, condition, side):
-    history, events = list(opening['moves']), []
     clocks = {color: condition.get('base_ms', 0) for color in SIDES}
     identities, settings = {}, {}
     with ExitStack() as stack:
         referee = stack.enter_context(Referee([str(args.referee.resolve())]))
-        state = referee.state(position_command(history))
         players = {}
         for color in SIDES:
             candidate = color == side
@@ -179,13 +73,13 @@ def play(args, opening, condition, side):
                 args.engine if candidate else args.baseline, condition['threads'], args.hash_mb,
                 args.engine_options if candidate else args.baseline_options))
             identities[role], settings[role] = players[color].identity, players[color].options
-        outcome, reason = state['outcome'], state['reason']
-        forfeit = None
-        while outcome == 'none' and len(history) < args.max_plies:
+
+        def search(state, moves):
             color = state['side']
-            command, deadline, available = command_and_deadline(condition, clocks, color, args)
-            result = players[color].search(history, command, deadline)
-            result.update(ply=len(history) + 1, side=color,
+            command, deadline, available = command_and_deadline(
+                condition, clocks, color, args.clock_tolerance_ms, args.response_timeout_ms)
+            result = players[color].search(moves, command, deadline)
+            result.update(ply=len(moves) + 1, side=color,
                           engine='candidate' if color == side else 'baseline',
                           clock_before_ms=clocks[color] if condition['mode'] == 'clock' else None,
                           available_ms=available, applied=False)
@@ -195,126 +89,33 @@ def play(args, opening, condition, side):
             if result['book_hit']:
                 # Books invalidate a comparison rather than constitute a playing mistake.
                 raise RuntimeError(f'Unintended book use: {result}')
-            if not failure and result['move'] == 'resign':
-                failure = 'resignation'
-            if not failure and result['move'] not in state['legal']:
-                failure = 'illegal_move'
-            if failure:
-                result['failure'] = failure
-                events.append(result)
-                outcome, reason, forfeit = 'loss', failure, color
-                break
+            return result, failure
+
+        def accept(result):
             result['applied'] = True
             if condition['mode'] == 'clock':
+                color = result['side']
                 clocks[color] = max(0, clocks[color] - result['elapsed_ms']) + condition['increment_ms']
                 result['clock_after_ms'] = clocks[color]
-            events.append(result)
-            history.append(result['move'])
-            state = referee.state('move ' + result['move'])
-            outcome, reason = state['outcome'], state['reason']
-        if outcome == 'none':
-            outcome, reason = 'draw', 'runner_ply_cap'
-        score = book_score(outcome, state['side'], side)
+
+        game = play_game(referee, opening['moves'], args.max_plies, search, accept,
+                         forfeit=lambda result, failure: result.update(failure=failure), forfeits=FORFEITS)
     return {'schema_version': VERSION, 'id': game_id(condition, opening, side),
             'opening_id': opening['id'], 'group': opening['group'], 'opening_moves': opening['moves'],
-            'candidate_side': side, 'candidate_score': score,
+            'candidate_side': side, 'candidate_score': game.score(side),
             'condition': condition, 'nodes_per_move': condition.get('nodes'),
-            'plies': len(history), 'moves': history, 'events': events,
-            'terminal_reason': reason, 'terminal_outcome': outcome, 'forfeit_side': forfeit,
-            'final_sfen': state['sfen'], 'identities': identities, 'engine_options': settings}
-
-
-def pair_scores(games):
-    pairs = defaultdict(list)
-    for game in games:
-        pairs[game['opening_id']].append(game)
-    if any(len(p) != 2 or {g['candidate_side'] for g in p} != set(SIDES) for p in pairs.values()):
-        raise ValueError('Incomplete color-swapped pair')
-    return [statistics.fmean(g['candidate_score'] for g in p) for p in pairs.values()]
-
-
-def summarize(games):
-    counts = Counter(g['candidate_score'] for g in games)
-    values = pair_scores(games)
-    return {'games': len(games), 'pairs': len(values), 'wins': counts[1], 'losses': counts[0],
-            'draws': counts[0.5], 'score_rate': statistics.fmean(values) if values else None,
-            'pentanomial': [sum(value == i / 4 for value in values) for i in range(5)],
-            'paired_bootstrap_95_percent_interval': paired_interval(values) if len(values) > 1 else None,
-            'terminal_reasons': dict(Counter(g['terminal_reason'] for g in games))}
-
-
-def constrained_distribution(counts, expectation):
-    """Multinomial MLE with a fixed mean, solved with a one-dimensional dual.
-
-    Lagrange multipliers give p_i = f_i / (1 + t * (x_i - mean)).
-    The dual derivative is strictly decreasing, so bisection is sufficient.
-    Zero cells receive 0.001 regularization to keep the five-point support.
-    Mathematical reference: https://www.cantate.be/Fishtest/support_MLE_multinomial.pdf
-    This implementation needs only the Python standard library.
-    """
-    weights = [max(float(c), 0.001) for c in counts]
-    total = sum(weights)
-    frequencies = [w / total for w in weights]
-    offsets = [i / 4 - expectation for i in range(5)]
-    lower = math.nextafter(-1 / max(offsets), math.inf)
-    upper = math.nextafter(-1 / min(offsets), -math.inf)
-    for _ in range(100):
-        midpoint = (lower + upper) / 2
-        derivative = sum(f * x / (1 + midpoint * x) for f, x in zip(frequencies, offsets))
-        if derivative > 0:
-            lower = midpoint
-        else:
-            upper = midpoint
-    multiplier = (lower + upper) / 2
-    return [f / (1 + multiplier * x) for f, x in zip(frequencies, offsets)]
-
-
-def pentanomial_llr(counts, elo0, elo1):
-    if len(counts) != 5 or any(c < 0 for c in counts) or not elo0 < elo1:
-        raise ValueError('SPRT requires five nonnegative counts and elo0 < elo1')
-    if not sum(counts):
-        return 0.0
-    means = [1 / (1 + 10 ** (-elo / 400)) for elo in (elo0, elo1)]
-    distributions = [constrained_distribution(counts, mean) for mean in means]
-    return sum(max(float(count), 0.001) * math.log(p1 / p0)
-               for count, p0, p1 in zip(counts, *distributions))
-
-
-def sprt_status(games, args):
-    selected = [g for g in games if g['group'] == args.sprt_group]
-    values = pair_scores(selected)
-    counts = [sum(value == i / 4 for value in values) for i in range(5)]
-    llr = pentanomial_llr(counts, *args.sprt)
-    lower = math.log(args.sprt_beta / (1 - args.sprt_alpha))
-    upper = math.log((1 - args.sprt_beta) / args.sprt_alpha)
-    status = 'running'
-    if len(values) >= args.sprt_min_pairs:
-        if llr >= upper:
-            status = 'accepted_h1'
-        elif llr <= lower:
-            status = 'accepted_h0'
-    return {'model': 'pentanomial_generalized_logistic', 'group': args.sprt_group,
-            'elo0': args.sprt[0], 'elo1': args.sprt[1], 'alpha': args.sprt_alpha,
-            'beta': args.sprt_beta, 'llr': llr, 'lower_bound': lower, 'upper_bound': upper,
-            'pairs': len(values), 'pentanomial': counts, 'status': status}
+            'plies': len(game.moves), 'moves': game.moves, 'events': game.events,
+            'terminal_reason': game.reason, 'terminal_outcome': game.outcome, 'forfeit_side': game.forfeit_side,
+            'final_sfen': game.final['sfen'], 'identities': identities, 'engine_options': settings}
 
 
 def load_openings(path, referee_path):
     suite = read_json(path)
     openings = suite.get('openings', [])
-    if not openings or len({o['id'] for o in openings}) != len(openings):
-        raise ValueError('Opening suite is empty or contains duplicate IDs')
+    if any(not isinstance(opening.get('group'), str) for opening in openings):
+        raise ValueError('Invalid opening group')
     with Referee([str(referee_path.resolve())]) as referee:
-        for opening in openings:
-            if not re.fullmatch(r'[a-z0-9_]+', opening['id']) or not isinstance(opening['group'], str):
-                raise ValueError('Invalid opening ID or group')
-            if not isinstance(opening['moves'], list) or any(
-                    not isinstance(move, str) or not re.fullmatch(r'(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])', move)
-                    for move in opening['moves']):
-                raise ValueError('Invalid opening move list')
-            state = referee.state(position_command(opening['moves']))
-            if state['outcome'] != 'none':
-                raise ValueError(f'Terminal opening: {opening["id"]}')
+        check_openings(openings, referee)
     return suite
 
 
@@ -336,9 +137,7 @@ def run(args):
                     clock_tolerance_ms=args.clock_tolerance_ms, response_timeout_ms=args.response_timeout_ms,
                     engine_options=args.engine_options, baseline_options=args.baseline_options,
                     option_file_sha256=files, pairs_per_batch=args.workers,
-                    runner_sha256=digest_file(Path(__file__)),
-                    dependency_sha256={name: digest_file(Path(__file__).with_name(name))
-                                       for name in ('build_book.py', 'match_book.py', 'validate_matches.py')},
+                    code_sha256=code_fingerprint(__file__),
                     sprt=None if not args.sprt else {
                         'elo0': args.sprt[0], 'elo1': args.sprt[1], 'alpha': args.sprt_alpha,
                         'beta': args.sprt_beta, 'minimum_pairs': args.sprt_min_pairs,
@@ -354,7 +153,6 @@ def run(args):
     # Completed pairs are the scheduling, stopping, and bootstrap units. Batches
     # have a fixed order, including after resume, so optional stopping is not
     # biased toward whichever color/game happened to finish first.
-    from validate_matches import verify
 
     def play_pair(job):
         opening, config = job
@@ -383,7 +181,8 @@ def run(args):
             for opening, _ in batch:
                 games.extend(completed[opening['id']])
             if args.sprt:
-                statuses[config['id']] = sprt_status(games, args)
+                statuses[config['id']] = sprt_status(games, args.sprt_group, *args.sprt, args.sprt_alpha,
+                                                     args.sprt_beta, args.sprt_min_pairs)
                 write_json(args.output / 'sprt.json', statuses)
                 if statuses[config['id']]['status'] != 'running':
                     break
@@ -393,9 +192,8 @@ def run(args):
     for name in ('engine', 'baseline', 'referee', 'openings'):
         if digest_file(getattr(args, name)) != hashes[name + '_sha256']:
             raise RuntimeError(f'{name} changed during matches')
-    for path, digest in files.items():
-        if digest_file(Path(path)) != digest:
-            raise RuntimeError(f'Evaluation/options file changed during matches: {path}')
+    for path in changed_sources(files | manifest['code_sha256']):
+        raise RuntimeError(f'Evaluation/options or runner code file changed during matches: {path}')
     groups = sorted({'holdout', 'startpos'} | {o['group'] for o in suite['openings']})
     result = {'manifest': manifest, 'complete': True, 'completed_games': len(all_games),
               'all_openings_played': len(all_games) == len(expected), 'conditions': {},

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import random
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,10 @@ except ImportError:
     np = None
 
 from shidare_tools.usi import LineProcess
-from shidare_tools.engines import Teacher
+from shidare_tools.engines import Referee, Teacher
+from shidare_tools.teacher_data import HAND_LIMITS, parse_sfen
+if np is not None:
+    from shidare_tools import nnue_v3, sdata
 
 
 ENGINE = None
@@ -146,9 +150,8 @@ class TrainingTests(unittest.TestCase):
                     self.assertIsNotNone(expected)
             order = np.concatenate(list(nnue_data.shuffled_batches(103, 7, np.random.default_rng(9), 20)))
             self.assertEqual(sorted(order.tolist()), list(range(103)))
-            args = argparse.Namespace(data=dataset, output=root / 'net.nnue', hidden=64, force=False,
-                                      validation_fraction=.3, epochs=1, batch_size=16, learning_rate=.003, seed=42)
-            report = trainer.train(args)
+            report = trainer.train(dataset, root / 'net.nnue', hidden=64, validation_fraction=.3, epochs=1,
+                                   batch_size=16, learning_rate=.003, seed=42)
             self.assertEqual(report['hidden'], 64)
             self.assertEqual(report['training_positions'], len(y))
             # A damaged shard must fail before training reads any features.
@@ -207,9 +210,8 @@ class TrainingTests(unittest.TestCase):
             data, path = directory / 'teacher.jsonl', directory / 'trained.nnue'
             data.write_text(''.join(json.dumps(dict(sfen=sfen, source_game=game, score_cp=score)) + '\n'
                                     for sfen, game, score in samples))
-            args = argparse.Namespace(data=data, output=path, force=False, validation_fraction=.25,
-                                      epochs=3, batch_size=4, learning_rate=.01, seed=42)
-            report = trainer.train(args)
+            report = trainer.train(data, path, validation_fraction=.25, epochs=3, batch_size=4,
+                                   learning_rate=.01, seed=42)
             self.assertTrue(path.is_file())
             self.assertTrue(set(report['training_games']).isdisjoint(report['validation_games']))
             self.assertLess(report['epochs'][-1]['train_mse_cp'], report['initial']['train_mse_cp'])
@@ -253,6 +255,7 @@ class TrainingTests(unittest.TestCase):
     def test_teacher_does_not_reuse_shallow_cp_after_mate(self):
         class FakeTeacher:
             send = lambda self, command: None
+            go = Teacher.go
 
             def until(self, prefix, timeout):
                 return ['info depth 1 score cp 200 pv 5e5d',
@@ -269,13 +272,12 @@ class TrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'data.jsonl'
             path.write_text(json.dumps(dict(sfen='4k4/9/9/9/9/9/9/9/4K4 b P 1', score_cp=100, source_game='only')))
-            args = argparse.Namespace(data=path, output=Path(temp) / 'net.nnue', force=False,
-                                      validation_fraction=.2, epochs=1, batch_size=4, learning_rate=.01, seed=1)
             with self.assertRaisesRegex(ValueError, 'two source games'):
-                trainer.train(args)
+                trainer.train(path, Path(temp) / 'net.nnue', validation_fraction=.2, epochs=1, batch_size=4,
+                              learning_rate=.01, seed=1)
 
     def test_shidare_datagen_and_sdata_loader(self):
-        import ctypes, subprocess
+        import subprocess
         datagen = ENGINE.resolve().parent / 'shidare_datagen'
         sdata_so = ENGINE.resolve().parent / 'libshidare_sdata.so'
         if not datagen.exists() or not sdata_so.exists():
@@ -287,20 +289,160 @@ class TrainingTests(unittest.TestCase):
                 '--threads', '2', '--nodes', '400', '--depth', '6', '--seed', '123',
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.assertEqual(out.stat().st_size, 64 * 112)
-            lib = ctypes.CDLL(str(sdata_so))
-            lib.sdata_open.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64]
-            lib.sdata_open.restype = ctypes.c_void_p
-            lib.sdata_count.argtypes = [ctypes.c_void_p]
-            lib.sdata_count.restype = ctypes.c_uint64
-            lib.sdata_close.argtypes = [ctypes.c_void_p]
-            paths = (ctypes.c_char_p * 1)(str(out).encode('utf-8'))
-            h_tr = lib.sdata_open(paths, 1, 0, 20, 1)
-            h_va = lib.sdata_open(paths, 1, 1, 20, 1)
-            try:
-                self.assertEqual(int(lib.sdata_count(h_tr)) + int(lib.sdata_count(h_va)), 64)
-            finally:
-                lib.sdata_close(h_tr)
-                lib.sdata_close(h_va)
+            lib = sdata.load_library(sdata_so)
+            with sdata.SdataReader(lib, [out], 16, False, 20, 50, 1) as train, \
+                    sdata.SdataReader(lib, [out], 16, True, 20, 0, 1) as validation:
+                self.assertEqual(train.count + validation.count, 64)
+                train.shuffle(3)
+                batches = list(train.batches(prefetch=2))
+                self.assertEqual(sum(len(batch[4]) for batch in batches), train.count)
+                for stm_idx, stm_off, nstm_idx, nstm_off, buckets, scores, wdls in batches:
+                    for idx, off in ((stm_idx, stm_off), (nstm_idx, nstm_off)):
+                        self.assertEqual(off[0], 0)
+                        self.assertTrue(np.all(np.diff(np.append(off, len(idx))) > 0))
+                        self.assertTrue(np.all((idx >= 0) & (idx < nnue_v3.FEATURES)))
+                    self.assertTrue(np.all((buckets >= 0) & (buckets < nnue_v3.BUCKETS)))
+                    self.assertTrue(set(wdls.tolist()) <= {0.0, 0.5, 1.0})
+                self.assertIsNone(train.next_batch())
+                # 途中で打ち切っても先読みスレッドが終わる。
+                train.reset()
+                batches = train.batches(prefetch=1)
+                self.assertEqual(len(next(batches)[4]), 16)
+                batches.close()
+                train.reset()
+                self.assertIsNotNone(train.next_batch())
+
+
+def v3_features(position, perspective):
+    """HalfKA_hm の有効特徴量（src/nnue_features.h と同じ定義）。perspective は 0=先手, 1=後手。"""
+    king = position.kings[perspective]
+    mirror = False
+    if king is None:
+        bucket = nnue_v3.KING_BUCKETS - 1
+    else:
+        row, col = divmod(king if perspective == 0 else 80 - king, 9)
+        mirror = col < 4
+        bucket = row * 5 + (8 - col if mirror else col) - 4
+    base = bucket * nnue_v3.FEATURES_PER_KING
+
+    def square(sq):
+        oriented = sq if perspective == 0 else 80 - sq
+        return oriented - oriented % 9 + 8 - oriented % 9 if mirror else oriented
+
+    features = [base + ((0 if side == perspective else 13) + kind) * 81 + square(sq)
+                for side, kind, sq in position.board]
+    if position.kings[1 - perspective] is not None:
+        features.append(base + 26 * 81 + square(position.kings[1 - perspective]))
+    for owner in (0, 1):
+        for kind, count in enumerate(position.hands[owner]):
+            for slot in range(min(count, HAND_LIMITS[kind])):
+                features.append(base + 27 * 81 + (0 if owner == perspective else 38) +
+                                (0, 18, 22, 26, 30, 34, 36)[kind] + slot)
+    return features
+
+
+def reference_eval(net, sfen):
+    """SHIDNN01 v3/v4 の整数推論（src/nnue.cpp evaluate_v3_scalar）を NumPy で再現する。"""
+    position = parse_sfen(sfen)
+    stm = 0 if position.side == 'b' else 1
+    accumulators, psqt = [], []
+    for perspective in (0, 1):
+        features = v3_features(position, perspective)
+        accumulators.append(net.ft_bias.astype(np.int64) + net.ft_weights[features].astype(np.int64).sum(axis=0))
+        psqt.append(net.psqt[features].astype(np.int64).sum(axis=0))
+        assert np.abs(accumulators[-1]).max() < 2 ** 15, 'the engine accumulates in int16'
+    material = sum(map(sum, position.hands)) + 2 * sum(kind >= 7 for _, kind, _ in position.board)
+    bucket = sum(material > limit for limit in (0, 2, 4, 6, 8, 11, 14))
+    order = (accumulators[stm], accumulators[1 - stm])
+    if net.activation == 'screlu':
+        l1 = np.concatenate([np.clip(a, 0, 127) ** 2 >> 7 for a in order])
+    else:
+        half = net.l1 // 2
+        l1 = np.concatenate([np.clip(a[:half], 0, 127) * np.clip(a[half:], 0, 127) >> 7 for a in order])
+
+    def layer(x, weights, bias):
+        total = bias.astype(np.int64) + weights.astype(np.int64) @ x
+        return np.where(total <= 0, 0, np.minimum(total >> 6, 127))
+
+    hidden = layer(layer(l1, net.fc1_weights[bucket], net.fc1_bias[bucket]),
+                   net.fc2_weights[bucket], net.fc2_bias[bucket])
+    output = int(net.fc3_bias[bucket]) + int(net.fc3_weights[bucket].astype(np.int64) @ hidden)
+    material_cp = int(psqt[stm][bucket] - psqt[1 - stm][bucket])
+
+    def divide(value, divisor):  # C++ の整数除算（0 方向への切り捨て）
+        return abs(value) // divisor * (1 if value >= 0 else -1)
+
+    return divide(output, nnue_v3.FT_SCALE * nnue_v3.WEIGHT_SCALE) + divide(material_cp, nnue_v3.PSQT_SCALE) + net.tempo
+
+
+@unittest.skipIf(np is None, 'NumPy is required for the NNUE v3 exporter tests')
+class NnueV3ExportTests(unittest.TestCase):
+    """PyTorch なしで、GPU 学習器と同じ量子化・書き出しのモデルをエンジンが読み、同じ値を返すことを確かめる。"""
+
+    def positions(self):
+        referee = ENGINE.resolve().parent / 'shidare_match_referee'
+        if not referee.exists():
+            self.skipTest('shidare_match_referee not built')
+        rng, sfens = random.Random(11), []
+        with Referee([str(referee)]) as judge:
+            for _ in range(4):
+                state = judge.state('position startpos')
+                for ply in range(1, 121):
+                    if state['outcome'] != 'none':
+                        break
+                    state = judge.state('move ' + rng.choice(sorted(state['legal'])))
+                    if ply % 9 == 0:
+                        sfens.append(state['sfen'])
+        return sfens
+
+    def random_weights(self, rng, l1, l2, activation):
+        fc1_in = nnue_v3.fc1_inputs(l1, activation)
+        weights = dict(ft_bias=rng.uniform(.05, .45, l1), ft_weights=rng.normal(0, .03, (nnue_v3.FEATURES, l1)),
+                       psqt=rng.normal(0, .02, (nnue_v3.FEATURES, nnue_v3.BUCKETS)),
+                       fc1_w=rng.normal(0, .25, (nnue_v3.BUCKETS, l2, fc1_in)),
+                       fc1_b=rng.normal(0, .05, (nnue_v3.BUCKETS, l2)),
+                       fc2_w=rng.normal(0, .3, (nnue_v3.BUCKETS, nnue_v3.L3, l2)),
+                       fc2_b=rng.normal(0, .05, (nnue_v3.BUCKETS, nnue_v3.L3)),
+                       fc3_w=rng.normal(0, .05, (nnue_v3.BUCKETS, nnue_v3.L3)),
+                       fc3_b=rng.normal(0, .05, nnue_v3.BUCKETS))
+        weights['ft_weights'][7, :3] = 9.0  # 範囲外は切り詰めて数える
+        weights['fc2_w'][0, 0, :2] = -5.0
+        return weights
+
+    def test_exported_v3_and_v4_models_load_and_match_reference_eval(self):
+        self.assertNotIn('torch', sys.modules)
+        sfens = self.positions()
+        self.assertGreater(len({sfen.split()[1] for sfen in sfens}), 1)
+        rng = np.random.default_rng(5)
+        with tempfile.TemporaryDirectory() as temp, LineProcess([str(ENGINE.resolve())]) as engine:
+            engine.send('usi'); engine.until('usiok')
+            for activation, l1, l2, version in (('pairwise', 64, 32, 3), ('screlu', 64, 64, 4)):
+                with self.subTest(activation=activation, l2=l2):
+                    net, clipped_ft, clipped_fc = nnue_v3.quantize(self.random_weights(rng, l1, l2, activation),
+                                                                   activation)
+                    self.assertEqual((clipped_ft, clipped_fc), (3, 2))
+                    path = Path(temp) / f'{activation}.nnue'
+                    info = nnue_v3.write(path, net)
+                    data = path.read_bytes()
+                    self.assertEqual(info['bytes'], len(data))
+                    self.assertEqual(len(data), 36 + nnue_v3.payload_size(l1, l2, activation))
+                    self.assertEqual(data[8:12], version.to_bytes(4, 'little'))
+                    self.assertEqual(nnue_v3.encode(nnue_v3.read(path)), data)
+                    engine.send(f'setoption name EvalFile value {path}')
+                    engine.send('isready')
+                    self.assertTrue(any('evaluation NNUE' in s for s in engine.until('readyok')))
+                    values = set()
+                    for sfen in sfens:
+                        engine.send('position sfen ' + sfen)
+                        engine.send('eval')
+                        value = int(engine.until('info string eval ')[-1].split()[3])
+                        self.assertEqual(value, reference_eval(net, sfen), sfen)
+                        values.add(value)
+                    self.assertGreater(len(values), len(sfens) // 2)
+                    # エンジンの値域を超える重みは書き出さない。
+                    net.fc3_weights[0, 0] = nnue_v3.FC3_WEIGHT_LIMIT + 1
+                    with self.assertRaisesRegex(ValueError, 'fc3_weights outside'):
+                        nnue_v3.encode(net)
 
 
 if __name__ == '__main__':

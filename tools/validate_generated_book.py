@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from shidare_tools.book import read_book
 from shidare_tools.files import digest_file, read_json, write_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import key, position_command
@@ -49,7 +50,7 @@ def run(args):
     records = [json.loads(line) for line in provenance.read_text().splitlines()]
     if report['book_sha256'] != digest_file(args.book):
         raise ValueError('Book hash differs from report')
-    expected, actual, current = {}, {}, None
+    expected = {}
     reviewed = {key(p['sfen']) for p in report.get('deep_review', {}).get('input', {}).get('positions', [])}
     for record in records:
         k = key(record['sfen'])
@@ -62,20 +63,12 @@ def run(args):
             raise ValueError('Duplicate position in provenance')
         expected[k] = [' '.join(str(e[name]) for name in ('move', 'ponder', 'score', 'depth', 'count'))
                        for e in record['entries']]
-    limits = []
-    for line in args.book.read_text().splitlines():
-        if line.startswith('# SHIDARE_MAX_PLY '):
-            limits.append(int(line.split()[-1]))
-        elif line.startswith('sfen '):
-            current = key(line[5:])
-            if current in actual:
-                raise ValueError('Duplicate position in book')
-            actual[current] = []
-        elif line and not line.startswith('#'):
-            if current is None:
-                raise ValueError('Move before SFEN')
-            actual[current].append(line)
-    if actual != expected or len(records) != report['positions'] or limits != [report['import_settings']['max_ply']]:
+    book = read_book(args.book)
+    if book.duplicates:
+        raise ValueError('Duplicate position in book')
+    actual = {k: [' '.join(fields) for fields in entries] for k, entries in book.entries.items()}
+    if (actual != expected or len(records) != report['positions'] or
+            book.max_ply_headers != [report['import_settings']['max_ply']]):
         raise ValueError('Book and provenance differ')
     chunks = [records[i::args.workers] for i in range(args.workers)]
     entries = sum(count for _, count in parallel_jobs(

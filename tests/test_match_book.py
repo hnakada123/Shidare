@@ -13,6 +13,7 @@ from unittest import mock
 
 from tool_imports import ROOT
 import match_book as match
+from shidare_tools.stats import book_score
 
 ENGINE = ROOT / 'build/shidare'
 REFEREE = ROOT / 'build/shidare_match_referee'
@@ -103,11 +104,11 @@ class AccountingTests(unittest.TestCase):
                              {match.key(sfens[i]) for i in (4, 6, 8)})
 
     def test_result_perspective_including_terminal_win_and_draw(self):
-        self.assertEqual(match.book_score('win', 'b', 'b'), 1)
-        self.assertEqual(match.book_score('loss', 'w', 'b'), 1)
-        self.assertEqual(match.book_score('win', 'w', 'b'), 0)
-        self.assertEqual(match.book_score('loss', 'b', 'b'), 0)
-        self.assertEqual(match.book_score('draw', 'w', 'b'), 0.5)
+        self.assertEqual(book_score('win', 'b', 'b'), 1)
+        self.assertEqual(book_score('loss', 'w', 'b'), 1)
+        self.assertEqual(book_score('win', 'w', 'b'), 0)
+        self.assertEqual(book_score('loss', 'b', 'b'), 0)
+        self.assertEqual(book_score('draw', 'w', 'b'), 0.5)
 
     def test_complete_pairs_and_draw_score(self):
         games = []
@@ -190,6 +191,46 @@ class AccountingTests(unittest.TestCase):
             game['candidate_score'] = 1
             match.write_json(path, game)
             self.assertNotEqual(subprocess.run(check, capture_output=True).returncode, 0)
+
+
+class BookChangeAnalysisTests(unittest.TestCase):
+    """analyze_book_changes.py: 旧手・新手を同じ深さで比べ、全 PV を合法手で再生する。"""
+
+    def positions(self, root):
+        path = root / 'positions.json'
+        match.write_json(path, {'selection': 'test', 'positions': [
+            {'sfen': 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1', 'history': [],
+             'old_move': '7g7f', 'new_move': '2g2f'}]})
+        return path
+
+    def test_scores_both_moves_at_one_depth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run([sys.executable, '-B', str(ROOT / 'tools/analyze_book_changes.py'),
+                            '--engine', str(ENGINE), '--referee', str(REFEREE), '--positions',
+                            str(self.positions(root)), '--output', str(root / 'out.json'),
+                            '--nodes', '3000', '--workers', '1'], check=True, capture_output=True)
+            report = match.read_json(root / 'out.json')
+            self.assertTrue(report['all_pvs_legal'])
+            [position] = report['positions']
+            analysis = position['analysis']
+            old, new = (analysis['candidates'][m] for m in ('7g7f', '2g2f'))
+            self.assertEqual(old['depth'], new['depth'])
+            self.assertEqual(position['new_minus_old_cp'], new['score'] - old['score'])
+            self.assertEqual(position['new_loss_to_comparison_best_cp'], analysis['baseline']['score'] - new['score'])
+
+    def test_illegal_analysis_pv_is_rejected(self):
+        import analyze_book_changes as changes
+        result = {'score': 0, 'depth': 1, 'pv': ['7g7f', '7g7f']}
+        analysis = {'candidates': {'7g7f': result, '2g2f': result}, 'discovery': result, 'baseline': result}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(positions=self.positions(root), engine=ENGINE, referee=REFEREE,
+                                   nodes=1, workers=1, output=root / 'out.json')
+            with mock.patch.object(changes, 'analyze_position', return_value=analysis):
+                with self.assertRaisesRegex(ValueError, 'Analysis PV contains an illegal move'):
+                    changes.run(args)
+            self.assertFalse((root / 'out.json').exists())
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """現行定跡・候補定跡・定跡なしをノード制／持ち時間制で先後交換比較する。"""
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import ExitStack
 import itertools
 import math
@@ -10,15 +10,14 @@ from pathlib import Path
 import platform
 import queue
 import random
-import re
 import statistics
-import time
 
-from shidare_tools.files import atomic_write, digest_file, frozen_manifest, read_json, write_json
+from shidare_tools.files import (atomic_write, changed_sources, code_fingerprint, digest_file, frozen_manifest,
+                                 read_json, write_json)
 from shidare_tools.cli import positive
-from shidare_tools.usi import position_command
 from shidare_tools.engines import Player, Referee
-from shidare_tools.stats import book_score, paired_interval
+from shidare_tools.match import SIDES, check_openings, pair_means, play_game
+from shidare_tools.stats import paired_interval
 from shidare_tools.parallel import parallel_jobs
 
 VARIANTS = ('current', 'candidate', 'none')
@@ -49,10 +48,7 @@ def charge_clock(remaining, elapsed_ms, byoyomi):
 
 def jobs_for(suite, nodes, clock_pairs):
     jobs = []
-    identifiers = [o['id'] for o in suite['openings']]
-    if (len(set(identifiers)) != len(identifiers) or
-            any(not re.fullmatch(r'[A-Za-z0-9_]+', name) for name in identifiers)):
-        raise ValueError('Opening IDs must be unique, safe filename components')
+    check_openings(suite['openings'])
     if any(o['group'] not in ('startpos', 'holdout') for o in suite['openings']):
         raise ValueError('Unknown opening group')
     clock_ids = {o['id'] for o in suite['openings'] if o['group'] == 'holdout'}
@@ -62,7 +58,7 @@ def jobs_for(suite, nodes, clock_pairs):
             if mode == 'clock' and opening['group'] != 'startpos' and opening['id'] not in clock_ids:
                 continue
             for a, b in PAIRS:
-                for side in ('b', 'w'):
+                for side in SIDES:
                     jobs.append({'id': f'{mode}-{a}-{b}-{opening["id"]}-{side}',
                                  'mode': mode, 'opening': opening, 'a': a, 'b': b, 'a_side': side,
                                  'nodes': nodes if mode == 'nodes' else None})
@@ -71,77 +67,51 @@ def jobs_for(suite, nodes, clock_pairs):
 
 def play(args, job, cpu):
     opening = job['opening']
-    history, events = list(opening['moves']), []
     remaining = {'b': args.main_ms, 'w': args.main_ms}
     paths = {'current': args.current, 'candidate': args.candidate, 'none': None}
-    colors = {s: job['a'] if s == job['a_side'] else job['b'] for s in ('b', 'w')}
-    timeout_side = None
+    colors = {s: job['a'] if s == job['a_side'] else job['b'] for s in SIDES}
+    # 秒読みから通信・時間確認の余裕を引き、実消費時間自体は全て課金する。
+    timing = {'NetworkDelay': args.margin_ms, 'NetworkDelay2': args.margin_ms, 'MinimumThinkingTime': 0}
     with ExitStack() as stack:
         referee = stack.enter_context(Referee([str(args.referee.resolve())]))
-        state = referee.state(position_command(history))
-        players = {s: stack.enter_context(Player(args.engine, paths[colors[s]])) for s in ('b', 'w')}
+        players = {s: stack.enter_context(Player(args.engine, paths[colors[s]], overrides=timing)) for s in SIDES}
         for player in players.values():
             if cpu is not None:
                 os.sched_setaffinity(player.process.pid, {cpu})
-            # 秒読みから通信・時間確認の余裕を引き、実消費時間自体は全て課金する。
-            player.send(f'setoption name NetworkDelay value {args.margin_ms}\n'
-                        f'setoption name NetworkDelay2 value {args.margin_ms}\n'
-                        'setoption name MinimumThinkingTime value 0')
-            player.send('isready')
-            player.until('readyok')
-        while state['outcome'] == 'none' and len(history) < args.max_plies:
+
+        def search(state, moves):
             side = state['side']
             before = dict(remaining)
             command = f'go nodes {args.nodes}' if job['mode'] == 'nodes' else (
                 f'go btime {remaining["b"]} wtime {remaining["w"]} byoyomi {args.byoyomi_ms}')
             deadline = (remaining[side] + args.byoyomi_ms) / 1000 + 1
-            started = time.monotonic()
-            try:
-                result = players[side].search_command(history, command,
-                                                      timeout=120 if job['mode'] == 'nodes' else deadline)
-            except RuntimeError as error:
-                if job['mode'] != 'clock' or 'timed out' not in str(error).lower():
-                    raise
-                result = {'move': None, 'book_hit': False, 'score': None,
-                          'elapsed_ms': (time.monotonic() - started) * 1000, 'watchdog': True}
-            result.update(ply=len(history) + 1, side=side, variant=colors[side], command=command)
+            result = players[side].search_command(moves, command, timeout=120 if job['mode'] == 'nodes' else deadline,
+                                                  watchdog=job['mode'] == 'clock')
+            result.update(ply=len(moves) + 1, side=side, variant=colors[side], command=command)
             if job['mode'] == 'clock':
                 remaining[side], spent, expired = charge_clock(remaining[side], result['elapsed_ms'], args.byoyomi_ms)
                 result.update(clock_before_ms=before, clock_after_ms=dict(remaining), charged_ms=spent)
                 if expired:
-                    result['accepted'] = False
-                    events.append(result)
-                    timeout_side = side
-                    break
-            if result['move'] not in state['legal'] or (colors[side] == 'none' and result['book_hit']):
-                raise RuntimeError(f'{job["id"]}: illegal move/unexpected book {result}')
-            result['accepted'] = True
-            events.append(result)
-            history.append(result['move'])
-            state = referee.state('move ' + result['move'])
-        if timeout_side:
-            outcome, reason, final_side = 'loss', 'time_forfeit', timeout_side
-        elif state['outcome'] == 'none':
-            outcome, reason, final_side = 'draw', 'runner_ply_cap', state['side']
-        else:
-            outcome, reason, final_side = state['outcome'], state['reason'], state['side']
-        points = book_score(outcome, final_side, job['a_side'])
+                    return result, 'time_forfeit'
+            if colors[side] == 'none' and result['book_hit']:
+                raise RuntimeError(f'{job["id"]}: unexpected book {result}')
+            return result, None
+
+        game = play_game(referee, opening['moves'], args.max_plies, search,
+                         accept=lambda result: result.update(accepted=True),
+                         forfeit=lambda result, failure: result.update(accepted=False), forfeits=('time_forfeit',))
     return {'schema_version': 1, **{k: v for k, v in job.items() if k != 'opening'},
             'opening_id': opening['id'], 'group': opening['group'], 'opening_moves': opening['moves'],
-            'a_score': points, 'plies': len(history), 'moves': history, 'events': events,
-            'terminal_reason': reason, 'final_sfen': state['sfen'], 'cpu': cpu,
+            'a_score': game.score(job['a_side']), 'plies': len(game.moves), 'moves': game.moves,
+            'events': game.events, 'terminal_reason': game.reason, 'final_sfen': game.final['sfen'], 'cpu': cpu,
             'remaining_ms': remaining if job['mode'] == 'clock' else None}
 
 
 def statistics_for(games):
     games = sorted(games, key=lambda game: game['id'])
-    pairs = defaultdict(list)
-    for game in games:
-        pairs[game['opening_id']].append(game)
-    complete = [p for p in pairs.values() if len(p) == 2 and {g['a_side'] for g in p} == {'b', 'w'}]
-    pair_scores = [statistics.fmean(g['a_score'] for g in p) for p in complete]
+    pair_scores = pair_means(games, 'a_side', 'a_score', complete_only=True)
     counts = Counter(g['a_score'] for g in games)
-    result = {'games': len(games), 'complete_pairs': len(complete), 'a_wins': counts[1],
+    result = {'games': len(games), 'complete_pairs': len(pair_scores), 'a_wins': counts[1],
               'a_losses': counts[0], 'draws': counts[0.5],
               'a_score_rate': statistics.fmean(pair_scores) if pair_scores else None,
               'paired_bootstrap_95_percent_interval': paired_interval(pair_scores) if len(pair_scores) > 1 else None,
@@ -208,8 +178,7 @@ def run(args):
                     entering_king_rule='CSARule24', node_workers=args.node_workers,
                     clock_workers=args.clock_workers, cpu_affinity_cores=cores,
                     platform=platform.system(), machine=platform.machine(), job_order_seed=20261001,
-                    runner_sha256=digest_file(Path(__file__)),
-                    player_sha256=digest_file(Path(__file__).with_name('match_book.py')))
+                    code_sha256=code_fingerprint(__file__))
     frozen_manifest(args.output / 'manifest.json', manifest)
     frozen_openings = args.output / 'openings.json'
     if frozen_openings.exists() and frozen_openings.read_bytes() != args.openings.read_bytes():
@@ -235,6 +204,8 @@ def run(args):
     for name in ('engine', 'referee', 'current', 'candidate', 'openings'):
         if hashes[name + '_sha256'] != digest_file(getattr(args, name)):
             raise RuntimeError(f'{name} changed during comparison')
+    if changed_sources(manifest['code_sha256']):
+        raise RuntimeError('Runner code changed during comparison')
     result = summarize(args.output)
     print('completed games:', result['completed_games'], 'complete:', result['complete'], flush=True)
 

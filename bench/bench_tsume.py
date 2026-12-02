@@ -7,9 +7,13 @@ Usage: python3 bench/bench_tsume.py build/shidare [--baseline OLD_ENGINE] [--rep
 --baseline を指定すると旧エンジンも同じ局面で計測し、時間の比（旧 / 新）を併記する。
 """
 import argparse
-import subprocess
-import time
 from pathlib import Path
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from shidare_tools.engines import Engine  # noqa: E402
 
 # (名前, SFEN, 手順, attack/defense, 深さ)
 CASES = [
@@ -24,30 +28,14 @@ CASES = [
 ]
 
 
-class Engine:
+class TsumeEngine(Engine):
+    label = 'Benchmark engine'
+
     def __init__(self, executable, threads=1):
-        self.process = subprocess.Popen(
-            [str(executable)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
-        self.send('usi')
-        self.until('usiok')
-        self.send('setoption name USI_OwnBook value false')
-        self.send('setoption name TsumeMode value true')
-        self.send(f'setoption name Threads value {threads}')
-        self.send('isready')
-        self.until('readyok')
+        super().__init__(executable, overrides={'USI_OwnBook': 'false', 'TsumeMode': 'true', 'Threads': threads})
 
-    def send(self, command):
-        self.process.stdin.write(command + '\n')
-        self.process.stdin.flush()
-
-    def until(self, prefix):
-        while True:
-            line = self.process.stdout.readline()
-            if not line:
-                raise RuntimeError(f'engine exited waiting for {prefix!r}')
-            if line.startswith(prefix):
-                return line.strip()
+    def line(self, prefix, timeout=900):
+        return self.until(prefix, timeout=timeout)[-1].strip()
 
     def tsume(self, sfen, moves, side, depth, repeat):
         self.send('position sfen ' + sfen + (' moves ' + moves if moves else ''))
@@ -55,7 +43,7 @@ class Engine:
         for _ in range(repeat):
             start = time.perf_counter()
             self.send(f'go tsume {side} depth {depth} movetime 600000')
-            fields = self.until('tsume ').split()
+            fields = self.line('tsume ').split()
             elapsed = time.perf_counter() - start
             result = dict(zip(fields[2::2], fields[3::2]))
             result['status'] = fields[1]
@@ -67,19 +55,15 @@ class Engine:
     def perft(self, depth):
         self.send('position startpos')
         self.send(f'perft depth {depth}')
-        fields = self.until('info string perft').split()
+        fields = self.line('info string perft').split()
         stats = dict(zip(fields[3::2], fields[4::2]))
         return int(stats['nodes']), int(stats['time']) / 1000.0
 
     def bench(self, nodes):
         self.send(f'bench nodes {nodes}')
-        fields = self.until('info string bench total').split()
+        fields = self.line('info string bench total').split()
         stats = dict(zip(fields[4::2], fields[5::2]))
         return int(stats['nodes']), int(stats['time']) / 1000.0
-
-    def close(self):
-        self.send('quit')
-        self.process.wait(timeout=5)
 
 
 def fmt_ms(seconds):
@@ -95,8 +79,8 @@ def main():
     parser.add_argument('--baseline-threads', type=int, default=1)
     args = parser.parse_args()
 
-    engine = Engine(args.engine.resolve(), args.threads)
-    baseline = Engine(args.baseline.resolve(), args.baseline_threads) if args.baseline else None
+    engine = TsumeEngine(args.engine, args.threads)
+    baseline = TsumeEngine(args.baseline, args.baseline_threads) if args.baseline else None
 
     if baseline:
         print('| 局面 | 深さ | 結果 | 旧 nodes | 旧 時間(ms) | 新 nodes | 新 時間(ms) | 倍率 |')

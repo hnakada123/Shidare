@@ -20,10 +20,11 @@ from shidare_tools.usi import START_KEY
 
 class LeagueTests(unittest.TestCase):
     def test_clock_does_not_round_elapsed_time_before_charging(self):
-        player = argparse.Namespace(send=lambda line: None,
-                                    until=lambda prefix, timeout: ['bestmove 7g7f'])
+        player = league.Player.__new__(league.Player)
+        player.send = lambda line: None
+        player.until = lambda prefix, timeout: ['bestmove 7g7f']
         with patch('shidare_tools.engines.time.monotonic', side_effect=[10.0, 10.0010001]):
-            result = league.Player.search_command(player, [], 'go btime 100 wtime 100 byoyomi 20')
+            result = player.search_command([], 'go btime 100 wtime 100 byoyomi 20')
         self.assertGreater(result['elapsed_ms'], 1)
         self.assertEqual(league.charge_clock(100, result['elapsed_ms'], 20)[1], 2)
 

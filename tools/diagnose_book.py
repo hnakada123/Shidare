@@ -7,26 +7,30 @@ this is a search-consistency diagnosis, not an external proof of move quality.
 """
 import argparse
 from collections import Counter, defaultdict
-import hashlib
 import json
 from pathlib import Path
-import time
 
-from shidare_tools.files import digest_file, frozen_manifest, read_json, write_json
+from shidare_tools.files import digest_file, fingerprint as files_fingerprint, frozen_manifest, read_json, write_json
 from shidare_tools.cli import positive
-from shidare_tools.usi import parse_search, position_command
+from shidare_tools.usi import (ResponseFailure, Score, compare_scores, is_book_hit, parse_search, position_command,
+                               significant as is_significant)
 from shidare_tools.engines import Player, Referee
 from shidare_tools.parallel import parallel_jobs
 
 VERSION = 1
+LOSS_NODES = 50000
+
+
+def loss_key(loss_nodes):
+    return f'loss_games_{loss_nodes}'
 
 
 def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    return files_fingerprint(value, compact=False)
 
 
 def cp(score):
-    return score['score'] if score and score['score_type'] == 'cp' else None
+    return Score.from_record(score).cp if score else None
 
 
 def complete_scores(lines, candidates=None):
@@ -47,23 +51,23 @@ def gap_result(record, played):
         raise ValueError('Played move missing from matched-depth comparison')
     best = max(scores, key=lambda m: scores[m]['score'])
     a, b = scores[played], scores[best]
+    comparison = compare_scores(Score.from_record(b), Score.from_record(a))
     return {'played': played, 'alternative': best, 'depth': record['depth'],
-            'played_score': a, 'alternative_score': b,
-            'gap_cp': b['score'] - a['score'] if cp(a) is not None and cp(b) is not None else None,
-            'avoids_losing_mate': a['score_type'] == 'mate' and a['score_value'] < 0
-                                 and b['score'] > -29000,
-            'misses_winning_mate': b['score_type'] == 'mate' and b['score_value'] > 0
-                                   and a['score'] < 29000}
+            'played_score': a, 'alternative_score': b, 'gap_cp': comparison['cp_loss'],
+            'avoids_losing_mate': comparison['avoids_losing_mate'],
+            'misses_winning_mate': comparison['misses_winning_mate']}
 
 
 def significant(gap, threshold):
-    return ((gap['gap_cp'] is not None and gap['gap_cp'] >= threshold)
-            or gap['avoids_losing_mate'] or gap['misses_winning_mate'])
+    return is_significant(dict(gap, cp_loss=gap['gap_cp']), threshold)
 
 
-def make_plan(games, windows):
-    """Freeze selection before any new deep analysis is available."""
-    losses = {g['id'] for g in games if g['nodes_per_move'] == 50000
+def make_plan(games, windows, loss_nodes=LOSS_NODES):
+    """Freeze selection before any new deep analysis is available.
+
+    Full trajectories are traced for book-hit losses at the loss_nodes match budget.
+    """
+    losses = {g['id'] for g in games if g['nodes_per_move'] == loss_nodes
               and g['book_score'] == 0 and g['book_hit_plies']}
     early = set()
     for w in windows:
@@ -102,7 +106,7 @@ def make_plan(games, windows):
                 if length < len(g['moves']):
                     checkpoints.append({'game_id': g['id'], 'offset': offset,
                                         'history_id': add(g['moves'][:length])})
-    return {'loss_games_50000': sorted(losses), 'early_drop_games': sorted(early),
+    return {loss_key(loss_nodes): sorted(losses), 'early_drop_games': sorted(early),
             'histories': histories, 'occurrences': occurrences,
             'trajectories': trajectories, 'exit_checkpoints': checkpoints}
 
@@ -119,18 +123,17 @@ class AnalysisCache:
         return read_json(self.args.output / 'analysis' / (fingerprint(request) + '.json'))
 
     def analyze(self, request):
-        with Player(self.args.engine, analysis=True) as engine:
-            candidates = request['candidates']
-            if candidates:
-                engine.send(f'setoption name MultiPV value {len(candidates)}')
-            engine.send(position_command(request['history']))
+        candidates = request['candidates']
+        multipv = {'MultiPV': len(candidates)} if candidates else None
+        with Player(self.args.engine, analysis=True, overrides=multipv) as engine:
             command = f'go nodes {request["nodes"]}'
             if candidates:
                 command += ' searchmoves ' + ' '.join(candidates)
-            started = time.monotonic()
-            engine.send(command)
-            lines = engine.until('bestmove ', timeout=300)
-            if any(line.startswith('info string book hit ') for line in lines):
+            search = engine.go(position_command(request['history']), command, timeout=300)
+            if search['failure']:
+                raise ResponseFailure(search['failure'], search['lines'])
+            lines = search['lines']
+            if is_book_hit(lines):
                 raise RuntimeError('Diagnostic analysis unexpectedly used the book')
             try:
                 result = complete_scores(lines, candidates)
@@ -139,8 +142,7 @@ class AnalysisCache:
                 # quiescence before any root score completes. Never invent a CP score.
                 result = {'depth': 0, 'scores': {}, 'last_depths': [],
                           'incomplete': True, 'raw_output': lines}
-            result.update(request=request, bestmove=lines[-1].split()[1],
-                          elapsed_ms=round((time.monotonic()-started)*1000, 3))
+            result.update(request=request, bestmove=search['move'], elapsed_ms=round(search['elapsed_ms'], 3))
         return result
 
     def run(self, label, requests):
@@ -256,9 +258,9 @@ def first_divergences(games):
     return result
 
 
-def score_coverage(games):
+def score_coverage(games, budgets):
     result = {}
-    for nodes in (10000, 50000):
+    for nodes in budgets:
         counts = Counter()
         examples = []
         for g in games:
@@ -281,7 +283,7 @@ def terminal_followup(args, plan, scan, selected, engine_hash, states):
     # Keep this addition separate from the original frozen selection.
     already = {(s['history_id'], s['played']) for s in selected}
     nominees = []
-    for gid in plan['loss_games_50000']:
+    for gid in plan[loss_key(args.loss_nodes)]:
         o = plan['trajectories'][gid][-1]
         record = scan[o['history_id']]
         value = record['scores'].get(record['bestmove'])
@@ -319,6 +321,8 @@ def run(args):
     games = [read_json(p) for p in sorted((args.matches / 'games').glob('*.json'))]
     if len(games) != manifest['expected_games']:
         raise ValueError('Match set is incomplete')
+    if args.loss_nodes not in manifest['nodes_per_move']:
+        raise ValueError(f'--loss-nodes {args.loss_nodes} is not a budget of this match set')
     windows = read_json(args.matches / 'exit_windows.json')
     config = {'version': VERSION, 'engine_sha256': engine_hash,
               'referee_sha256': manifest['referee_sha256'], 'book_sha256': manifest['book_sha256'],
@@ -326,14 +330,15 @@ def run(args):
               'scan_nodes': args.scan_nodes, 'compare_nodes': args.compare_nodes,
               'confirm_nodes': args.confirm_nodes, 'threads': 1, 'hash_mb': 16,
               'book_gap_threshold_cp': 150, 'normal_gap_threshold_cp': 200,
-              'selection': 'all book moves and first exits; full own-turn trajectories of 50000-node book-hit losses; all prior >=200cp early drops; top 3 and first >=100cp trajectory drop while before >=-200cp',
+              'selection': f'all book moves and first exits; full own-turn trajectories of {args.loss_nodes}-node book-hit losses; all prior >=200cp early drops; top 3 and first >=100cp trajectory drop while before >=-200cp',
               'confirmation': 'all book moves; all initially >=200cp or mate-choice ordinary moves',
               'score_perspective': 'side to move; paired MultiPV at a shared completed depth',
               'fresh_process_per_search': True}
     frozen_manifest(args.output / 'manifest.json', config)
-    plan = make_plan(games, windows)
+    plan = make_plan(games, windows, args.loss_nodes)
+    losses = plan[loss_key(args.loss_nodes)]
     frozen_manifest(args.output / 'plan.json', plan)
-    print(f'plan: {len(plan["histories"])} positions, {len(plan["loss_games_50000"])} book-hit losses, '
+    print(f'plan: {len(plan["histories"])} positions, {len(losses)} book-hit losses, '
           f'{len(plan["early_drop_games"])} early-drop games', flush=True)
     # Check every root and played move with the existing rules before analysis.
     with Referee([str(args.referee.resolve())]) as referee:
@@ -379,14 +384,14 @@ def run(args):
         exits.append(dict(checkpoint, score=r['scores'].get(r['bestmove'])))
     write_json(args.output / 'exit_checkpoints.json', exits)
     write_json(args.output / 'first_divergences.json', first_divergences(games))
-    write_json(args.output / 'search_score_coverage.json', score_coverage(games))
+    write_json(args.output / 'search_score_coverage.json', score_coverage(games, manifest['nodes_per_move']))
 
     book_details = [d for d in details if 'book_move' in d['reasons']]
     normal_details = [d for d in details if any(not o['book_hit'] for o in d['occurrences'])]
     suspicious_books = [d for d in book_details if significant(d['confirmed'], 150)]
     confirmed_normal = [d for d in normal_details if d['confirmed'] and significant(d['confirmed'], 200)]
     attributed = []
-    for gid in plan['loss_games_50000']:
+    for gid in losses:
         b = [d for d in suspicious_books if any(o['game_id'] == gid and o['book_hit'] for o in d['occurrences'])]
         n = [d for d in confirmed_normal if any(o['game_id'] == gid and not o['book_hit'] for o in d['occurrences'])]
         entry = next((e['score'] for e in exits if e['game_id'] == gid and e['offset'] == 0), None)
@@ -417,14 +422,14 @@ def run(args):
               'ordinary_moves_gap_ge_200_at_confirmation': len(confirmed_normal),
               'book_gap_cp_max': max((d['confirmed']['gap_cp'] for d in book_details
                                      if d['confirmed']['gap_cp'] is not None), default=None),
-              'loss_classification_50000_holdout': dict(Counter(a['classification'] for a in attributed if a['group']=='holdout')),
+              f'loss_classification_{args.loss_nodes}_holdout': dict(Counter(a['classification'] for a in attributed if a['group']=='holdout')),
               'loss_classification_startpos': [a for a in attributed if a['group']=='startpos'],
-              'loss_exits_50000': {'games': len(attributed), 'includes_startpos': True,
+              f'loss_exits_{args.loss_nodes}': {'games': len(attributed), 'includes_startpos': True,
                                    'nodes': args.compare_nodes, 'cp_count': len(exit_values),
                                    'min_cp': min(exit_values) if exit_values else None,
                                    'mean_cp': sum(exit_values)/len(exit_values) if exit_values else None,
                                    'at_or_below_minus200': sum(v <= -200 for v in exit_values)},
-              'pair_decomposition': {str(n): pair_decomposition(games, n) for n in (10000, 50000)},
+              'pair_decomposition': {str(n): pair_decomposition(games, n) for n in manifest['nodes_per_move']},
               'limitations': [
                   'Retrospective diagnosis of the tested games, not a new independent strength test',
                   'All analyses use the same Shidare evaluator, with book disabled',
@@ -453,6 +458,8 @@ def main():
     p.add_argument('--compare-nodes', type=positive, default=2000000)
     p.add_argument('--confirm-nodes', type=positive, default=10000000)
     p.add_argument('--workers', type=positive, default=8)
+    p.add_argument('--loss-nodes', type=positive, default=LOSS_NODES,
+                   help='Match budget whose book-hit losses get full trajectory traces')
     run(p.parse_args())
 
 

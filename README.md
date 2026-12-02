@@ -178,7 +178,7 @@ bash tools/setup_gpu_venv.sh
   --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce --swa-epochs 4
 ```
 
-`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。また `train_nnue_gpu.py` は `--resume` によるファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。
+`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。また `train_nnue_gpu.py` は `--resume` によるファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）のSHA-256は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue_v3.py`、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
 
 教師には情報出力の間隔を0に設定し、短い探索でも評価値を採取します。初期化失敗や定跡使用を検出した場合は停止します。各分割の生成中はその分割の局面をメモリに保持するため、`--games` を小さくして `--shards` を増やすことでメモリを抑えられます。局面数やネットワーク幅の増加だけでは棋力向上を保証しません。
 

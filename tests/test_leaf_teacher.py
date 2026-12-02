@@ -94,6 +94,7 @@ class LeafTeacherTests(unittest.TestCase):
             def until(self, prefix, timeout):
                 return self.lines
             analyze = leaf.Teacher.analyze
+            go = leaf.Teacher.go
         for lines in (["info depth 8 score cp -321 upperbound pv 5a4a", "bestmove 5a4a"],
                       ["info depth 8 score mate -3 pv 5a4a", "bestmove 5a4a"]):
             worker = self.worker()
@@ -121,7 +122,7 @@ class LeafTeacherTests(unittest.TestCase):
             with patch.object(Engine, 'send', side_effect=AssertionError('must resume cached samples')):
                 self.assertEqual(list(leaf.own_search_roots([root], args, Engine([]), worker.referee, db)), rows)
         with sqlite3.connect(':memory:') as db:
-            with self.assertRaisesRegex(ValueError, 'illegal root-to-sample'):
+            with self.assertRaisesRegex(ValueError, 'root-to-sample path contains an illegal move'):
                 list(leaf.own_search_roots([root], args, Engine(['7g7f']), worker.referee, db))
 
     def test_match_root_and_pv_extraction_survives_shared_referee_use(self):

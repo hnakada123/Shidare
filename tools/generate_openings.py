@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import random
 
-from shidare_tools.files import digest_file, option_files
+from shidare_tools.files import changed_sources, code_fingerprint, digest_files, option_files
 from shidare_tools.cli import positive
 from shidare_tools.usi import multipv_candidates as candidates, position_command
 from shidare_tools.engines import Referee, Teacher
@@ -22,8 +22,7 @@ def generate(args):
         raise ValueError('Use --multipv instead of --option MultiPV')
     options = args.option + [f'MultiPV={args.multipv}']
     files = option_files(dict(option.split('=', 1) for option in options))
-    sources = {str(p.resolve()): digest_file(p) for p in (args.engine, args.referee, Path(__file__))}
-    sources.update(files)
+    sources = digest_files((args.engine, args.referee)) | code_fingerprint(__file__) | files
     rng, openings, seen = random.Random(args.seed), [], set()
     with Teacher(args.engine, options) as teacher, Referee([str(args.referee.resolve())]) as referee:
         for attempt in range(args.count * 30):
@@ -57,7 +56,7 @@ def generate(args):
                 break
     if len(openings) != args.count:
         raise RuntimeError('Not enough distinct balanced openings; increase nodes or adjust sampling settings')
-    if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+    if changed_sources(sources):
         raise RuntimeError('Opening generator or teacher inputs changed')
     suite = dict(schema_version=1, openings=openings, provenance=dict(
         seed=args.seed, nodes=args.nodes, multipv=args.multipv, margin_cp=args.margin,

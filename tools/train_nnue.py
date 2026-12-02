@@ -12,7 +12,8 @@ import struct
 import zlib
 
 import numpy as np
-from shidare_tools.files import digest_file
+from shidare_tools.files import changed_sources, code_fingerprint, digest_file
+from shidare_tools.teacher_data import read_rows, split_by_game
 
 from nnue_data import (HIDDEN, PER_KING, FEATURES, SCALE, CP_SCALE, features,
                        open_prepared, shuffled_batches, mirror_indices)
@@ -20,22 +21,12 @@ from nnue_data import (HIDDEN, PER_KING, FEATURES, SCALE, CP_SCALE, features,
 
 def load_data(path):
     rows, seen = [], set()
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        if row.get('perspective', 'black') != 'black':
-            raise ValueError(f'Line {number}: expected Black-perspective scores')
+    for row in read_rows([path]):
         active, key = features(row['sfen'], with_key=True, mirror_key=True)
-        score = float(row['score_cp'])
-        if not np.isfinite(score) or abs(score) >= 29000:
-            raise ValueError(f'Line {number}: nonfinite or decisive score cannot be a CP target')
-        if not isinstance(row.get('source_game'), str) or not row['source_game'].strip():
-            raise ValueError(f'Line {number}: source_game is required for disjoint validation')
         if key in seen:
             continue
         seen.add(key)
-        rows.append(dict(row, features=active, score_cp=score))
+        rows.append(dict(row, features=active))
     if not rows:
         raise ValueError('No training positions')
     return rows
@@ -169,60 +160,52 @@ def export(path, weights, bias, output):
     return wi, bi, oi
 
 
-def train(args):
-    artifacts = (args.output, args.output.with_suffix(args.output.suffix + '.json'),
-                 args.output.with_name(args.output.name + '.tmp'))
-    if any(p.exists() for p in artifacts[:2]) and not args.force:
+def train(data, output, *, epochs=10, hidden=HIDDEN, batch_size=64, learning_rate=.003, factorized=True,
+          piece_factors=True, mirror=True, loss='huber', huber_delta=600.0, residual_lr=.1, weight_decay=.01,
+          patience=4, score_clip=3000, validation_fraction=.2, seed=2026, force=False):
+    """data は JSONL か prepare_nnue_data.py の出力ディレクトリ、output は書き出す .nnue。
+
+    既定値は CLI と同じ。prepared data では score_clip はデータ側の値を使う。
+    """
+    data_path, model_path = Path(data), Path(output)
+    artifacts = (model_path, model_path.with_suffix(model_path.suffix + '.json'),
+                 model_path.with_name(model_path.name + '.tmp'))
+    if any(p.exists() for p in artifacts[:2]) and not force:
         raise ValueError('Output or report exists; choose a new path or use --force')
-    protected = ({(args.data / name).resolve() for name in ('manifest.json', 'train.bin', 'validation.bin')}
-                 if args.data.is_dir() else {args.data.resolve()})
+    protected = ({(data_path / name).resolve() for name in ('manifest.json', 'train.bin', 'validation.bin')}
+                 if data_path.is_dir() else {data_path.resolve()})
     if any(p.resolve() in protected for p in artifacts):
         raise ValueError('Output artifacts must differ from input data')
-    if not 0 < args.validation_fraction < 1 or args.epochs < 1 or args.batch_size < 1 or not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+    if not 0 < validation_fraction < 1 or epochs < 1 or batch_size < 1 or not np.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError('Invalid training hyperparameters')
-    hidden = getattr(args, 'hidden', HIDDEN)
     if hidden not in (32, 64, 128, 256, 512):
         raise ValueError('Unsupported hidden width')
-    factorized = getattr(args, 'factorized', True)
-    piece_factors = factorized and getattr(args, 'piece_factors', True)
-    mirror = getattr(args, 'mirror', True)
-    loss_kind = getattr(args, 'loss', 'huber')
-    huber_delta = getattr(args, 'huber_delta', 600.0)
-    residual_lr = getattr(args, 'residual_lr', .1)
-    decay = getattr(args, 'weight_decay', .01)
-    patience = getattr(args, 'patience', 4)
-    score_clip = getattr(args, 'score_clip', 3000)
+    piece_factors = factorized and piece_factors
+    loss_kind, decay = loss, weight_decay
     if not np.isfinite(score_clip) or not 300 <= score_clip <= 20000:
         raise ValueError('score_clip must be between 300 and 20000')
     if (not np.isfinite([huber_delta, residual_lr, decay]).all() or huber_delta <= 0
             or not 0 <= residual_lr <= 1 or decay < 0 or patience < 1):
         raise ValueError('Invalid loss/regularization settings')
-    rng = np.random.default_rng(args.seed)
-    sources = {str(path.resolve()): digest_file(path) for path in (
-        Path(__file__), Path(__file__).with_name('nnue_data.py'))}
-    prepared = args.data.is_dir()
-    data_file = args.data / 'manifest.json' if prepared else args.data
+    rng = np.random.default_rng(seed)
+    sources = code_fingerprint(__file__)
+    prepared = data_path.is_dir()
+    data_file = data_path / 'manifest.json' if prepared else data_path
     data_digest = digest_file(data_file)
     if prepared:
-        x_train, y_train, x_val, y_val, dataset = open_prepared(args.data)
+        x_train, y_train, x_val, y_val, dataset = open_prepared(data_path)
         score_clip = dataset.get('score_clip_cp', 3000)
         if mirror and not dataset.get('horizontal_mirror_deduplicated'):
             raise ValueError('Prepare the dataset again to exclude mirrored validation leakage, or use --no-mirror')
         split_report = {k: dataset[k] for k in ('training_game_count', 'validation_game_count')}
         split_report['dataset_manifest'] = dataset
     else:
-        rows = load_data(args.data)
-        groups = sorted({r['source_game'] for r in rows})
-        if len(groups) < 2:
-            raise ValueError('At least two source games are required for disjoint validation')
-        rng.shuffle(groups)
-        count = min(len(groups) - 1, max(1, round(len(groups) * args.validation_fraction)))
-        val_groups = set(groups[:count])
-        train_rows = [r for r in rows if r['source_game'] not in val_groups]
-        val_rows = [r for r in rows if r['source_game'] in val_groups]
-        x_train, y_train = dataset_arrays(train_rows, score_clip)
-        x_val, y_val = dataset_arrays(val_rows, score_clip)
-        split_report = dict(training_games=sorted(set(groups) - val_groups), validation_games=sorted(val_groups))
+        rows = load_data(data_path)
+        held_out, val_groups = split_by_game(rows, validation_fraction, rng)
+        x_train, y_train = dataset_arrays([r for r, v in zip(rows, held_out) if not v], score_clip)
+        x_val, y_val = dataset_arrays([r for r, v in zip(rows, held_out) if v], score_clip)
+        split_report = dict(training_games=sorted({r['source_game'] for r in rows} - val_groups),
+                            validation_games=sorted(val_groups))
     weights = (np.zeros((FEATURES + 1, hidden), dtype=np.float32) if factorized else
                rng.normal(0, .025, (FEATURES + 1, hidden)).astype(np.float32))
     weights[-1] = 0
@@ -241,9 +224,9 @@ def train(args):
 
     def metrics(x, y, quantized=False):
         total = np.zeros(3, dtype=np.float64)
-        for start in range(0, len(y), args.batch_size):
-            target = y[start:start + args.batch_size]
-            pred = forward(x[start:start + args.batch_size], weights, bias, output, shared, quantized, pieces)[0]
+        for start in range(0, len(y), batch_size):
+            target = y[start:start + batch_size]
+            pred = forward(x[start:start + batch_size], weights, bias, output, shared, quantized, pieces)[0]
             total += (objective(pred, target, loss_kind, huber_delta)[0] * len(target),
                       np.square(pred - target).sum() * CP_SCALE ** 2,
                       np.abs(pred - target).sum() * CP_SCALE)
@@ -257,9 +240,9 @@ def train(args):
     best_loss = quant_initial['loss']
     best = (weights.copy(), bias.copy(), output.copy(), shared.copy() if factorized else None,
             pieces.copy() if piece_factors else None)
-    for epoch in range(args.epochs):
-        rate = args.learning_rate * (.1 + .9 * .5 * (1 + np.cos(np.pi * epoch / max(1, args.epochs - 1))))
-        for selected in shuffled_batches(len(y_train), args.batch_size, rng, max(65536, args.batch_size)):
+    for epoch in range(epochs):
+        rate = learning_rate * (.1 + .9 * .5 * (1 + np.cos(np.pi * epoch / max(1, epochs - 1))))
+        for selected in shuffled_batches(len(y_train), batch_size, rng, max(65536, batch_size)):
             x, target = x_train[selected], y_train[selected]
             if mirror:
                 reflected = rng.random(len(x)) < .5
@@ -309,21 +292,21 @@ def train(args):
         weights[:FEATURES].reshape(82, PER_KING, hidden)[:] += pieces[piece_indices(np.arange(PER_KING))][None]
         pieces = None
     if digest_file(data_file) != data_digest or (prepared and any(
-            digest_file(args.data / name) != digest for name, digest in dataset['files'].items())):
+            digest_file(data_path / name) != digest for name, digest in dataset['files'].items())):
         raise RuntimeError('Teacher data changed during training')
-    if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+    if changed_sources(sources):
         raise RuntimeError('Trainer changed during training')
-    wi, bi, oi = export(args.output, weights, bias, output)
+    wi, bi, oi = export(model_path, weights, bias, output)
     qweights = np.vstack((wi.astype(np.int32), np.zeros((1, hidden), np.int32)))
     quant_error = 0.0
-    for start in range(0, len(y_val), args.batch_size):
-        accum = qweights[x_val[start:start + args.batch_size]].sum(axis=2) + bi
+    for start in range(0, len(y_val), batch_size):
+        accum = qweights[x_val[start:start + batch_size]].sum(axis=2) + bi
         activation = np.clip(accum, 0, 127)
         score = np.trunc((activation[:, 0] - activation[:, 1]) @ oi.astype(np.int64) / 4096)
-        quant_error += float(np.square(score - y_val[start:start + args.batch_size] * CP_SCALE).sum())
+        quant_error += float(np.square(score - y_val[start:start + batch_size] * CP_SCALE).sum())
     report = dict(schema_version=1, architecture=f'shared king-conditioned {hidden}-unit CReLU difference',
-                  hidden=hidden, epochs_requested=args.epochs, batch_size=args.batch_size,
-                  learning_rate=args.learning_rate, shuffle='blocks of 65536 positions',
+                  hidden=hidden, epochs_requested=epochs, batch_size=batch_size,
+                  learning_rate=learning_rate, shuffle='blocks of 65536 positions',
                   factorized=factorized, piece_factors=piece_factors, mirror_augmentation=mirror, loss=loss_kind,
                   huber_delta_cp=huber_delta, residual_learning_rate_multiplier=residual_lr,
                   residual_weight_decay=decay, optimizer='lazy sparse Adam with per-row bias correction',
@@ -332,19 +315,19 @@ def train(args):
                   selected_validation_loss=best_loss, feature_coverage=coverage,
                   score_clip_cp=score_clip,
                   source_sha256=sources, numpy_version=np.__version__,
-                  seed=args.seed, data_sha256=data_digest,
-                  model_sha256=digest_file(args.output),
+                  seed=seed, data_sha256=data_digest,
+                  model_sha256=digest_file(model_path),
                   training_positions=len(y_train), validation_positions=len(y_val), **split_report,
                   position_deduplicated=True, initial=initial, epochs=history,
                   selected_validation_mse_cp=selected_metrics['mse_cp'], quantized_validation_mse_cp=quant_error / len(y_val),
                   limitations=['Teacher-score fit only; no playing-strength or Elo claim',
                                'Small self-generated data is a pipeline smoke test, not a production net',
                                'Validation selects the checkpoint; use a separate test set and paired matches for final acceptance'])
-    args.output.with_suffix(args.output.suffix + '.json').write_text(json.dumps(report, indent=2) + '\n')
+    model_path.with_suffix(model_path.suffix + '.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
 
-if __name__ == '__main__':
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
@@ -364,4 +347,8 @@ if __name__ == '__main__':
     parser.add_argument('--validation-fraction', type=float, default=.2)
     parser.add_argument('--seed', type=int, default=2026)
     parser.add_argument('--force', action='store_true')
-    train(parser.parse_args())
+    return parser
+
+
+if __name__ == '__main__':
+    train(**vars(argument_parser().parse_args()))

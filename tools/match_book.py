@@ -7,20 +7,19 @@ processes, preserve full move history, and are adjudicated by match_referee.
 import argparse
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-import hashlib
 import json
 from pathlib import Path
 import random
-import re
 import sqlite3
 import statistics
 import time
 
-from shidare_tools.files import digest_file, frozen_manifest, read_json, write_json
+from shidare_tools.files import digest_file, fingerprint, frozen_manifest, read_json, write_json
 from shidare_tools.cli import positive
-from shidare_tools.usi import key, position_command
+from shidare_tools.usi import key
 from shidare_tools.engines import Player, Referee
-from shidare_tools.stats import book_score, paired_interval
+from shidare_tools.match import SIDES, check_openings, pair_means, play_game as play_moves
+from shidare_tools.stats import paired_interval
 from shidare_tools.parallel import parallel_jobs
 
 VERSION = 1
@@ -79,39 +78,31 @@ def prepare(args):
 
 def play_game(args, opening, nodes, book_side):
     game_id = f'{nodes}-{opening["id"]}-{book_side}'
-    history = list(opening['moves'])
-    events = []
     started = time.monotonic()
     with ExitStack() as stack:
         referee = stack.enter_context(Referee([str(args.referee.resolve())]))
-        state = referee.state(position_command(history))
         players = {side: stack.enter_context(Player(args.engine, args.book if side == book_side else None))
-                   for side in ('b', 'w')}
-        while state['outcome'] == 'none' and len(history) < args.max_plies:
+                   for side in SIDES}
+
+        def search(state, moves):
             side = state['side']
-            result = players[side].search(history, nodes)
-            if result['move'] not in state['legal']:
-                raise RuntimeError(f'{game_id}: illegal move/unsupported resignation {result}, state={state}')
+            result = players[side].search(moves, nodes)
             if result['book_hit'] and side != book_side:
                 raise RuntimeError('Control player unexpectedly used a book')
-            result.update(ply=len(history) + 1, side=side,
-                          player='book' if side == book_side else 'no_book')
-            events.append(result)
-            history.append(result['move'])
-            state = referee.state('move ' + result['move'])
-        if state['outcome'] == 'none':
-            outcome, reason = 'draw', 'runner_ply_cap'
-        else:
-            outcome, reason = state['outcome'], state['reason']
-        points = book_score(outcome, state['side'], book_side)
+            result.update(ply=len(moves) + 1, side=side, player='book' if side == book_side else 'no_book')
+            return result, None
+
+        # Illegal moves and resignations abort the run: version-1 game records have no forfeits.
+        game = play_moves(referee, opening['moves'], args.max_plies, search)
+    events = game.events
     hits = [e['ply'] for e in events if e['book_hit']]
     misses = [e['ply'] for e in events if e['player'] == 'book' and not e['book_hit']]
     first_miss = next((ply for ply in misses if hits and ply > hits[0]), None)
     exit_ply = next((ply for ply in misses if hits and ply > hits[-1]), None)
     return {'schema_version': VERSION, 'id': game_id, 'opening_id': opening['id'],
             'group': opening['group'], 'opening_moves': opening['moves'], 'nodes_per_move': nodes,
-            'book_side': book_side, 'book_score': points, 'terminal_reason': reason,
-            'final_sfen': state['sfen'], 'plies': len(history), 'moves': history,
+            'book_side': book_side, 'book_score': game.score(book_side), 'terminal_reason': game.reason,
+            'final_sfen': game.final['sfen'], 'plies': len(game.moves), 'moves': game.moves,
             'book_hit_plies': hits, 'first_book_miss_ply': first_miss,
             'permanent_exit_ply': exit_ply,
             'elapsed_seconds': round(time.monotonic() - started, 3), 'events': events}
@@ -119,11 +110,7 @@ def play_game(args, opening, nodes, book_side):
 
 def run_matches(args):
     suite = read_json(args.openings)
-    for opening in suite['openings']:
-        if not re.fullmatch(r'[a-z0-9_]+', opening['id']):
-            raise ValueError('Invalid opening id')
-    if len({p['id'] for p in suite['openings']}) != len(suite['openings']):
-        raise ValueError('Duplicate opening ids')
+    check_openings(suite['openings'])
     config = {'schema_version': VERSION, 'engine_sha256': digest_file(args.engine),
               'book_sha256': digest_file(args.book), 'referee_sha256': digest_file(args.referee),
               'openings_sha256': digest_file(args.openings), 'nodes_per_move': args.nodes,
@@ -150,19 +137,15 @@ def run_matches(args):
 
 
 def match_statistics(games):
-    pair_groups = defaultdict(list)
-    for g in games:
-        pair_groups[g['opening_id']].append(g)
-    complete = [pair for pair in pair_groups.values() if {g['book_side'] for g in pair} == {'b', 'w'} and len(pair) == 2]
-    scores = [statistics.fmean(g['book_score'] for g in pair) for pair in complete]
+    scores = pair_means(games, 'book_side', 'book_score', complete_only=True)
     counts = Counter(g['book_score'] for g in games)
     exits = [g['permanent_exit_ply'] for g in games if g['permanent_exit_ply'] is not None]
-    return {'games': len(games), 'complete_pairs': len(complete),
+    return {'games': len(games), 'complete_pairs': len(scores),
             'book_wins': counts[1.0], 'book_losses': counts[0.0], 'draws': counts[0.5],
             'score_rate': statistics.fmean(g['book_score'] for g in games) if games else None,
             'paired_bootstrap_95_percent_interval': paired_interval(scores) if len(scores) >= 2 else None,
             'by_book_color': {side: dict(Counter(str(g['book_score']) for g in games if g['book_side'] == side))
-                              for side in ('b', 'w')},
+                              for side in SIDES},
             'terminal_reasons': dict(Counter(g['terminal_reason'] for g in games)),
             'games_with_book_hit': sum(bool(g['book_hit_plies']) for g in games),
             'median_book_hits': statistics.median(len(g['book_hit_plies']) for g in games) if games else None,
@@ -180,7 +163,7 @@ def audit_position(args, job):
 
 
 def audit_key(history, engine_hash, nodes):
-    return hashlib.sha256(json.dumps([VERSION, engine_hash, nodes, history]).encode()).hexdigest()
+    return fingerprint([VERSION, engine_hash, nodes, history], compact=False)
 
 
 def audit(args):

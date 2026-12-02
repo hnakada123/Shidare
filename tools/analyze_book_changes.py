@@ -6,7 +6,7 @@ from pathlib import Path
 from shidare_tools.files import digest_file, read_json, write_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import position_command
-from shidare_tools.engines import Referee
+from shidare_tools.engines import Referee, replay
 from shidare_tools.parallel import parallel_jobs
 from build_book import analyze_position
 
@@ -22,11 +22,8 @@ def run(args):
             raise RuntimeError(analysis['error'])
         with Referee([str(args.referee.resolve())]) as referee:
             for result in list(analysis['candidates'].values()) + [analysis['discovery'], analysis['baseline']]:
-                state = referee.state(position_command(position['history']))
-                for move in result['pv']:
-                    if state['outcome'] != 'none' or move not in state['legal']:
-                        raise ValueError('Illegal analysis PV')
-                    state = referee.state('move ' + move)
+                for _ in replay(referee, position_command(position['history']), result['pv'], 'Analysis PV'):
+                    pass
         old, new = (analysis['candidates'][position[name + '_move']] for name in ('old', 'new'))
         return {**position, 'analysis': analysis, 'new_minus_old_cp': new['score'] - old['score'],
                 'new_loss_to_comparison_best_cp': analysis['baseline']['score'] - new['score']}

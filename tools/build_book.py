@@ -14,9 +14,12 @@ from pathlib import Path
 import re
 import sqlite3
 
-from shidare_tools.files import atomic_write, digest_file
+from shidare_tools.files import atomic_write, code_fingerprint, digest_file, fingerprint
 from shidare_tools.cli import positive
-from shidare_tools.usi import LineProcess, START_KEY, key, parse_search
+from shidare_tools.book import write_book
+from shidare_tools.engines import Engine
+from shidare_tools.usi import (LineProcess, ResponseFailure, START_KEY, completed_iteration, key, position_command,
+                               search_record)
 
 START_ROWS = [
     '-KY-KE-GI-KI-OU-KI-GI-KE-KY', '*-HI*****-KA*', '-FU' * 9,
@@ -27,6 +30,9 @@ MOVE_RE = re.compile(r'[+-](?:00|[1-9][1-9])[1-9][1-9](?:FU|KY|KE|GI|KI|KA|HI|OU
 GOOD_ENDINGS = {'%TORYO', '%SENNICHITE', '%JISHOGI', '%KACHI'}
 SCHEMA_VERSION = 1
 ANALYSIS_VERSION = 2
+# 定跡解析の探索条件（ANALYSIS_VERSION のキャッシュと一致させる）。
+ANALYSIS_PROFILE = {'USI_OwnBook': 'false', 'USI_AnalyseMode': 'true', 'USI_LimitStrength': 'false',
+                    'Threads': 1, 'Hash': 16}
 
 
 class Rejected(ValueError):
@@ -210,50 +216,38 @@ def collect_candidates(db, args):
     return candidates[:args.max_positions]
 
 
+def search_lines(executable, profile, position, command):
+    # A fresh process per search makes analysis independent of worker scheduling/TT history.
+    with Engine(executable, profile) as engine:
+        result = engine.go(position, command, timeout=120)
+        if result['failure']:
+            raise ResponseFailure(result['failure'], result['lines'])
+        return [line for line in engine.identity if line.startswith('id name ')], result['lines']
+
+
+def best_record(infos):
+    return search_record(max(infos.values(), key=lambda info: info.score.ordinal))
+
+
 def analyze_position(pos, executable, nodes):
-    # A fresh process per position makes analysis independent of worker scheduling/TT history.
-    with LineProcess([str(executable.resolve())]) as engine:
-        engine.send('usi')
-        identity = [s for s in engine.until('usiok') if s.startswith('id name ')]
-        engine.send('setoption name USI_OwnBook value false\n'
-                    'setoption name USI_AnalyseMode value true\n'
-                    'setoption name USI_LimitStrength value false\n'
-                    'setoption name Threads value 1\nsetoption name Hash value 16\nisready')
-        engine.until('readyok')
-        engine.send('usinewgame\nposition startpos' +
-                    (' moves ' + ' '.join(pos['history']) if pos['history'] else ''))
-        engine.send(f'go nodes {nodes}')
-        baseline = parse_search(engine.until('bestmove ', timeout=120))
-    if not baseline:
+    position = position_command(pos['history'])
+    identity, lines = search_lines(executable, ANALYSIS_PROFILE, position, f'go nodes {nodes}')
+    _, infos = completed_iteration(lines)
+    if not infos:
         return {'error': 'incomplete_search', 'engine': identity}
-    discovered = max(baseline[max(baseline)].values(), key=lambda x: x['score'])
+    discovered = best_record(infos)
     requested = [e['move'] for e in pos['entries']]
     moves = sorted(set(requested) | {discovered['pv'][0]})
     # 比較対象を同じ完了深さで測る。候補探索への置換表の持越しも避ける。
-    with LineProcess([str(executable.resolve())]) as engine:
-        engine.send('usi')
-        engine.until('usiok')
-        engine.send('setoption name USI_OwnBook value false\n'
-                    'setoption name USI_AnalyseMode value true\n'
-                    'setoption name USI_LimitStrength value false\n'
-                    'setoption name Threads value 1\nsetoption name Hash value 16\n'
-                    f'setoption name MultiPV value {len(moves)}\nisready')
-        engine.until('readyok')
-        engine.send('usinewgame\nposition startpos' +
-                    (' moves ' + ' '.join(pos['history']) if pos['history'] else ''))
-        engine.send(f'go nodes {nodes} searchmoves ' + ' '.join(moves))
-        restricted = parse_search(engine.until('bestmove ', timeout=120))
-        engine.send('quit')
-        complete = [d for d, scores in restricted.items() if set(moves) <= set(scores)]
-        if not complete:
-            return {'error': 'incomplete_search', 'engine': identity}
-        depth = max(complete)
-        measured = restricted[depth]
-        base = max(measured.values(), key=lambda x: x['score'])
-        return {'engine': identity, 'baseline': base,
-                'candidates': {move: measured[move] for move in requested},
-                'discovery': discovered, 'comparison_depth': depth,
-                'comparison_moves': moves}
+    _, lines = search_lines(executable, dict(ANALYSIS_PROFILE, MultiPV=len(moves)), position,
+                            f'go nodes {nodes} searchmoves ' + ' '.join(moves))
+    depth, infos = completed_iteration(lines, moves)
+    if depth is None:
+        return {'error': 'incomplete_search', 'engine': identity}
+    return {'engine': identity, 'baseline': best_record(infos),
+            'candidates': {move: search_record(infos[move]) for move in requested},
+            'discovery': discovered, 'comparison_depth': depth,
+            'comparison_moves': moves}
 
 
 def evaluate_holdout(db, exported):
@@ -313,9 +307,8 @@ def export_book(args):
         if args.engine:
             pending = []
             for pos in candidates:
-                cache_id = hashlib.sha256(json.dumps(
-                    [SCHEMA_VERSION, ANALYSIS_VERSION, engine_hash, analysis_budget(pos), pos['history'],
-                     [e['move'] for e in pos['entries']]], sort_keys=True).encode()).hexdigest()
+                cache_id = fingerprint([SCHEMA_VERSION, ANALYSIS_VERSION, engine_hash, analysis_budget(pos),
+                                        pos['history'], [e['move'] for e in pos['entries']]], compact=False)
                 row = db.execute('SELECT result FROM analysis WHERE id=?', (cache_id,)).fetchone()
                 if row:
                     analyses[pos['key']] = json.loads(row[0])
@@ -369,17 +362,10 @@ def export_book(args):
             raise ValueError('Analysis rejected all first moves; no book written')
         provenance.sort(key=lambda p: p['sfen'])
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        text = ['#YANEURAOU-DB2016 1.00', '# Shidare opening book; see adjacent .json report',
-                f'# SHIDARE_MAX_PLY {metadata["import_settings"]["max_ply"]}',
-                f'# NOE:{len(provenance)}']
-        for pos in provenance:
-            text.append('sfen ' + pos['sfen'])
-            text.extend(f'{e["move"]} {e["ponder"]} {e["score"]} {e["depth"]} {e["count"]}'
-                        for e in pos['entries'])
-        content = ('\n'.join(text) + '\n').encode('ascii')
+        content = write_book(provenance, metadata['import_settings']['max_ply'])
         if args.engine and digest_file(args.engine) != engine_hash:
             raise RuntimeError('Engine changed during book generation')
-        report = dict(metadata, generator_sha256=digest_file(Path(__file__)), export_settings={
+        report = dict(metadata, code_sha256=code_fingerprint(__file__), export_settings={
             'min_count': args.min_count, 'min_pairs': args.min_pairs, 'pair_cap': args.pair_cap,
             'max_positions': args.max_positions, 'max_candidates': args.max_candidates,
             'first_moves': args.first_moves, 'nodes_per_search': args.nodes if args.engine else 0,

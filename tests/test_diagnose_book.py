@@ -38,8 +38,8 @@ class DiagnosisTests(unittest.TestCase):
         self.assertTrue(d.significant(gap, 200))
 
     def test_trace_selection_excludes_unexposed_losses_and_includes_book_wins(self):
-        def game(gid, points, hits):
-            return {'id': gid, 'nodes_per_move': 50000, 'book_score': points,
+        def game(gid, points, hits, nodes=50000):
+            return {'id': gid, 'nodes_per_move': nodes, 'book_score': points,
                     'book_hit_plies': hits, 'permanent_exit_ply': 3 if hits else None,
                     'moves': ['7g7f', '3c3d', '2g2f', '8c8d', '2f2e', '8d8e'],
                     'events': [{'player': 'book', 'ply': ply, 'move': move,
@@ -50,6 +50,12 @@ class DiagnosisTests(unittest.TestCase):
         self.assertEqual(plan['loss_games_50000'], ['hit_loss'])
         self.assertNotIn('no_hit_loss', plan['trajectories'])
         self.assertTrue(any(o['game_id']=='hit_win' and o['book_hit'] for o in plan['occurrences']))
+        games = [game('loss_50000', 0, [1]), game('loss_10000', 0, [1], nodes=10000)]
+        self.assertEqual(d.make_plan(games, [])['loss_games_50000'], ['loss_50000'])
+        plan = d.make_plan(games, [], loss_nodes=10000)
+        self.assertEqual(plan['loss_games_10000'], ['loss_10000'])
+        self.assertNotIn('loss_games_50000', plan)
+        self.assertEqual(set(plan['trajectories']), {'loss_10000'})
 
     def test_trajectory_nomination_avoids_already_lost_positions(self):
         trace = [{'game_id': 'g', 'history_id': h, 'ply': ply, 'move': 'x',

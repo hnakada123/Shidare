@@ -8,34 +8,29 @@ is a budgeted teacher diagnosis, not a proof of optimal play or of a causal bug.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 from pathlib import Path
 import re
 
-from shidare_tools.files import digest_file, frozen_manifest, option_files, write_json
+from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, fingerprint,
+                                 frozen_manifest, option_files, write_json)
 from shidare_tools.cli import positive
-from shidare_tools.usi import exact_scores, position_command
-from shidare_tools.engines import Referee, Teacher, teacher_move_comparison
+from shidare_tools.usi import (Score, compare_scores, completed_iteration, is_book_hit, position_command,
+                               significant, teacher_record)
+from shidare_tools.engines import Referee, Teacher, replay, teacher_move_comparison
 
 VERSION = 2
 
 
-def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
 def completed_comparison(lines, moves):
-    scores = exact_scores(lines)
-    complete = [depth for depth, values in scores.items() if set(moves) <= values.keys()]
-    if not complete:
+    depth, infos = completed_iteration(lines, moves, decisive_cp=False)
+    if depth is None:
         return None
-    depth = max(complete)
-    return dict(depth=depth, scores={m: scores[depth][m] for m in moves})
+    return dict(depth=depth, scores={m: teacher_record(infos[m]) for m in moves})
 
 
 def cp(score):
-    return score['value'] if score and score['type'] == 'cp' else None
+    return Score.from_record(score).cp if score else None
 
 
 def black_cp(score, side):
@@ -44,20 +39,7 @@ def black_cp(score, side):
 
 
 def gap(best, played):
-    avoids_mate = (played['type'] == 'mate' and played['value'] < 0
-                   and not (best['type'] == 'mate' and best['value'] < 0))
-    misses_mate = (best['type'] == 'mate' and best['value'] > 0
-                   and not (played['type'] == 'mate' and played['value'] > 0))
-    return dict(cp_loss=cp(best) - cp(played) if cp(best) is not None and cp(played) is not None else None,
-                avoids_losing_mate=avoids_mate, misses_winning_mate=misses_mate,
-                avoids_terminal_loss=played['type'] == 'terminal' and played['value'] < 0
-                                     and not (best['type'] in ('terminal', 'mate') and best['value'] < 0))
-
-
-def significant(record, threshold):
-    return (record.get('avoids_losing_mate', False) or record.get('misses_winning_mate', False)
-            or record.get('avoids_terminal_loss', False)
-            or (record.get('cp_loss') is not None and record['cp_loss'] >= threshold))
+    return compare_scores(Score.from_record(best), Score.from_record(played))
 
 
 def select_error(records, threshold):
@@ -102,13 +84,13 @@ def position_features(sfen, side):
 
 
 def pv_features(referee, history, pv, side):
-    state = referee.state(position_command(history))
-    applied = []
-    for move in pv:
-        if state['outcome'] != 'none' or move not in state['legal']:
-            break
-        state = referee.state('move ' + move)
-        applied.append(move)
+    # 終局・非合法手の手前で PV を打ち切る。
+    states = []
+    try:
+        states.extend(replay(referee, position_command(history), pv, 'Teacher PV'))
+    except ValueError:
+        pass
+    state, applied = states[-1], list(pv[:len(states) - 1])
     return dict(sfen=state['sfen'], applied_pv=applied, terminal=state['outcome'],
                 features=position_features(state['sfen'], side))
 
@@ -137,7 +119,7 @@ def search(teacher, command, nodes, moves=None):
     teacher.send(command)
     teacher.send(f'go nodes {nodes}' + (' searchmoves ' + ' '.join(moves) if moves else ''))
     lines = teacher.until('bestmove ', timeout=120)
-    if any('book hit' in line.lower() for line in lines):
+    if is_book_hit(lines):
         raise RuntimeError('Teacher unexpectedly used a book')
     return lines[-1].split()[1], lines
 
@@ -175,13 +157,12 @@ def diagnose_position(teacher, referee, request, args):
     return result
 
 
-def replay(game, referee, openings_hash):
-    state = referee.state('position startpos')
+def candidate_positions(game, referee, openings_hash):
+    states = replay(referee, 'position startpos', game['moves'], f'Recorded game {game["id"]}')
+    state = next(states)
     candidate_plies = {e['ply'] for e in game['events'] if e['engine'] == 'candidate' and e.get('applied')}
     result, history = [], []
     for ply, move in enumerate(game['moves'], 1):
-        if state['outcome'] != 'none' or move not in state['legal']:
-            raise ValueError(f'Illegal recorded move in {game["id"]}:{ply}')
         if ply in candidate_plies:
             if state['side'] != game['candidate_side']:
                 raise ValueError('Candidate side disagrees with move history')
@@ -191,7 +172,7 @@ def replay(game, referee, openings_hash):
                                side=state['side'], sfen=state['sfen'], position_command=position_command(history),
                                played_move=move))
         history.append(move)
-        state = referee.state('move ' + move)
+        state = next(states)
     if state['sfen'] != game['final_sfen']:
         raise ValueError('Final SFEN differs from recorded game')
     return result
@@ -208,9 +189,8 @@ def run(args):
     if any(not re.fullmatch(r'[A-Za-z0-9_.-]+', g['id']) for g in losses):
         raise ValueError('Unsafe game identifier')
     match_manifest = json.loads((args.matches / 'manifest.json').read_text())
-    sources = {str(p.resolve()): digest_file(p) for p in (*paths, args.matches / 'manifest.json', args.teacher,
-               args.referee, Path(__file__), Path(__file__).with_name('generate_teacher.py'),
-               Path(__file__).with_name('match_book.py'), Path(__file__).with_name('build_book.py'))}
+    sources = digest_files((*paths, args.matches / 'manifest.json', args.teacher, args.referee))
+    sources.update(code_fingerprint(__file__))
     sources.update(option_files(dict(option.split('=', 1) for option in args.option)))
     manifest = dict(schema_version=VERSION, sources=sources, nodes=args.nodes, compare_nodes=args.compare_nodes,
                     compare_depth=args.compare_depth,
@@ -223,7 +203,7 @@ def run(args):
 
     def game_job(game):
         with Referee([str(args.referee.resolve())]) as referee:
-            requests = replay(game, referee, match_manifest['openings_sha256'])
+            requests = candidate_positions(game, referee, match_manifest['openings_sha256'])
             records = []
             with Teacher(args.teacher, args.option) as teacher:
                 teacher.send('usinewgame')
@@ -251,7 +231,7 @@ def run(args):
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         results = list(pool.map(game_job, losses))
-    if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+    if changed_sources(sources):
         raise RuntimeError('Analysis sources changed during execution')
     selected, seen = [], set()
     for game in results:

@@ -12,37 +12,24 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
-from shidare_tools.files import digest_file
+from shidare_tools.files import changed_sources, code_fingerprint, digest_files
 from shidare_tools.engines import Referee, Teacher
-from nnue_data import features
+from shidare_tools.teacher_data import position_key, read_rows
 
 
 def records(paths):
-    for path in paths:
-        with path.open() as stream:
-            for line in stream:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                if (row.get('perspective', 'black') != 'black' or not isinstance(row.get('source_game'), str)
-                        or not row['source_game'].strip()):
-                    raise ValueError('Expected Black-perspective labels and source_game')
-                row['score_cp'] = float(row['score_cp'])
-                if not math.isfinite(row['score_cp']) or abs(row['score_cp']) >= 29000:
-                    raise ValueError('Expected a nondecisive CP label')
-                _, key = features(row['sfen'], with_key=True, mirror_key=True)
-                yield row, key
+    for row in read_rows(paths):
+        yield row, position_key(row['sfen'])
 
 
 def run(args):
     if args.output.exists():
         raise ValueError('Score report exists; choose a new output')
-    paths = (*args.data, *args.exclude, args.engine, args.referee, Path(__file__),
-             Path(__file__).with_name('nnue_data.py'), Path(__file__).with_name('generate_teacher.py'),
-             Path(__file__).with_name('match_book.py'), Path(__file__).with_name('build_book.py'))
+    paths = (*args.data, *args.exclude, args.engine, args.referee)
     if args.eval_file:
         paths += (args.eval_file,)
-    sources = {str(path.resolve()): digest_file(path) for path in paths}
+    sources = digest_files(paths)
+    sources.update(code_fingerprint(__file__))
     options = ['EvalFile=' + str(args.eval_file.resolve())] if args.eval_file else []
     totals = defaultdict(lambda: [0, 0., 0., 0., 0, 0, 0., 0.])
     skipped = defaultdict(int)
@@ -91,7 +78,7 @@ def run(args):
                           sigmoid_mse=t[3] / t[0], sign_accuracy=t[5] / t[4] if t[4] else None,
                           mean_error_cp=t[6] / t[0], mean_side_to_move_error_cp=t[7] / t[0])
                for name, t in totals.items()}
-    if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+    if changed_sources(sources):
         raise RuntimeError('Scoring inputs changed')
     report = dict(schema_version=1, engine=engine.identity, options=options, sources=sources,
                   excluded_files=[str(p.resolve()) for p in args.exclude], skipped=dict(skipped), metrics=metrics,

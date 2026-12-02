@@ -4,13 +4,12 @@
 --games is the number of games PER SHARD. --output is a directory. Each shard
 has a distinct seed/source_game namespace and is frozen with its model hashes.
 """
-import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
 
-from shidare_tools.files import digest_file, frozen_manifest, option_files
+from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, frozen_manifest,
+                                 option_files, output_lock, write_json)
 from shidare_tools.cli import positive
 from generate_teacher import argument_parser, generate
 
@@ -22,25 +21,11 @@ def run(args):
         raise ValueError('Shard and worker counts must be positive')
     args.output.mkdir(parents=True, exist_ok=True)
     # A second invocation must not race a producer writing the same shard.
-    with (args.output / '.lock').open('a') as lock:
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                if lock.tell() == 0:
-                    lock.write('0'); lock.flush()
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise RuntimeError('Another generator is using this output directory') from None
+    with output_lock(args.output / '.lock'):
         options = dict(option.split('=', 1) for option in args.option)
         files = option_files(options)
-        sources = {str(path.resolve()): digest_file(path) for path in (
-            args.engine, args.referee, Path(__file__), Path(__file__).with_name('generate_teacher.py'),
-            Path(__file__).with_name('match_search.py'), Path(__file__).with_name('match_book.py'),
-            Path(__file__).with_name('build_book.py'))}
+        sources = digest_files((args.engine, args.referee))
+        sources.update(code_fingerprint(__file__))
         sources.update(files)
         settings = {k: v for k, v in vars(args).items() if k not in ('workers', 'output', 'force')}
         settings = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in settings.items()}
@@ -48,30 +33,26 @@ def run(args):
         frozen_manifest(args.output / 'manifest.json', manifest)
 
         def shard(index):
-            settings = vars(args).copy()
-            settings.update(output=args.output / f'shard-{index:06d}.jsonl', seed=args.seed + index)
-            child = argparse.Namespace(**settings)
-            report_path = child.output.with_suffix('.jsonl.json')
-            if child.output.exists() and report_path.exists():
+            child = {k: v for k, v in vars(args).items() if k not in ('shards', 'workers')}
+            child.update(output=args.output / f'shard-{index:06d}.jsonl', seed=args.seed + index)
+            report_path = child['output'].with_suffix('.jsonl.json')
+            if child['output'].exists() and report_path.exists():
                 report = json.loads(report_path.read_text())
-                if (digest_file(child.output) != report['data_sha256'] or report['seed'] != child.seed
+                if (digest_file(child['output']) != report['data_sha256'] or report['seed'] != child['seed']
                         or report['engine_sha256'] != sources[str(args.engine.resolve())]):
-                    raise ValueError(f'Cached shard mismatch: {child.output}')
+                    raise ValueError(f'Cached shard mismatch: {child["output"]}')
                 return report
-            if child.output.exists():
-                # Recover the data/manifest rename gap by regenerating only this shard.
-                child.force = True
-            return generate(child)
+            # A shard file without its report is the data/report rename gap: regenerate only this shard.
+            child['force'] = child['output'].exists()
+            return generate(**child)
 
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             reports = list(pool.map(shard, range(args.shards)))
-        if any(digest_file(Path(path)) != digest for path, digest in sources.items()):
+        if changed_sources(sources):
             raise RuntimeError('Teacher binary/model or generator changed during generation')
         result = dict(shards=args.shards, positions=sum(r['positions'] for r in reports),
                       source_manifest=manifest, data_sha256=[r['data_sha256'] for r in reports])
-        temporary = args.output / 'summary.json.tmp'
-        temporary.write_text(json.dumps(result, indent=2) + '\n')
-        temporary.replace(args.output / 'summary.json')
+        write_json(args.output / 'summary.json', result)
         print(json.dumps({k: result[k] for k in ('shards', 'positions')}), flush=True)
         return result
 
