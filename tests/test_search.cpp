@@ -219,10 +219,16 @@ int run_search_tests() {
             if (exact == reports.end()) continue;
             if (info.score_bound == ScoreBound::Lower) {
                 lower = true;
-                CHECK(info.score_cp <= exact->score_cp);
+                CHECK_MSG(info.score_cp <= exact->score_cp,
+                          "t=" + std::to_string(threads) + " d=" + std::to_string(info.depth) +
+                              " lower=" + std::to_string(info.score_cp) +
+                              " exact=" + std::to_string(exact->score_cp));
             } else {
                 upper = true;
-                CHECK(info.score_cp >= exact->score_cp);
+                CHECK_MSG(info.score_cp >= exact->score_cp,
+                          "t=" + std::to_string(threads) + " d=" + std::to_string(info.depth) +
+                              " upper=" + std::to_string(info.score_cp) +
+                              " exact=" + std::to_string(exact->score_cp));
             }
         }
         CHECK(lower && upper);
@@ -230,7 +236,9 @@ int run_search_tests() {
         SearchOptions full_window = options;
         full_window.aspiration_window_cp = 0;
         const auto reference = search.find_best_move(root, full_window, stop, [](const SearchInfo&) {});
-        CHECK(reference.score_cp == result.score_cp);
+        CHECK_MSG(reference.score_cp == result.score_cp,
+                  "t=" + std::to_string(threads) + " ref=" + std::to_string(reference.score_cp) +
+                      " res=" + std::to_string(result.score_cp));
 
         // 境界値の通知直後に止めても、未完了の反復を確定結果にしない。
         CHECK(Search::set_hash_size_mb(1));
@@ -350,6 +358,22 @@ int run_search_tests() {
         });
         CHECK(limited_mate.has_best_move);
         CHECK(limited_mate.completed_depth <= 1);
+    }
+
+    // Classic head-gold (Atamakin) drop mate in 1 inside quiescence::mate_in_one():
+    // White playing 8i8h allows Black G*5b (defended by Black Pawn on 5c).
+    {
+        Position drop_mate;
+        CHECK(drop_mate.set_sfen("3lkl3/3p1p3/4P4/9/9/9/9/9/1g2K4 w G 1"));
+        Search s;
+        SearchOptions opts;
+        opts.max_depth = 1;
+        opts.restrict_searchmoves = true;
+        opts.searchmoves = {"8i8h"};
+        std::atomic_bool stop_flag{false};
+        const auto res = s.find_best_move(drop_mate, opts, stop_flag, [](const SearchInfo&) {});
+        CHECK(res.has_best_move && drop_mate.move_to_usi(res.best_move) == "8i8h");
+        CHECK(Search::mate_distance(res.score_cp) == -2);
     }
     return test_support::failure_count();
 }

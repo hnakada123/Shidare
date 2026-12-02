@@ -13,6 +13,15 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
+既定のビルドは `-DSHIDARE_ARCH=portable` です。AVX2 対応 CPU で NNUE 推論を高速化する場合は、別ディレクトリで `-DSHIDARE_ARCH=avx2`（または実行マシン専用最適化の `native`）を指定できます。
+
+```sh
+cmake -S . -B build-avx2 -DCMAKE_BUILD_TYPE=Release \
+  -DSHIDARE_ARCH=avx2 -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
+cmake --build build-avx2 --parallel 4
+ctest --test-dir build-avx2 --output-on-failure
+```
+
 実行ファイルは `build/shidare`、合法手・終局の検証器は `build/shidare_match_referee` です。Python 3 があると Python の検証も CTest に登録されます。NumPy がない場合は NNUE 学習テストの該当項目がスキップされ、NumPy/SciPy がない場合は HCE 調整テストが登録されません。学習まで検証する環境は次の手順で用意できます。
 
 ```sh
@@ -66,7 +75,7 @@ isready
 
 両方を指定した場合、通常の評価には NNUE が使われます。HCE に戻すには `setoption name EvalFile value <empty>`、HCE の重みも既定に戻すには `setoption name EvalWeights value <empty>` を送ります。読み込み成功時は置換表と探索の学習状態をリセットします。`load failed` が出た場合は以前の設定が保持されるため、対局前に応答を確認してください。比較対局ツールはこの読み込み失敗をエラーにします。
 
-NNUE は玉位置を条件とする量子化ネットワークで、学習時に32・64・128・256・512ユニットを選べます。盤上の駒・持駒を両者の視点で特徴化し、探索中は差分更新、玉移動時は対応する視点を再計算します。ファイル形式は **Shidare 独自の `SHIDNN01`** です。従来の32ユニットは形式バージョン1、それより広いモデルはバージョン2で保存し、両方を読み込めます。既存のやねうら王などのモデルを、そのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
+NNUE は玉位置を条件とする量子化ネットワークで、従来の単層モデル（バージョン 1/2、32〜512 ユニット）に加え、多層アーキテクチャ **バージョン 3（`HalfKA_hm` + Pairwise CReLU + 8 位相バケット + PSQT、`l1_half` 最大 1024）** および **バージョン 4（SCReLU / 可変 `l2` 対応）** をサポートします。探索中は遅延差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD 非ゼロ探索（NNZ）による高速推論を行います。ファイル形式は **Shidare 独自の `SHIDNN01`** で、v1/v2/v3/v4 のすべてを読み込めます。他エンジン向けの評価関数モデルをそのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
 
 ## 教師データから候補を作る
 
@@ -126,7 +135,35 @@ python tools/train_nnue.py \
   --seed 2026 --output build/strength/candidate256.nnue
 ```
 
-データ準備ではSQLiteを使って重複局面を除き、対局IDのハッシュで学習・検証を分離します。手数や持駒の表記順だけが違う局面、および左右反転した局面も同一と扱い、学習時の反転で検証局面が混入するのを防ぎます。準備済みディレクトリの学習はメモリマップとブロック単位のシャッフルを使い、全局面の特徴量や並べ替え添字を一括保持しません。分割は準備時に固定されるため、学習側の `--validation-fraction` は準備済みデータには適用しません。モデル・最適化状態のメモリはネットワーク幅に比例します。学習はCPU/NumPyで行い、GPU学習はまだありません。従来のJSONL直接入力は小規模な確認用として使えます。
+データ準備ではSQLiteを使って重複局面を除き、対局IDのハッシュで学習・検証を分離します。手数や持駒の表記順だけが違う局面、および左右反転した局面も同一と扱い、学習時の反転で検証局面が混入するのを防ぎます。準備済みディレクトリの学習はメモリマップとブロック単位のシャッフルを使い、全局面の特徴量や並べ替え添字を一括保持しません。分割は準備時に固定されるため、学習側の `--validation-fraction` は準備済みデータには適用しません。`tools/train_nnue.py` は CPU/NumPy 向けの v1/v2 学習ツールです。
+
+### ネイティブ自己対局と PyTorch GPU 学習（NNUE v3/v4）
+
+大規模な NNUE v3/v4 モデルの生成・学習には、C++ ネイティブ高速データ生成器 `shidare_datagen`（バイナリ `.sdata` 形式）および PyTorch CUDA 学習スクリプト `tools/train_nnue_gpu.py`（C++ 共有ライブラリ `libshidare_sdata.so` 連携・仮想ファクタライザ・SWA 対応）を使用できます。
+
+```sh
+# 1. PyTorch CUDA 学習用仮想環境をセットアップ（build/gpu-venv）
+bash tools/setup_gpu_venv.sh
+
+# 2. Shidare 自身によるマルチスレッド自己対局データの生成（.sdata）
+./build-avx2/shidare_datagen \
+  --output build/strength/selfplay.sdata \
+  --eval-file /absolute/path/to/model.nnue \
+  --positions 2000000 --threads 8 --nodes 8000 --depth 16 \
+  --min-random-plies 2 --max-random-plies 5 --min-record-ply 14 \
+  --random-move-prob 0.16 --opening-eval-limit 500 --record-prob 0.70
+
+# 3. GPU での NNUE v3/v4 学習（SHIDNN01 v3/v4 出力）
+build/gpu-venv/bin/python tools/train_nnue_gpu.py \
+  --data build/strength/selfplay.sdata \
+  --output build/strength/shidare_v3_512.nnue \
+  --l1-half 512 --l2 32 --activation pairwise --no-kzone \
+  --epochs 5 --warmup-epochs 0 --batch-size 16384 \
+  --lr 2.5e-3 --spec-lr 1.5e-3 --spec-eps 8e-7 --spec-wd 0.025 \
+  --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce --swa-epochs 4
+```
+
+`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。また `train_nnue_gpu.py` は `--resume` によるファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。
 
 教師には情報出力の間隔を0に設定し、短い探索でも評価値を採取します。初期化失敗や定跡使用を検出した場合は停止します。各分割の生成中はその分割の局面をメモリに保持するため、`--games` を小さくして `--shards` を増やすことでメモリを抑えられます。局面数やネットワーク幅の増加だけでは棋力向上を保証しません。
 
@@ -220,11 +257,11 @@ python tools/generate_openings.py \
 
 これは教師が選ぶ戦型に偏りがある局面集で、戦型間の独立性や外部レーティングを保証するものではありません。選択には同じ深さの全候補が揃った確定評価だけを使い、詰み・終局・重複局面を除きます。最終判定には別の戦型・持ち時間でも確認してください。
 
-合法手生成は、やねうら王の診断コマンド `moves` と独立に照合できます。教師JSONLを `--data` に渡し、不一致があれば両者だけに存在する手を保存します。千日手や入玉などの終局判定を独立検証するツールではありません。
+合法手生成は、外部 USI エンジンの診断コマンド `moves` と独立に照合できます。教師JSONLを `--data` に渡し、不一致があれば両者だけに存在する手を保存します。千日手や入玉などの終局判定を独立検証するツールではありません。
 
 ```sh
 python tools/compare_legal_moves.py \
-  --engine /absolute/path/to/yaneuraou --option EvalDir=/absolute/path/to/eval \
+  --engine /absolute/path/to/usi-engine --option EvalDir=/absolute/path/to/eval \
   --referee build/shidare_match_referee \
   --data build/strength/teacher-run1/shard-*.jsonl \
   --output build/strength/legal-move-audit.json

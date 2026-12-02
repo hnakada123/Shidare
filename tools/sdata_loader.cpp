@@ -1,0 +1,177 @@
+#include "sdata.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <random>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+struct MappedFile {
+    int fd = -1;
+    const shogi::SdataRecord* data = nullptr;
+    std::size_t byte_size = 0;
+    std::uint64_t count = 0;
+};
+
+struct SdataReader {
+    std::vector<MappedFile> files;
+    // Packed (file_idx << 40) | record_idx
+    std::vector<std::uint64_t> refs;
+    std::size_t cursor = 0;
+    std::mt19937_64 rng;
+
+    ~SdataReader() {
+        for (auto& f : files) {
+            if (f.data && f.byte_size > 0) munmap(const_cast<shogi::SdataRecord*>(f.data), f.byte_size);
+            if (f.fd >= 0) close(f.fd);
+        }
+    }
+};
+
+}  // namespace
+
+extern "C" {
+
+void* sdata_open(const char** paths, int num_paths, int is_val, int val_percent, std::uint64_t seed) {
+    auto* reader = new SdataReader();
+    reader->rng.seed(seed);
+    std::uint64_t total_est = 0;
+    for (int i = 0; i < num_paths; ++i) {
+        if (!paths[i]) continue;
+        const int fd = open(paths[i], O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(shogi::SdataRecord))) {
+            close(fd);
+            continue;
+        }
+        const std::size_t byte_size = static_cast<std::size_t>(st.st_size);
+        void* ptr = mmap(nullptr, byte_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (ptr == MAP_FAILED) {
+            close(fd);
+            continue;
+        }
+        madvise(ptr, byte_size, MADV_WILLNEED);
+        MappedFile mf;
+        mf.fd = fd;
+        mf.data = reinterpret_cast<const shogi::SdataRecord*>(ptr);
+        mf.byte_size = byte_size;
+        mf.count = byte_size / sizeof(shogi::SdataRecord);
+        total_est += mf.count;
+        reader->files.push_back(mf);
+    }
+
+    reader->refs.reserve(static_cast<std::size_t>(
+        is_val ? (total_est * static_cast<std::uint64_t>(std::max(1, val_percent)) / 100 + 1024)
+               : (total_est * static_cast<std::uint64_t>(100 - std::clamp(val_percent, 0, 99)) / 100 + 1024)));
+
+    const std::uint64_t vp = static_cast<std::uint64_t>(std::clamp(val_percent, 0, 100));
+    for (std::size_t fi = 0; fi < reader->files.size(); ++fi) {
+        const auto& mf = reader->files[fi];
+        const std::uint64_t fbits = static_cast<std::uint64_t>(fi) << 40;
+        for (std::uint64_t ri = 0; ri < mf.count; ++ri) {
+            const std::uint64_t gid = mf.data[ri].game_id;
+            const bool rec_is_val = (vp > 0) && ((gid % 100ULL) < vp);
+            if ((is_val != 0) == rec_is_val) {
+                reader->refs.push_back(fbits | ri);
+            }
+        }
+    }
+    reader->cursor = 0;
+    return reader;
+}
+
+void sdata_close(void* handle) {
+    delete static_cast<SdataReader*>(handle);
+}
+
+std::uint64_t sdata_count(void* handle) {
+    auto* reader = static_cast<SdataReader*>(handle);
+    return reader ? static_cast<std::uint64_t>(reader->refs.size()) : 0ULL;
+}
+
+void sdata_reset(void* handle) {
+    auto* reader = static_cast<SdataReader*>(handle);
+    if (reader) reader->cursor = 0;
+}
+
+void sdata_shuffle(void* handle, std::uint64_t seed) {
+    auto* reader = static_cast<SdataReader*>(handle);
+    if (!reader) return;
+    reader->rng.seed(seed);
+    std::shuffle(reader->refs.begin(), reader->refs.end(), reader->rng);
+    reader->cursor = 0;
+}
+
+int sdata_next_batch(void* handle,
+                     int batch_size,
+                     int mirror_prob_pct,
+                     int include_factorizer,
+                     std::int32_t* stm_indices,
+                     std::int64_t* stm_offsets,
+                     std::int32_t* nstm_indices,
+                     std::int64_t* nstm_offsets,
+                     std::int32_t max_indices,
+                     std::int32_t* out_stm_len,
+                     std::int32_t* out_nstm_len,
+                     std::int64_t* buckets,
+                     float* scores,
+                     float* wdls) {
+    auto* reader = static_cast<SdataReader*>(handle);
+    if (!reader || reader->cursor >= reader->refs.size() || batch_size <= 0) {
+        if (out_stm_len) *out_stm_len = 0;
+        if (out_nstm_len) *out_nstm_len = 0;
+        return 0;
+    }
+
+    const std::size_t remaining = reader->refs.size() - reader->cursor;
+    const int n = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(batch_size), remaining));
+    std::int32_t stm_pos = 0;
+    std::int32_t nstm_pos = 0;
+    std::int32_t tmp_buf[256];
+    const bool inc_fact = (include_factorizer != 0);
+
+    for (int i = 0; i < n; ++i) {
+        const std::uint64_t ref = reader->refs[reader->cursor++];
+        const std::size_t fi = static_cast<std::size_t>(ref >> 40);
+        const std::uint64_t ri = ref & ((1ULL << 40) - 1ULL);
+        const shogi::SdataRecord& rec = reader->files[fi].data[ri];
+
+        const bool mirror = (mirror_prob_pct > 0) &&
+                            (static_cast<int>(reader->rng() % 100ULL) < mirror_prob_pct);
+        const shogi::Color stm = rec.stm == 0 ? shogi::Color::Black : shogi::Color::White;
+        const shogi::Color nstm = shogi::opposite(stm);
+
+        stm_offsets[i] = stm_pos;
+        int cnt = 0;
+        shogi::decode_sdata_perspective(rec, stm, mirror, inc_fact, tmp_buf, cnt);
+        if (stm_pos + cnt <= max_indices) {
+            std::memcpy(stm_indices + stm_pos, tmp_buf, static_cast<std::size_t>(cnt) * sizeof(std::int32_t));
+            stm_pos += cnt;
+        }
+
+        nstm_offsets[i] = nstm_pos;
+        cnt = 0;
+        shogi::decode_sdata_perspective(rec, nstm, mirror, inc_fact, tmp_buf, cnt);
+        if (nstm_pos + cnt <= max_indices) {
+            std::memcpy(nstm_indices + nstm_pos, tmp_buf, static_cast<std::size_t>(cnt) * sizeof(std::int32_t));
+            nstm_pos += cnt;
+        }
+
+        buckets[i] = static_cast<std::int64_t>(shogi::sdata_v3_bucket(rec));
+        scores[i] = static_cast<float>(rec.score_cp);
+        wdls[i] = rec.wdl == 2 ? 1.0f : (rec.wdl == 1 ? 0.5f : 0.0f);
+    }
+
+    if (out_stm_len) *out_stm_len = stm_pos;
+    if (out_nstm_len) *out_nstm_len = nstm_pos;
+    return n;
+}
+
+}  // extern "C"

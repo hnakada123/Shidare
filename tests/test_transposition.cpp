@@ -22,6 +22,29 @@ int run_transposition_tests() {
     CHECK(!table.probe_move(b.position_key() ^ 1).is_valid());
     CHECK(table.resize_mb(1));
     CHECK(!table.probe_move(b.position_key()).is_valid());
+    // Static eval round-trip (2-cp resolution) and preservation when storing kTtNoEval.
+    {
+        shogi::TTEntry e;
+        e.key = 0x123456789ABCDEF0ULL;
+        e.depth = 6;
+        e.score = 420;
+        e.static_eval = -1234;
+        e.bound = shogi::BoundType::Lower;
+        e.generation = 1;
+        e.best_move = move;
+        e.tt_pv = true;
+        table.store(e);
+        shogi::TTEntry out;
+        CHECK(table.probe(e.key, out));
+        CHECK(out.static_eval == -1234 && out.tt_pv);
+        shogi::TTEntry update = e;
+        update.depth = 7;
+        update.static_eval = shogi::kTtNoEval;
+        update.tt_pv = false;
+        table.store(update);
+        CHECK(table.probe(e.key, out));
+        CHECK(out.depth == 7 && out.static_eval == -1234 && out.tt_pv);
+    }
     std::atomic_bool start{false};
     std::atomic_int mismatches{0};
     std::atomic_int hits{0};

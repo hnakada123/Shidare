@@ -1312,17 +1312,24 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
             0, remaining + safe_byoyomi - network_delay2_ms_);
         const auto minimum_time = std::max<std::int64_t>(
             0, minimum_thinking_time_ms_ - network_delay_ms_ - network_delay2_ms_);
+        const bool byoyomi_only = (remaining == 0 && safe_byoyomi > 0);
         options.time_limit_ms = static_cast<int>(std::clamp<std::int64_t>(
             std::min(std::max(soft_target, minimum_time), hard_cap),
             1, std::numeric_limits<int>::max()));
-        options.adaptive_time = true;
+        options.adaptive_time = !byoyomi_only;
+        options.byoyomi_only = byoyomi_only;
         // A hard deadline remains independent of the adaptive soft allocation.
         // Keep a clock safety margin even when the GUI specifies no delay.
-        const auto reserve = std::min<std::int64_t>(20, hard_cap / 20);
+        const auto reserve = byoyomi_only
+            ? std::min<std::int64_t>(40, hard_cap / 20)
+            : std::min<std::int64_t>(20, hard_cap / 20);
         options.hard_time_limit_ms = static_cast<int>(std::clamp<std::int64_t>(
             std::min(std::max<std::int64_t>(options.time_limit_ms * 3LL,
                                           options.time_limit_ms + 50LL), hard_cap - reserve),
             1, std::numeric_limits<int>::max()));
+        if (byoyomi_only) {
+            options.time_limit_ms = options.hard_time_limit_ms;
+        }
     }
 
     options.apply_strength_limit();

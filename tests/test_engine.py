@@ -348,9 +348,9 @@ class EngineTests(unittest.TestCase):
             lines = self.engine.until('bestmove ')
             counts = [int(re.search(r' nodes (\d+)', line).group(1))
                       for line in lines if line.startswith('info depth ')]
-            # 30 fallback evaluations plus 30 depth-1 leaves. Every worker's
-            # partial batch and the coordinator's fallback work must be counted.
-            self.assertEqual(counts, [60] * 30)
+            # 30 depth-1 leaves (fewer than a 64-node worker batch). Every worker's
+            # partial batch must still be flushed and included in the reported total.
+            self.assertEqual(counts, [30] * 30)
 
     def assert_no_result(self, timeout=0.1):
         deadline = time.monotonic() + timeout
@@ -672,6 +672,15 @@ class EngineTests(unittest.TestCase):
         lines = self.engine.until('bestmove ')
         debug = next(line for line in lines if 'debug search time_limit_ms ' in line)
         self.assertLessEqual(int(re.search(r' hard_time_limit_ms (\d+)', debug)[1]), 10)
+
+    def test_byoyomi_only_uses_full_allocation(self):
+        self.engine.send('position startpos')
+        start = time.monotonic()
+        self.engine.send('go btime 0 wtime 0 byoyomi 300')
+        self.engine.until('bestmove ', timeout=3)
+        elapsed_ms = (time.monotonic() - start) * 1000
+        self.assertGreaterEqual(elapsed_ms, 200)
+        self.assertLessEqual(elapsed_ms, 450)
 
     def test_ponder_clock_starts_at_ponderhit(self):
         self.engine.send('position startpos\ngo ponder movetime 100')

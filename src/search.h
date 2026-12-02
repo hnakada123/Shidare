@@ -17,6 +17,7 @@
 #include "parallel.h"
 #include "evaluation.h"
 #include "nnue.h"
+#include "transposition.h"
 
 namespace shogi {
 
@@ -29,6 +30,7 @@ struct SearchOptions {
     int time_limit_ms = 0;  // soft allocation (movetime uses this as a hard limit)
     int hard_time_limit_ms = 0;
     bool adaptive_time = false;
+    bool byoyomi_only = false;
     // Zero until ponderhit; monotonic-clock nanoseconds afterwards.
     std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time;
     bool infinite = false;
@@ -123,6 +125,7 @@ class Search {
 public:
     static std::size_t hash_size_mb();
     static bool set_hash_size_mb(std::size_t hash_size_mb);
+    bool set_private_hash_mb(std::size_t hash_size_mb);
     static std::optional<int> mate_distance(int score);
     void clear_learning();
     QsearchResult qsearch_leaf(const Position& root, const SearchOptions& options,
@@ -164,6 +167,7 @@ private:
         Move move;
         int score = 0;
         int see = 0;
+        int history = 0;
     };
 
     std::atomic_bool* stop_ = nullptr;
@@ -185,28 +189,53 @@ private:
     int current_ply_ = 0;
     int next_line_ms_ = 0;
     std::array<Move, kMaxDepth + 1> current_path_{};
+    std::array<bool, kMaxDepth + 1> current_quiet_{};
+    std::array<std::uint64_t, kMaxDepth + 1> pawn_keys_{};
     std::shared_ptr<Progress> progress_;
     std::unique_ptr<ParallelTeam> team_;
     std::vector<std::unique_ptr<Search>> workers_;
+    std::unique_ptr<SharedTranspositionTable> own_tt_;
+    SharedTranspositionTable& active_tt() const;
     const std::atomic_size_t* mate_cutoff_ = nullptr;
     std::size_t mate_index_ = 0;
     std::uint64_t mate_probe_node_limit_ = 0;
     int mate_probe_time_limit_ms_ = 0;
     std::array<std::array<Move, 2>, kMaxDepth> killer_moves_{};
     std::array<std::array<std::array<int, kSquareCount>, kHistoryFromBuckets>, 2> history_{};
+    std::array<std::array<std::array<std::int16_t, kSquareCount>, 15>, 2> piece_to_history_{};
+    static constexpr std::size_t kPawnHistBuckets = 64;
+    std::vector<std::int16_t> pawn_history_;
 
     class MovePicker;
     std::array<std::vector<Move>, kMaxDepth + 1> move_buffers_;
     std::array<std::vector<Move>, kMaxDepth + 1> check_buffers_;
+    std::vector<Move> mate3_checks_;
+    std::vector<Move> mate3_evasions_;
+    std::vector<Move> mate3_reply_checks_;
     std::array<std::vector<OrderedMove>, kMaxDepth + 1> bad_capture_buffers_;
     std::array<std::vector<Move>, kMaxDepth + 1> tried_quiet_buffers_;
     std::array<std::vector<std::pair<Move, int>>, kMaxDepth + 1> tried_capture_buffers_;
     std::array<std::vector<OrderedMove>, kMaxDepth + 1> ordered_buffers_;
     std::array<int, kMaxDepth + 1> static_evals_{};
-    std::array<std::int16_t, 32768> continuation_{};
-    std::array<std::int16_t, 32768> followup_{};
+    static constexpr std::size_t kContBuckets = 64;
+    static constexpr std::size_t kContRowStride = 15 * kSquareCount;
+    std::vector<std::int16_t> continuation_;
+    std::vector<std::int16_t> followup_;
+    std::vector<std::int16_t> followup4_;
+    std::array<std::array<std::array<std::array<std::int16_t, kSquareCount>, kHistoryFromBuckets>, 4>, 2> low_ply_history_{};
+    int smp_completed_depth_ = 0;
+    Move smp_best_move_{};
+    int smp_best_score_ = -kInfinity;
+    std::array<std::atomic_int, kMaxDepth + 1>* smp_depth_counts_ = nullptr;
+    std::size_t smp_worker_count_ = 1;
+    static constexpr std::size_t kCorrSize = 16384;
+    static constexpr std::size_t kKingCorrSize = kSquareCount * kSquareCount;
+    std::array<std::array<std::int16_t, kCorrSize>, 2> pawn_corr_{};
+    std::array<std::array<std::array<std::int16_t, kCorrSize>, 2>, 2> non_pawn_corr_{};
+    std::array<std::array<std::int16_t, kCorrSize>, 2> cont_corr_{};
+    std::array<std::array<std::int16_t, kKingCorrSize>, 2> king_corr_{};
     std::array<std::array<std::array<Move, kSquareCount>, 15>, 2> countermoves_{};
-    std::array<std::array<std::array<std::int16_t, 15>, kSquareCount>, 15> capture_history_{};
+    std::array<std::array<std::array<std::array<std::int16_t, 15>, kSquareCount>, 15>, 2> capture_history_{};
     bool repetition_hit_ = false;
     struct EvalCacheEntry {
         std::uint64_t key = 0;
@@ -221,7 +250,8 @@ private:
     bool default_eval_weights_ = true;
     std::shared_ptr<const NnueModel> nnue_model_;
     // Allocate only for NNUE; larger models must not enlarge each HCE worker's stack.
-    std::vector<NnueAccumulator> accumulators_;
+    mutable std::vector<NnueAccumulator> accumulators_;
+    mutable std::unique_ptr<NnueFinnyCache> finny_cache_;
     struct QsearchTrace {
         std::array<std::vector<Move>, kMaxDepth + 1> pv;
         bool horizon_reached = false;
@@ -242,6 +272,7 @@ private:
     int quiescence(Position& position, int ply, int alpha, int beta, int qply = 0);
     bool mate_in_one(Position& position, Move* mating_move = nullptr,
                      std::vector<Move>* checks_buffer = nullptr);
+    int mate_in_three(Position& position, int ply, Move* mating_move = nullptr);
     int evaluate(const Position& position) const;
     int evaluate_at(const Position& position, int ply) const;
     void update_accumulator(const Position& child, const Move& move, int captured, int ply);
@@ -271,16 +302,22 @@ private:
     void record_killer(int ply, const Move& move);
     void record_countermove(Color color, const Move& move, int ply);
     Move countermove_for(Color color, int ply) const;
-    void record_history(Color color, const Move& move, int bonus, int ply);
-    void record_capture_history(const Move& move, int captured, int bonus);
-    int capture_history_score(const Move& move, int captured) const;
-    int continuation_score(const Move& move, int ply) const;
-    std::size_t continuation_index(const Move& move, int ply, int back) const;
+    void record_history(Color color, std::uint64_t pawn_key, const Move& move, int bonus, int ply);
+    void record_capture_history(Color color, const Move& move, int captured, int bonus);
+    int capture_history_score(Color color, const Move& move, int captured) const;
+    int continuation_score(Color color, const Move& move, int ply) const;
+    std::size_t continuation_bucket(Color color, int ply, int back) const;
+    std::size_t continuation_index(Color color, const Move& move, int ply, int back) const;
+    std::size_t cont_corr_index(int ply) const;
+    int eval_correction(const Position& position, int ply) const;
+    void update_correction(const Position& position, int ply, int depth, int diff);
     const std::vector<OrderedMove>& ordered_moves(const Position& position,
         const std::vector<Move>& moves, int ply, const Move& tt_move);
     std::vector<OrderedMove>& fill_scored_moves(const Position& position,
         const std::vector<Move>& moves, int ply, const Move& tt_move);
-    int history_score(Color color, const Move& move) const;
+    std::vector<OrderedMove>& fill_quiescence_moves(const Position& position,
+        const std::vector<Move>& moves, int ply, const Move& tt_move, bool in_check);
+    int history_score(Color color, std::uint64_t pawn_key, const Move& move) const;
     void reset_state(const SearchOptions& options,
                      std::atomic_bool& stop,
                      std::chrono::steady_clock::time_point start_time,
@@ -304,7 +341,9 @@ private:
                   int score,
                   int alpha,
                   int beta,
-                  const Move& best_move);
+                  const Move& best_move,
+                  int static_eval = 32767,
+                  bool tt_pv = false);
 };
 
 }  // namespace shogi

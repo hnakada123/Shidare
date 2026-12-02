@@ -91,6 +91,18 @@ public:
     // whether the current position already appeared earlier in the game/search.
     TerminalStatus search_terminal_status(int search_ply, bool& repeated_in_history) const;
     bool can_declare_win() const;
+    struct FastCheckInfo {
+        int king = -1;
+        bool fallback = false;
+        Bitboard discovered;
+        int discovered_count = 0;
+        std::array<int, 8> discovered_squares{};
+        std::array<Bitboard, 8> discovered_lines{};
+        std::array<Bitboard, 15> direct{};
+    };
+    void prepare_fast_check_info(FastCheckInfo& info) const;
+    bool gives_check_fast(const Move& move, const FastCheckInfo& info) const;
+
     bool gives_check(const Move& move) const;
     int static_exchange_eval(const Move& move) const;
     Position make_null_move() const;
@@ -104,6 +116,8 @@ public:
     int piece_at(int square) const { return board_[square]; }
     std::uint64_t position_key() const { return position_key_; }
     std::uint64_t board_key() const { return board_key_; }
+    std::uint64_t pawn_key() const { return pawn_key_; }
+    std::uint64_t non_pawn_key(Color color) const { return non_pawn_key_[static_cast<int>(color)]; }
     int hand_count(Color color, PieceType type) const;
     bool is_in_check(Color color) const;
     bool side_to_move_in_check() const;
@@ -180,6 +194,8 @@ private:
     int ply_count_ = 0;
     std::uint64_t position_key_ = 0;
     std::uint64_t board_key_ = 0;
+    std::uint64_t pawn_key_ = 0;
+    std::array<std::uint64_t, 2> non_pawn_key_{};
     std::shared_ptr<const HistoryNode> history_;
     const SearchUndo* search_history_ = nullptr;
     std::uint64_t history_seed_ = 0;

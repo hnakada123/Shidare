@@ -1,4 +1,5 @@
 build/
+build-avx2/
 build-shidare/
 
 # CMake and local build outputs

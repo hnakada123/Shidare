@@ -114,6 +114,25 @@ void verify_position(const Position& position) {
                   std::equal(buffer.begin(), buffer.end(), legal.begin(), same_move),
               position.to_sfen());
 
+    // Tactical + Quiet must match an exact partition of legal moves.
+    std::vector<Move> tactical;
+    std::vector<Move> quiet;
+    position.generate_quiescence_moves(tactical);
+    position.generate_quiet_moves(quiet);
+    const bool mover_in_check = position.is_in_check(mover);
+    std::vector<Move> exp_tactical;
+    std::vector<Move> exp_quiet;
+    for (const Move& m : legal) {
+        if (mover_in_check || position.piece_at(m.to) != 0 || m.promote) exp_tactical.push_back(m);
+        else exp_quiet.push_back(m);
+    }
+    CHECK_MSG(tactical.size() == exp_tactical.size() &&
+                  std::equal(tactical.begin(), tactical.end(), exp_tactical.begin(), same_move),
+              position.to_sfen() + " tactical mismatch");
+    CHECK_MSG(quiet.size() == exp_quiet.size() &&
+                  std::equal(quiet.begin(), quiet.end(), exp_quiet.begin(), same_move),
+              position.to_sfen() + " quiet mismatch");
+
     // Single-candidate validation must agree with the complete generated list,
     // including malformed encodings and alterations that may remain legal.
     std::uint64_t candidate_seed = position.position_key();
@@ -149,6 +168,8 @@ void verify_position(const Position& position) {
 
     // 合法手を指した後で自玉が取られないこと、make/unmake が局面を完全に戻すこと
     std::vector<Move> reference_checks;
+    Position::FastCheckInfo fast_check_info;
+    position.prepare_fast_check_info(fast_check_info);
     const std::string before = position.to_sfen();
     for (const Move& move : legal) {
         CHECK_MSG(position.is_legal_move(move), describe(position, move));
@@ -160,6 +181,7 @@ void verify_position(const Position& position) {
         CHECK_MSG(work.side_to_move() == enemy, describe(position, move));
         const bool gives_check = reference_in_check(work, enemy);
         CHECK_MSG(position.gives_check(move) == gives_check, describe(position, move));
+        CHECK_MSG(position.gives_check_fast(move, fast_check_info) == gives_check, describe(position, move));
         if (gives_check) reference_checks.push_back(move);
         // do_move と同じ局面になること
         Position copied = position;
@@ -630,9 +652,83 @@ void test_perpetual_search_history() {
     }
 }
 
+void test_magic_bitboards_and_incremental_keys() {
+    auto ref_ray = [](int from, int dr, int dc, const Bitboard& occ) {
+        Bitboard out;
+        int r = square_row(from) + dr;
+        int c = square_col(from) + dc;
+        while (is_on_board(r, c)) {
+            const int sq = make_square(r, c);
+            out.set(sq);
+            if (occ.test(sq)) break;
+            r += dr;
+            c += dc;
+        }
+        return out;
+    };
+
+    Position pos;
+    std::mt19937_64 rng(20261201ULL);
+    for (int trial = 0; trial < 256; ++trial) {
+        // Test empty, full, dense, and sparse random occupancies across all 81 squares.
+        Bitboard occ;
+        if (trial == 0) {
+            occ = Bitboard{};
+        } else if (trial == 1) {
+            occ = Bitboard(~0ULL, ~0ULL);
+        } else {
+            std::uint64_t lo = rng();
+            std::uint64_t hi = rng();
+            if (trial % 3 == 0) {
+                lo &= rng();
+                hi &= rng();
+            }
+            occ = Bitboard(lo, hi);
+        }
+        for (int sq = 0; sq < kSquareCount; ++sq) {
+            const Bitboard ref_rook = ref_ray(sq, -1, 0, occ) | ref_ray(sq, 1, 0, occ) |
+                                      ref_ray(sq, 0, -1, occ) | ref_ray(sq, 0, 1, occ);
+            const Bitboard ref_bishop = ref_ray(sq, -1, -1, occ) | ref_ray(sq, -1, 1, occ) |
+                                        ref_ray(sq, 1, -1, occ) | ref_ray(sq, 1, 1, occ);
+            const Bitboard ref_b_lance = ref_ray(sq, -1, 0, occ);
+            const Bitboard ref_w_lance = ref_ray(sq, 1, 0, occ);
+            CHECK(pos.attacks_from(sq, PieceType::Rook, Color::Black, occ) == ref_rook);
+            CHECK(pos.attacks_from(sq, PieceType::Bishop, Color::Black, occ) == ref_bishop);
+            CHECK(pos.attacks_from(sq, PieceType::Lance, Color::Black, occ) == ref_b_lance);
+            CHECK(pos.attacks_from(sq, PieceType::Lance, Color::White, occ) == ref_w_lance);
+        }
+    }
+
+    // Verify pawn_key() and non_pawn_key() stay identical to fresh set_sfen across make/unmake.
+    Position game;
+    game.set_startpos();
+    std::mt19937 move_rng(9999);
+    for (int ply = 0; ply < 80; ++ply) {
+        const auto moves = game.generate_legal_moves();
+        if (moves.empty()) break;
+        const Move mv = moves[move_rng() % moves.size()];
+        const auto pk_before = game.pawn_key();
+        const auto nb_before = game.non_pawn_key(Color::Black);
+        const auto nw_before = game.non_pawn_key(Color::White);
+        SearchUndo undo;
+        game.make_search_move(mv, undo);
+        Position fresh;
+        CHECK(fresh.set_sfen(game.to_sfen()));
+        CHECK(game.pawn_key() == fresh.pawn_key());
+        CHECK(game.non_pawn_key(Color::Black) == fresh.non_pawn_key(Color::Black));
+        CHECK(game.non_pawn_key(Color::White) == fresh.non_pawn_key(Color::White));
+        game.unmake_search_move(mv, undo);
+        CHECK(game.pawn_key() == pk_before);
+        CHECK(game.non_pawn_key(Color::Black) == nb_before);
+        CHECK(game.non_pawn_key(Color::White) == nw_before);
+        game.do_move(mv);
+    }
+}
+
 }  // namespace
 
 int run_position_tests() {
+    test_magic_bitboards_and_incremental_keys();
     test_single_move_validation();
     test_static_exchange();
     test_exchange_playouts();

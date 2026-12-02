@@ -70,6 +70,13 @@ std::vector<std::string> split_tokens(const std::string& text) {
     return tokens;
 }
 
+struct DiagMagic {
+    std::uint64_t mask_lo = 0;
+    std::uint8_t shift_lo = 0;
+    std::uint8_t hi_shift = 0;
+    std::uint64_t hi_mask = 0;
+};
+
 struct Tables {
     Bitboard all_squares;
     std::array<Bitboard, kSquareCount> square_bb{};
@@ -84,6 +91,14 @@ struct Tables {
     std::array<std::array<Bitboard, kSquareCount>, 2> lance_lines{};
     // 行き所のない駒を除いた打てる升（色・駒種別）
     std::array<std::array<Bitboard, kHandPieceKinds>, 2> drop_masks{};
+    std::array<Bitboard, 2> promo_zone{};
+    // 1D Magic Bitboard tables (O(1) branchless sliding attacks; avoids slow Zen+ PEXT).
+    std::array<DiagMagic, kSquareCount> diag1_magic{};
+    std::array<DiagMagic, kSquareCount> diag2_magic{};
+    std::array<std::array<Bitboard, 128>, kSquareCount> rank_attacks{};
+    std::array<std::array<Bitboard, 128>, kSquareCount> file_attacks{};
+    std::array<std::array<Bitboard, 128>, kSquareCount> diag1_attacks{};
+    std::array<std::array<Bitboard, 128>, kSquareCount> diag2_attacks{};
 };
 
 constexpr int kMaxHandCount = 18;
@@ -118,8 +133,9 @@ void add_step_attack(Tables& tables,
     tables.step_to[color_index(color)][type_index(type)][to].set(square);
 }
 
-Tables build_tables() {
-    Tables tables;
+std::unique_ptr<Tables> build_tables() {
+    auto ptr = std::make_unique<Tables>();
+    Tables& tables = *ptr;
 
     for (int square = 0; square < kSquareCount; ++square) {
         tables.square_bb[square].set(square);
@@ -189,6 +205,9 @@ Tables build_tables() {
             }
 
             const int row = square_row(square);
+            if (is_in_promotion_zone(color, row)) {
+                tables.promo_zone[color_id].set(square);
+            }
             for (int index = 1; index < kHandPieceKinds; ++index) {
                 const PieceType type = static_cast<PieceType>(index);
                 const bool forbidden =
@@ -202,12 +221,94 @@ Tables build_tables() {
         }
     }
 
-    return tables;
+    const auto ray_eval = [&](int from, int dir, const Bitboard& occ) {
+        const Bitboard ray = tables.rays[from][dir];
+        const Bitboard blockers = ray & occ;
+        if (blockers.none()) return ray;
+        const int first = kDirIncreasing[dir] ? blockers.lsb() : blockers.msb();
+        return ray ^ tables.rays[first][dir];
+    };
+
+    // Build closed-form O(1) 7-bit lookup tables for Rank, File, Diag1 (NW-SE), and Diag2 (NE-SW).
+    for (int sq = 0; sq < kSquareCount; ++sq) {
+        const int row = square_row(sq);
+        const int col = square_col(sq);
+
+        // Rank (inner cols 1..7)
+        for (int idx = 0; idx < 128; ++idx) {
+            Bitboard occ;
+            for (int k = 0; k < 7; ++k) {
+                if ((idx >> k) & 1) occ.set(make_square(row, k + 1));
+            }
+            tables.rank_attacks[sq][idx] = ray_eval(sq, West, occ) | ray_eval(sq, East, occ);
+        }
+
+        // File (inner rows 1..7)
+        for (int idx = 0; idx < 128; ++idx) {
+            Bitboard occ;
+            for (int k = 0; k < 7; ++k) {
+                if ((idx >> k) & 1) occ.set(make_square(k + 1, col));
+            }
+            tables.file_attacks[sq][idx] = ray_eval(sq, North, occ) | ray_eval(sq, South, occ);
+        }
+
+        // Diag1 (NW-SE, dr=+1, dc=+1, step=+10) and Diag2 (NE-SW, dr=+1, dc=-1, step=+8)
+        auto build_diag = [&](int dir_neg, int dir_pos, int dr, int dc,
+                              DiagMagic& magic, std::array<Bitboard, 128>& out_table) {
+            int r = row;
+            int c = col;
+            while (r - dr >= 0 && r - dr < kBoardSize && c - dc >= 0 && c - dc < kBoardSize) {
+                r -= dr;
+                c -= dc;
+            }
+            std::array<int, 7> lo_sqs{};
+            int lo_cnt = 0;
+            int hi_sq = -1;
+            while (r >= 0 && r < kBoardSize && c >= 0 && c < kBoardSize) {
+                if (r >= 1 && r <= 7 && c >= 1 && c <= 7) {
+                    const int s = make_square(r, c);
+                    if (s < 64) {
+                        lo_sqs[lo_cnt++] = s;
+                    } else {
+                        hi_sq = s;
+                    }
+                }
+                r += dr;
+                c += dc;
+            }
+            magic = DiagMagic{};
+            if (lo_cnt > 0) {
+                magic.shift_lo = static_cast<std::uint8_t>(lo_sqs[0]);
+                for (int k = 0; k < lo_cnt; ++k) {
+                    magic.mask_lo |= 1ULL << lo_sqs[k];
+                }
+            }
+            if (hi_sq >= 0) {
+                magic.hi_shift = static_cast<std::uint8_t>(hi_sq - 64);
+                magic.hi_mask = 1ULL;
+            }
+            for (int idx = 0; idx < 128; ++idx) {
+                Bitboard occ;
+                for (int k = 0; k < lo_cnt; ++k) {
+                    if ((idx >> k) & 1) occ.set(lo_sqs[k]);
+                }
+                if (hi_sq >= 0 && ((idx >> 6) & 1)) {
+                    occ.set(hi_sq);
+                }
+                out_table[idx] = ray_eval(sq, dir_neg, occ) | ray_eval(sq, dir_pos, occ);
+            }
+        };
+
+        build_diag(NorthWest, SouthEast, 1, 1, tables.diag1_magic[sq], tables.diag1_attacks[sq]);
+        build_diag(NorthEast, SouthWest, 1, -1, tables.diag2_magic[sq], tables.diag2_attacks[sq]);
+    }
+
+    return ptr;
 }
 
 const Tables& tables() {
-    static const Tables instance = build_tables();
-    return instance;
+    static const std::unique_ptr<Tables> instance = build_tables();
+    return *instance;
 }
 
 ZobristTables build_zobrist() {
@@ -236,32 +337,56 @@ const ZobristTables& zobrist() {
     return instance;
 }
 
-// from から dir 方向の飛び利き。最初の遮蔽駒の升を含む
+constexpr std::uint64_t kFile6Mask =
+    (1ULL << 9) | (1ULL << 18) | (1ULL << 27) | (1ULL << 36) | (1ULL << 45) | (1ULL << 54);
+constexpr std::uint64_t kFile6Magic =
+    (1ULL << 48) | (1ULL << 40) | (1ULL << 32) | (1ULL << 24) | (1ULL << 16) | (1ULL << 8);
+constexpr std::uint64_t kDiag1Magic =
+    (1ULL << 57) | (1ULL << 48) | (1ULL << 39) | (1ULL << 30) | (1ULL << 21) | (1ULL << 12);
+constexpr std::uint64_t kDiag2Magic =
+    (1ULL << 57) | (1ULL << 50) | (1ULL << 43) | (1ULL << 36) | (1ULL << 29) | (1ULL << 22);
+
 #if defined(__GNUC__)
 [[gnu::always_inline]]
 #endif
-inline Bitboard ray_attack(const Tables& t, int from, int dir, const Bitboard& occupied) {
-    const Bitboard ray = t.rays[from][dir];
-    const Bitboard blockers = ray & occupied;
-    if (blockers.none()) {
-        return ray;
-    }
-    const int first = kDirIncreasing[dir] ? blockers.lsb() : blockers.msb();
-    return ray ^ t.rays[first][dir];
+inline std::uint32_t file_occ_index(int col, const Bitboard& occupied) {
+    const std::uint64_t idx6 = (((occupied.lo >> col) & kFile6Mask) * kFile6Magic) >> 57;
+    const std::uint64_t bit6 =
+        ((col == 0 ? (occupied.lo >> 63) : (occupied.hi >> (col - 1))) & 1ULL) << 6;
+    return static_cast<std::uint32_t>(idx6 | bit6);
 }
 
+#if defined(__GNUC__)
+[[gnu::always_inline]]
+#endif
 inline Bitboard rook_attacks_from(const Tables& t, int from, const Bitboard& occupied) {
-    return ray_attack(t, from, North, occupied) | ray_attack(t, from, South, occupied) |
-           ray_attack(t, from, West, occupied) | ray_attack(t, from, East, occupied);
+    const int row = square_row(from);
+    const int col = square_col(from);
+    const std::uint32_t rank_idx = static_cast<std::uint32_t>(
+        (row < 7 ? (occupied.lo >> (row * 9 + 1)) : (occupied.hi >> ((row - 7) * 9))) & 0x7FULL);
+    const std::uint32_t file_idx = file_occ_index(col, occupied);
+    return t.rank_attacks[from][rank_idx] | t.file_attacks[from][file_idx];
 }
 
+#if defined(__GNUC__)
+[[gnu::always_inline]]
+#endif
 inline Bitboard bishop_attacks_from(const Tables& t, int from, const Bitboard& occupied) {
-    return ray_attack(t, from, NorthWest, occupied) | ray_attack(t, from, NorthEast, occupied) |
-           ray_attack(t, from, SouthWest, occupied) | ray_attack(t, from, SouthEast, occupied);
+    const DiagMagic& m1 = t.diag1_magic[from];
+    const std::uint64_t d1_lo = (((occupied.lo & m1.mask_lo) >> m1.shift_lo) * kDiag1Magic) >> 57;
+    const std::uint64_t d1_hi = ((occupied.hi >> m1.hi_shift) & m1.hi_mask) << 6;
+    const DiagMagic& m2 = t.diag2_magic[from];
+    const std::uint64_t d2_lo = (((occupied.lo & m2.mask_lo) >> m2.shift_lo) * kDiag2Magic) >> 57;
+    const std::uint64_t d2_hi = ((occupied.hi >> m2.hi_shift) & m2.hi_mask) << 6;
+    return t.diag1_attacks[from][d1_lo | d1_hi] | t.diag2_attacks[from][d2_lo | d2_hi];
 }
 
+#if defined(__GNUC__)
+[[gnu::always_inline]]
+#endif
 inline Bitboard lance_attacks_from(const Tables& t, int from, Color color, const Bitboard& occupied) {
-    return ray_attack(t, from, color == Color::Black ? North : South, occupied);
+    const std::uint32_t file_idx = file_occ_index(square_col(from), occupied);
+    return t.file_attacks[from][file_idx] & t.rays[from][color == Color::Black ? North : South];
 }
 
 
@@ -334,6 +459,8 @@ void Position::clear() {
     ply_count_ = 0;
     position_key_ = 0;
     board_key_ = 0;
+    pawn_key_ = 0;
+    non_pawn_key_ = {0, 0};
     history_.reset();
     search_history_ = nullptr;
     history_seed_ = 0;
@@ -401,15 +528,21 @@ Bitboard Position::between_squares(int from, int to) {
 }
 
 void Position::add_piece(int square, Color color, PieceType type) {
-    const std::uint64_t piece_key = zobrist().board[static_cast<int>(color)][static_cast<int>(type)][square];
+    const int c = static_cast<int>(color);
+    const std::uint64_t piece_key = zobrist().board[c][static_cast<int>(type)][square];
     position_key_ ^= piece_key;
     board_key_ ^= piece_key;
+    if (type == PieceType::Pawn) {
+        pawn_key_ ^= piece_key;
+    } else if (type != PieceType::King) {
+        non_pawn_key_[c] ^= piece_key;
+    }
     board_[square] = encode_piece(color, type);
     occupied_.set(square);
-    color_bb_[static_cast<int>(color)].set(square);
-    piece_bb_[static_cast<int>(color)][static_cast<int>(type)].set(square);
+    color_bb_[c].set(square);
+    piece_bb_[c][static_cast<int>(type)].set(square);
     if (type == PieceType::King) {
-        king_square_[static_cast<int>(color)] = square;
+        king_square_[c] = square;
     }
 }
 
@@ -419,31 +552,47 @@ void Position::remove_piece(int square) {
         return;
     }
     const Color color = piece_color(piece);
+    const int c = static_cast<int>(color);
     const PieceType type = piece_type(piece);
-    const std::uint64_t piece_key = zobrist().board[static_cast<int>(color)][static_cast<int>(type)][square];
+    const std::uint64_t piece_key = zobrist().board[c][static_cast<int>(type)][square];
     position_key_ ^= piece_key;
     board_key_ ^= piece_key;
+    if (type == PieceType::Pawn) {
+        pawn_key_ ^= piece_key;
+    } else if (type != PieceType::King) {
+        non_pawn_key_[c] ^= piece_key;
+    }
     occupied_.reset(square);
-    color_bb_[static_cast<int>(color)].reset(square);
-    piece_bb_[static_cast<int>(color)][static_cast<int>(type)].reset(square);
+    color_bb_[c].reset(square);
+    piece_bb_[c][static_cast<int>(type)].reset(square);
     board_[square] = 0;
     if (type == PieceType::King) {
-        king_square_[static_cast<int>(color)] = -1;
+        king_square_[c] = -1;
     }
 }
 
 void Position::add_hand_piece(Color color, PieceType type) {
+    const int c = static_cast<int>(color);
     const int index = hand_index(type);
-    int& count = hands_[static_cast<int>(color)][index];
-    position_key_ ^= zobrist().hand[static_cast<int>(color)][index][count];
+    int& count = hands_[c][index];
+    const std::uint64_t hk = zobrist().hand[c][index][count];
+    position_key_ ^= hk;
+    if (type != PieceType::Pawn) {
+        non_pawn_key_[c] ^= hk;
+    }
     ++count;
 }
 
 void Position::remove_hand_piece(Color color, PieceType type) {
+    const int c = static_cast<int>(color);
     const int index = hand_index(type);
-    int& count = hands_[static_cast<int>(color)][index];
+    int& count = hands_[c][index];
     --count;
-    position_key_ ^= zobrist().hand[static_cast<int>(color)][index][count];
+    const std::uint64_t hk = zobrist().hand[c][index][count];
+    position_key_ ^= hk;
+    if (type != PieceType::Pawn) {
+        non_pawn_key_[c] ^= hk;
+    }
 }
 
 void Position::set_startpos() {
@@ -791,6 +940,91 @@ bool Position::can_declare_win() const {
     return !opponent_has_mate_in_one(color);
 }
 
+void Position::prepare_fast_check_info(FastCheckInfo& info) const {
+    const auto& t = tables();
+    const Color color = side_to_move_;
+    const Color enemy = opposite(color);
+    const int c = color_index(color);
+    const int ek = find_king(enemy);
+    info.king = ek;
+    info.fallback = false;
+    info.discovered = Bitboard{};
+    info.discovered_count = 0;
+    if (ek < 0) return;
+
+    const Bitboard pawn_att = t.step_to[c][type_index(PieceType::Pawn)][ek];
+    const Bitboard knight_att = t.step_to[c][type_index(PieceType::Knight)][ek];
+    const Bitboard silver_att = t.step_to[c][type_index(PieceType::Silver)][ek];
+    const Bitboard gold_att = t.step_to[c][type_index(PieceType::Gold)][ek];
+    const Bitboard king_att = t.step_to[c][type_index(PieceType::King)][ek];
+    const Bitboard lance_att = lance_attacks(ek, enemy, occupied_);
+    const Bitboard bishop_att = bishop_attacks(ek, occupied_);
+    const Bitboard rook_att = rook_attacks(ek, occupied_);
+
+    const auto& pb = piece_bb_[c];
+    const Bitboard existing =
+        (pb[type_index(PieceType::Pawn)] & pawn_att) |
+        (pb[type_index(PieceType::Knight)] & knight_att) |
+        (pb[type_index(PieceType::Silver)] & silver_att) |
+        ((pb[type_index(PieceType::Gold)] | pb[type_index(PieceType::ProPawn)] |
+          pb[type_index(PieceType::ProLance)] | pb[type_index(PieceType::ProKnight)] |
+          pb[type_index(PieceType::ProSilver)]) & gold_att) |
+        (pb[type_index(PieceType::Lance)] & lance_att) |
+        ((pb[type_index(PieceType::Bishop)] | pb[type_index(PieceType::Horse)]) & bishop_att) |
+        ((pb[type_index(PieceType::Rook)] | pb[type_index(PieceType::Dragon)]) & rook_att) |
+        ((pb[type_index(PieceType::King)] | pb[type_index(PieceType::Horse)] |
+          pb[type_index(PieceType::Dragon)]) & king_att);
+    if (existing.any()) {
+        info.fallback = true;
+        return;
+    }
+
+    info.direct[type_index(PieceType::Empty)] = Bitboard{};
+    info.direct[type_index(PieceType::Pawn)] = pawn_att;
+    info.direct[type_index(PieceType::Lance)] = lance_att;
+    info.direct[type_index(PieceType::Knight)] = knight_att;
+    info.direct[type_index(PieceType::Silver)] = silver_att;
+    info.direct[type_index(PieceType::Gold)] = gold_att;
+    info.direct[type_index(PieceType::Bishop)] = bishop_att;
+    info.direct[type_index(PieceType::Rook)] = rook_att;
+    info.direct[type_index(PieceType::King)] = Bitboard{};
+    info.direct[type_index(PieceType::ProPawn)] = gold_att;
+    info.direct[type_index(PieceType::ProLance)] = gold_att;
+    info.direct[type_index(PieceType::ProKnight)] = gold_att;
+    info.direct[type_index(PieceType::ProSilver)] = gold_att;
+    info.direct[type_index(PieceType::Horse)] = king_att | bishop_att;
+    info.direct[type_index(PieceType::Dragon)] = king_att | rook_att;
+
+    Bitboard snipers = aligned_sliders(ek, color);
+    while (snipers.any()) {
+        const int sniper = snipers.pop_lsb();
+        const Bitboard blockers = t.between[ek][sniper] & occupied_;
+        if (blockers.none() || blockers.more_than_one()) continue;
+        const int blocker = blockers.lsb();
+        if (piece_color(board_[blocker]) != color) continue;
+        info.discovered.set(blocker);
+        info.discovered_squares[info.discovered_count] = blocker;
+        info.discovered_lines[info.discovered_count] = t.between[ek][sniper];
+        ++info.discovered_count;
+    }
+}
+
+bool Position::gives_check_fast(const Move& move, const FastCheckInfo& info) const {
+    if (!move.is_valid()) return false;
+    if (info.fallback) return gives_check(move);
+    if (info.king < 0) return false;
+    const PieceType landed = move.drop ? move.piece : (move.promote ? promote(move.piece) : move.piece);
+    if (info.direct[static_cast<int>(landed)].test(move.to)) return true;
+    if (!move.drop && info.discovered.test(move.from)) {
+        for (int i = 0; i < info.discovered_count; ++i) {
+            if (info.discovered_squares[i] == move.from) {
+                return !info.discovered_lines[i].test(move.to);
+            }
+        }
+    }
+    return false;
+}
+
 bool Position::gives_check(const Move& move) const {
     if (!move.is_valid()) {
         return false;
@@ -1106,12 +1340,17 @@ void Position::prepare_gen_state(Color color, GenState& state) const {
         return;
     }
     const Color enemy = opposite(color);
-    state.checkers = attackers_to(king_square, enemy);
-    state.in_check = state.checkers.any();
-    if (state.in_check && !state.checkers.more_than_one()) {
-        // 単王手: 玉以外の駒は王手駒を取るか、飛び利きを遮る升にしか動けない
-        const int checker = state.checkers.lsb();
-        state.move_mask = t.square_bb[checker] | t.between[king_square][checker];
+    const bool known_not_in_check =
+        search_history_ != nullptr && search_history_->key == position_key_ &&
+        search_history_->side_to_move == color && !search_history_->side_in_check;
+    if (!known_not_in_check) {
+        state.checkers = attackers_to(king_square, enemy);
+        state.in_check = state.checkers.any();
+        if (state.in_check && !state.checkers.more_than_one()) {
+            // 単王手: 玉以外の駒は王手駒を取るか、飛び利きを遮る升にしか動けない
+            const int checker = state.checkers.lsb();
+            state.move_mask = t.square_bb[checker] | t.between[king_square][checker];
+        }
     }
 
     Bitboard snipers = aligned_sliders(king_square, enemy);
@@ -1225,11 +1464,20 @@ void Position::generate_king_moves(const GenState& state,
     }
     const Color enemy = opposite(color);
     Bitboard targets = t.step_from[color_index(color)][type_index(PieceType::King)][from];
-    targets &= selection == MoveSelection::Quiet ? ~occupied_ : ~state.own_occ;
+    const bool direct_checks = check_info != nullptr && !check_info->filter;
+    if (selection == MoveSelection::Quiet) {
+        targets &= ~occupied_;
+    } else if (selection == MoveSelection::Tactical && !state.in_check && !direct_checks) {
+        targets &= color_bb_[color_index(enemy)];
+    } else {
+        targets &= ~state.own_occ;
+    }
     // 玉同士が隣接する不正局面でも相手玉を取る手は生成しない
     targets &= ~piece_bb_[color_index(enemy)][type_index(PieceType::King)];
+    if (targets.none()) {
+        return;
+    }
     const Bitboard occupied_without_king = occupied_ ^ t.square_bb[from];
-    const bool direct_checks = check_info != nullptr && !check_info->filter;
     Bitboard open_line;
     if (direct_checks) {
         if (!check_info->discovered.test(from)) {
@@ -1261,17 +1509,91 @@ void Position::generate_piece_moves(const GenState& state,
                                     std::vector<Move>& moves) const {
     const auto& t = tables();
     const Color color = state.color;
+    const int c = color_index(color);
+    const int ec = color_index(opposite(color));
+    const int ti = type_index(type);
     const bool direct_checks = check_info != nullptr && !check_info->filter;
-    Bitboard pieces = piece_bb_[color_index(color)][type_index(type)];
+    Bitboard pieces = piece_bb_[c][ti];
+    if (pieces.none()) {
+        return;
+    }
+    const bool fast_quiet = !direct_checks && selection == MoveSelection::Quiet;
+    const bool fast_tactical = !direct_checks && selection == MoveSelection::Tactical && !state.in_check;
+    const bool promotable = can_promote(type);
+    const bool is_slider = (type == PieceType::Lance || type == PieceType::Bishop ||
+                            type == PieceType::Rook || type == PieceType::Horse ||
+                            type == PieceType::Dragon);
+    const Bitboard* step_tbl = t.step_from[c][ti].data();
+    const Bitboard enemy_non_king =
+        color_bb_[ec] & ~piece_bb_[ec][type_index(PieceType::King)];
+    const Bitboard quiet_mask = (type == PieceType::Pawn || type == PieceType::Lance || type == PieceType::Knight)
+                                    ? (~occupied_ & t.drop_masks[c][ti])
+                                    : ~occupied_;
+    Bitboard plain_static;
+    Bitboard promo_static;
+    if (direct_checks) {
+        plain_static = (ti >= 1 && ti < kHandPieceKinds)
+                           ? check_info->drop_targets[ti]
+                           : check_targets(type, color, check_info->king, occupied_);
+        if (promotable) {
+            promo_static = check_targets(promote(type), color, check_info->king, occupied_);
+        }
+    }
     while (pieces.any()) {
         const int from = pieces.pop_lsb();
-        Bitboard targets = attacks_from(from, type, color, occupied_);
-        targets &= selection == MoveSelection::Quiet ? ~occupied_ : ~state.own_occ;
+        Bitboard targets;
+        if (!is_slider) {
+            targets = step_tbl[from];
+        } else {
+            switch (type) {
+                case PieceType::Lance:
+                    targets = lance_attacks(from, color, occupied_);
+                    break;
+                case PieceType::Bishop:
+                    targets = bishop_attacks(from, occupied_);
+                    break;
+                case PieceType::Rook:
+                    targets = rook_attacks(from, occupied_);
+                    break;
+                case PieceType::Horse:
+                    targets = step_tbl[from] | bishop_attacks(from, occupied_);
+                    break;
+                default:  // Dragon
+                    targets = step_tbl[from] | rook_attacks(from, occupied_);
+                    break;
+            }
+        }
+        if (fast_quiet) {
+            targets &= quiet_mask;
+        } else if (fast_tactical) {
+            if (!promotable) {
+                targets &= enemy_non_king;
+            } else if (is_in_promotion_zone(color, square_row(from))) {
+                targets &= ~state.own_occ;
+            } else {
+                targets &= (enemy_non_king | (t.promo_zone[c] & ~occupied_));
+            }
+        } else {
+            targets &= ~state.own_occ;
+        }
         targets &= state.move_mask;
         if (state.pinned.test(from)) {
             targets &= state.pin_line(from);
         }
         if (targets.none()) {
+            continue;
+        }
+
+        if (fast_quiet) {
+            while (targets.any()) {
+                moves.push_back(Move{from, targets.pop_lsb(), type, false, false});
+            }
+            continue;
+        }
+        if (fast_tactical && !promotable) {
+            while (targets.any()) {
+                moves.push_back(Move{from, targets.pop_lsb(), type, false, false});
+            }
             continue;
         }
 
@@ -1284,12 +1606,15 @@ void Position::generate_piece_moves(const GenState& state,
         }
 
         // 移動元が空く前提で、移動先に置いた駒が相手玉に利く升と、開き王手を集める
-        const Bitboard occupied_after = occupied_ ^ t.square_bb[from];
-        const Bitboard plain = check_targets(type, color, check_info->king, occupied_after);
-        const Bitboard promoted =
-            can_promote(type)
-                ? check_targets(promote(type), color, check_info->king, occupied_after)
-                : Bitboard{};
+        Bitboard plain = plain_static;
+        Bitboard promoted = promo_static;
+        if (is_slider && plain_static.test(from)) {
+            const Bitboard occupied_after = occupied_ ^ t.square_bb[from];
+            plain = check_targets(type, color, check_info->king, occupied_after);
+            if (promotable) {
+                promoted = check_targets(promote(type), color, check_info->king, occupied_after);
+            }
+        }
         const bool discovered = check_info->discovered.test(from);
         const Bitboard open_line = discovered ? check_info->discovered_line(from) : Bitboard{};
         Bitboard candidates = targets & (plain | promoted);
@@ -1386,9 +1711,11 @@ void Position::add_drop_moves(const GenState& state,
     const Bitboard empty = t.all_squares & ~occupied_ & state.move_mask;
 
     Bitboard pawn_files;
-    Bitboard pawns = piece_bb_[c][type_index(PieceType::Pawn)];
-    while (pawns.any()) {
-        pawn_files |= t.file_bb[square_col(pawns.pop_lsb())];
+    if (hands_[c][type_index(PieceType::Pawn)] > 0) {
+        Bitboard pawns = piece_bb_[c][type_index(PieceType::Pawn)];
+        while (pawns.any()) {
+            pawn_files |= t.file_bb[square_col(pawns.pop_lsb())];
+        }
     }
 
     for (int index = 1; index < kHandPieceKinds; ++index) {
@@ -1493,7 +1820,11 @@ void Position::generate_moves(std::vector<Move>& moves,
     if (state.checkers.more_than_one()) {
         return;  // 両王手は玉を動かすしかない
     }
+    const int c = color_index(color);
     for (const PieceType type : kPieceOrder) {
+        if (piece_bb_[c][type_index(type)].none()) {
+            continue;
+        }
         generate_piece_moves(state, type, selection, check_info, moves);
     }
     if (include_drops) {
@@ -1677,9 +2008,11 @@ bool Position::has_evasion(int king_square, bool allow_drops) const {
         return false;
     }
     Bitboard pawn_files;
-    Bitboard pawns = piece_bb_[c][type_index(PieceType::Pawn)];
-    while (pawns.any()) {
-        pawn_files |= t.file_bb[square_col(pawns.pop_lsb())];
+    if (hands_[c][type_index(PieceType::Pawn)] > 0) {
+        Bitboard pawns = piece_bb_[c][type_index(PieceType::Pawn)];
+        while (pawns.any()) {
+            pawn_files |= t.file_bb[square_col(pawns.pop_lsb())];
+        }
     }
     for (int index = 1; index < kHandPieceKinds; ++index) {
         if (hands_[c][index] == 0) {

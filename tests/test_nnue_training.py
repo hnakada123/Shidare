@@ -274,6 +274,34 @@ class TrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'two source games'):
                 trainer.train(args)
 
+    def test_shidare_datagen_and_sdata_loader(self):
+        import ctypes, subprocess
+        datagen = ENGINE.resolve().parent / 'shidare_datagen'
+        sdata_so = ENGINE.resolve().parent / 'libshidare_sdata.so'
+        if not datagen.exists() or not sdata_so.exists():
+            self.skipTest('shidare_datagen or libshidare_sdata.so not built')
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / 'sample.sdata'
+            subprocess.run([
+                str(datagen), '--output', str(out), '--positions', '64',
+                '--threads', '2', '--nodes', '400', '--depth', '6', '--seed', '123',
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.assertEqual(out.stat().st_size, 64 * 112)
+            lib = ctypes.CDLL(str(sdata_so))
+            lib.sdata_open.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64]
+            lib.sdata_open.restype = ctypes.c_void_p
+            lib.sdata_count.argtypes = [ctypes.c_void_p]
+            lib.sdata_count.restype = ctypes.c_uint64
+            lib.sdata_close.argtypes = [ctypes.c_void_p]
+            paths = (ctypes.c_char_p * 1)(str(out).encode('utf-8'))
+            h_tr = lib.sdata_open(paths, 1, 0, 20, 1)
+            h_va = lib.sdata_open(paths, 1, 1, 20, 1)
+            try:
+                self.assertEqual(int(lib.sdata_count(h_tr)) + int(lib.sdata_count(h_va)), 64)
+            finally:
+                lib.sdata_close(h_tr)
+                lib.sdata_close(h_va)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
