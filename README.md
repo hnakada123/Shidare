@@ -16,8 +16,10 @@ C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰
 | OS | ZIP | 選び方 |
 |---|---|---|
 | Linux（x86_64） | `shidare-<版>-linux-x86_64-avx2.zip`、`shidare-<版>-linux-x86_64-portable.zip` | AVX2 対応 CPU なら avx2 版、それ以外は portable 版（`grep -q -w avx2 /proc/cpuinfo && echo AVX2 対応` で確かめられます）。完全静的リンクなので、ディストリビューションや glibc の版に依存しません |
+| Windows（x86_64） | `shidare-<版>-windows-x86_64-avx2.zip`、`shidare-<版>-windows-x86_64-portable.zip` | AVX2 対応 CPU なら avx2 版、分からなければ portable 版（avx2 版は AVX2 のない CPU では起動できません）。C++ ランタイムを静的リンクしているので、Visual C++ 再頒布可能パッケージは不要です |
+| macOS（Apple Silicon） | `shidare-<版>-macos-arm64-portable.zip` | macOS 11 以降。署名していないので、展開したあと `xattr -dr com.apple.quarantine <展開したフォルダー>` を実行してください（しないと Gatekeeper に止められ、GUI からはエンジンが起動中のまま止まって見えます）。Intel Mac 用の ZIP はありません |
 
-ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行ファイル（`shidare`）を選びます。実行ファイルと `eval/` フォルダーの位置関係は変えないでください。配布 ZIP のない OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
+ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行ファイル（`shidare`。Windows では `shidare.exe`）を選びます。実行ファイルと `eval/` フォルダーの位置関係は変えないでください。配布 ZIP のない OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
 
 ## ディレクトリ構成
 
@@ -395,7 +397,7 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 | `src/search_params.h` | 評価関数の種類ごとの探索定数と、評価値の値域 |
 | `src/position.cpp` | 局面、指し手生成、千日手・終局判定。千日手判定用の履歴は局面ごとに 1 本の配列で持つ |
 
-単一スレッドの `bench` はノード数まで決定的です。探索の構造を変えるときは、`bench depth 10` などのノード数が変わらないことを確かめると、意図しない挙動の変化を検出できます。
+単一スレッドの `bench` はノード数まで決定的です。ただし、同じ点数の手の並び順は C++ 標準ライブラリの `std::sort` の実装で変わるので、ノード数や評価値まで一致するのは、同じ標準ライブラリ（Linux の GCC の libstdc++、macOS の Apple clang の libc++、Windows の MSVC など）でビルドした実行ファイルどうしです（avx2 版と portable 版は一致します）。探索の構造を変えるときは、`bench depth 10` などのノード数が変わらないことを確かめると、意図しない挙動の変化を検出できます。
 
 ## ライセンス
 

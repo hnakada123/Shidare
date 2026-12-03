@@ -313,11 +313,10 @@ for arch in portable avx2; do
 done
 ```
 
-**Windows**（Visual Studio 2026 の「C++ によるデスクトップ開発」、Python 3 と numpy。PowerShell で実行）
+**Windows**（Visual Studio 2026 の「C++ によるデスクトップ開発」、Python 3 と numpy。numpy がないと、同梱 NNUE の自動読み込みのテストが飛ばされる。PowerShell で実行）
 
 ```powershell
 $env:Path = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$env:Path"
-$env:PYTHONUTF8 = '1'
 foreach ($arch in 'portable', 'avx2') {
   cmake -S . -B "build-release-$arch" -G "Visual Studio 18 2026" -A x64 "-DSHIDARE_ARCH=$arch" -DSHIDARE_STATIC=ON `
     -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
@@ -328,7 +327,6 @@ foreach ($arch in 'portable', 'avx2') {
 
 - CMake は Visual Studio に同梱のもの（1 行目で PATH に足す）を使えます。Visual Studio 2022 なら `18` を `17` に、生成器を `"Visual Studio 17 2022"` に変えます。
 - `"-DSHIDARE_ARCH=$arch"` は引用符で囲みます。Windows PowerShell 5.1 は `-` で始まる引数の中の変数を展開せず、`$arch` という文字のまま CMake に渡します（CMake は未知の値をエラーにし、`package_release.py` も受け付けません）。
-- `PYTHONUTF8=1` は、Python のテストがエンジンの UTF-8 の出力を cp932 で読まないようにするためです。
 
 実行ファイルは `build-release-<種類>\Release\shidare.exe` です。Developer PowerShell の `dumpbin /dependents` で、`VCRUNTIME140.dll`・`MSVCP140.dll` に依存していないことを確かめます。MSYS2 の MinGW（UCRT64）でビルドするときは `-G Ninja -DCMAKE_BUILD_TYPE=Release` に変え、`--config`・`-C` を外します（実行ファイルは `build-release-<種類>\shidare.exe`）。
 
@@ -391,6 +389,8 @@ done
 ```
 
 Windows 版と macOS 版は実機で確かめます。ZIP を日本語を含むフォルダー（例: `C:\Users\<名前>\Downloads\将棋エンジン\`）に展開して GUI に登録し、エンジンの出力に `info string evaluation NNUE` が出ること（同梱の NNUE を読み込めていること）と、対局で指すことを見ます。Windows ではファイルを幅広文字のパスで開くようにしてあり（`src/path_text.cpp`）、日本語のフォルダーで読み込めることが実機で確かめる要点です。macOS 版は、ブラウザでダウンロードした ZIP を展開した状態で、Gatekeeper の解除手順も確かめます。
+
+同じ局面を 1 スレッド・同じ深さで探索すると、avx2 版と portable 版は評価値・ノード数・最善手まで一致します。OS が違うと、C++ 標準ライブラリの `std::sort` が同じ点数の手を違う順に並べるため、ノード数や評価値が変わることがあります（v1.0.1 の確認では、Linux と macOS で初期局面の深さ 12 が 34,210 ノードと 42,710 ノード）。OS をまたいで比べるのは、`bestmove` を返すことと強さの傾向までにします。
 
 #### リリースの作成
 
