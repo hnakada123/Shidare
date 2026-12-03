@@ -11,7 +11,13 @@ C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰
 
 ## ダウンロード
 
-Linux（x86_64）向けの実行ファイルを、NNUE を同梱した ZIP で [Releases](https://github.com/hnakada123/Shidare/releases/latest) に置いています。AVX2 対応 CPU なら `avx2` 版、それ以外は `portable` 版を選んでください（`grep -q -w avx2 /proc/cpuinfo && echo AVX2 対応` で確かめられます）。どちらも完全静的リンクなので、ディストリビューションや glibc の版に依存しません。ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の `shidare` を選びます。実行ファイルと `eval/` フォルダーの位置関係は変えないでください。ほかの OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
+[Releases](https://github.com/hnakada123/Shidare/releases/latest) に、NNUE を同梱した実行ファイルの ZIP を置いています。現在配布しているのは次のとおりです。
+
+| OS | ZIP | 選び方 |
+|---|---|---|
+| Linux（x86_64） | `shidare-<版>-linux-x86_64-avx2.zip`、`shidare-<版>-linux-x86_64-portable.zip` | AVX2 対応 CPU なら avx2 版、それ以外は portable 版（`grep -q -w avx2 /proc/cpuinfo && echo AVX2 対応` で確かめられます）。完全静的リンクなので、ディストリビューションや glibc の版に依存しません |
+
+ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行ファイル（`shidare`）を選びます。実行ファイルと `eval/` フォルダーの位置関係は変えないでください。配布 ZIP のない OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
 
 ## ディレクトリ構成
 
@@ -41,7 +47,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-既定のビルドは `-DSHIDARE_ARCH=portable` です。AVX2 対応 CPU で NNUE 推論を高速化する場合は、別ディレクトリで `-DSHIDARE_ARCH=avx2`（または実行マシン専用最適化の `native`）を指定できます。
+既定のビルドは `-DSHIDARE_ARCH=portable` です。AVX2 対応 CPU で NNUE 推論を高速化する場合は、別ディレクトリで `-DSHIDARE_ARCH=avx2`（または実行マシン専用最適化の `native`）を指定できます。配布 ZIP 用には `-DSHIDARE_STATIC=ON` で実行ファイルを静的リンクします（Linux・MinGW は完全静的リンク、MSVC は C/C++ ランタイムの静的リンク。macOS では使えません）。OS ごとの配布手順は[開発記録の §8 ステップ 4](docs/dev/nnue_reinforcement_learning.md#ステップ-4-採用と配布)にあります。
 
 ```sh
 cmake -S . -B build-avx2 -DCMAKE_BUILD_TYPE=Release \
