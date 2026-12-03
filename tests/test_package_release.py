@@ -146,6 +146,9 @@ class PackageTests(unittest.TestCase):
             del args.arch
             cache.write_text('SHIDARE_ARCH:STRING=native\n')
             with self.assertRaisesRegex(ValueError, 'native'): package.build_package(args)
+            # Windows PowerShell 5.1 は -DSHIDARE_ARCH=$arch の変数を展開せず、そのまま CMake に渡す。
+            cache.write_text('SHIDARE_ARCH:STRING=$arch\n')
+            with self.assertRaisesRegex(ValueError, r'Unknown SHIDARE_ARCH=\$arch'): package.build_package(args)
             cache.unlink()
             with self.assertRaisesRegex(ValueError, '--arch'): package.build_package(args)
             # 配置確認用なら種別が分からなくても作れる（フォルダー名に種別は入らない）。

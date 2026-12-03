@@ -73,6 +73,8 @@ def resolve_arch(args):
     """同梱する実行ファイルのビルド種別（avx2/portable）を決め、配布してよいか確かめる。"""
     requested = getattr(args, 'arch', None)
     built = configured_arch(args.engine)
+    if built and built not in ARCHES:
+        raise ValueError(f'Unknown SHIDARE_ARCH={built} in the engine build (expected one of {", ".join(ARCHES)})')
     if requested and built and requested != built:
         raise ValueError(f'--arch {requested} differs from SHIDARE_ARCH={built} of the engine build')
     arch = requested or built

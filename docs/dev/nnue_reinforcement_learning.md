@@ -278,7 +278,7 @@ cp work/training/shidare_v3_gen2b_512.nnue work/training/shidare_v3_gen2b_512.js
 
 GitHub のリリースは版ごとのタグ（`v<版>`）に付くので、新しいモデルを公開するときは先に `src/version.h` の版を上げます（README の記載も合わせる）。
 
-配布する実行ファイルは、そのタグのソースからビルドしたものに限ります（リリースノートで、タグのソースを実行ファイルに対応するソースとして示すため）。公開済みの版に別の OS の ZIP を後から足せるのは、その版のタグのソースがその OS で正しく動く場合だけです。v1.0.0 のタグには Windows で実行ファイルの場所を調べる処理がない（同梱の NNUE を自動で読み込めない）ので、Windows 版はこの処理を入れた次の版から配布します。
+配布する実行ファイルは、そのタグのソースからビルドしたものに限ります（リリースノートで、タグのソースを実行ファイルに対応するソースとして示すため）。公開済みの版に別の OS の ZIP を後から足せるのは、その版のタグのソースがその OS で正しく動く場合だけです。v1.0.0 のタグには Windows で実行ファイルの場所を調べる処理がない（同梱の NNUE を自動で読み込めない）ので、Windows 版はこの処理を入れた v1.0.1 から配布します（v1.0.1 では、MSVC で avx2 版をビルドできるようにもした）。
 
 #### 配布用のビルド
 
@@ -302,16 +302,22 @@ for arch in portable avx2; do
 done
 ```
 
-**Windows**（Visual Studio 2022 の「C++ によるデスクトップ開発」、CMake、Python 3。PowerShell で実行）
+**Windows**（Visual Studio 2026 の「C++ によるデスクトップ開発」、Python 3 と numpy。PowerShell で実行）
 
 ```powershell
+$env:Path = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$env:Path"
+$env:PYTHONUTF8 = '1'
 foreach ($arch in 'portable', 'avx2') {
-  cmake -S . -B build-release-$arch -G "Visual Studio 17 2022" -A x64 -DSHIDARE_ARCH=$arch -DSHIDARE_STATIC=ON `
+  cmake -S . -B "build-release-$arch" -G "Visual Studio 18 2026" -A x64 "-DSHIDARE_ARCH=$arch" -DSHIDARE_STATIC=ON `
     -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
-  cmake --build build-release-$arch --config Release --parallel
-  ctest --test-dir build-release-$arch -C Release --output-on-failure
+  cmake --build "build-release-$arch" --config Release --parallel
+  ctest --test-dir "build-release-$arch" -C Release --output-on-failure
 }
 ```
+
+- CMake は Visual Studio に同梱のもの（1 行目で PATH に足す）を使えます。Visual Studio 2022 なら `18` を `17` に、生成器を `"Visual Studio 17 2022"` に変えます。
+- `"-DSHIDARE_ARCH=$arch"` は引用符で囲みます。Windows PowerShell 5.1 は `-` で始まる引数の中の変数を展開せず、`$arch` という文字のまま CMake に渡します（CMake は未知の値をエラーにし、`package_release.py` も受け付けません）。
+- `PYTHONUTF8=1` は、Python のテストがエンジンの UTF-8 の出力を cp932 で読まないようにするためです。
 
 実行ファイルは `build-release-<種類>\Release\shidare.exe` です。Developer PowerShell の `dumpbin /dependents` で、`VCRUNTIME140.dll`・`MSVCP140.dll` に依存していないことを確かめます。MSYS2 の MinGW（UCRT64）でビルドするときは `-G Ninja -DCMAKE_BUILD_TYPE=Release` に変え、`--config`・`-C` を外します（実行ファイルは `build-release-<種類>\shidare.exe`）。
 

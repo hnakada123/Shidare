@@ -178,6 +178,11 @@ endif()
 set(SHIDARE_ARCH "portable" CACHE STRING
     "Target CPU optimization profile: portable (default), avx2, native")
 set_property(CACHE SHIDARE_ARCH PROPERTY STRINGS portable avx2 native)
+# どのコンパイラでも未知の値は止める（MSVC では avx2 以外の値が黙って portable 扱いになっていた）。
+set(SHIDARE_ARCHES portable avx2 native)
+if(NOT SHIDARE_ARCH IN_LIST SHIDARE_ARCHES)
+    message(FATAL_ERROR "Unsupported SHIDARE_ARCH='${SHIDARE_ARCH}' (expected portable, avx2, or native)")
+endif()
 
 # Clang の -Wconversion は -Wsign-conversion を含む（GCC は含まない）。
 # 盤面や表を int で添字付けする設計なので、符号変換の警告は GCC と同じく無効にする。
@@ -202,8 +207,6 @@ foreach(target IN LISTS SHIDARE_TARGETS)
             target_compile_options(${target} PRIVATE -mavx2 -mfma -mpopcnt -mbmi -mlzcnt)
         elseif(SHIDARE_ARCH STREQUAL "native")
             target_compile_options(${target} PRIVATE -march=native)
-        elseif(NOT SHIDARE_ARCH STREQUAL "portable")
-            message(FATAL_ERROR "Unsupported SHIDARE_ARCH='${SHIDARE_ARCH}' (expected portable, avx2, or native)")
         endif()
     endif()
 endforeach()

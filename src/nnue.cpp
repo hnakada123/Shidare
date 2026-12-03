@@ -1046,7 +1046,7 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
                     const __m128i offs = _mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable.entries[mask]));
                     const __m128i base_v = _mm_set1_epi16(static_cast<std::int16_t>((base_off + i) >> 2));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(nnz_idx + nnz_count), _mm_add_epi16(base_v, offs));
-                    nnz_count += __builtin_popcount(mask);
+                    nnz_count += static_cast<int>(_mm_popcnt_u32(mask));
                 }
             }
         } else {
@@ -1075,7 +1075,7 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
                     const __m128i offs = _mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable.entries[mask]));
                     const __m128i base_v = _mm_set1_epi16(static_cast<std::int16_t>((base_off + i) >> 2));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(nnz_idx + nnz_count), _mm_add_epi16(base_v, offs));
-                    nnz_count += __builtin_popcount(mask);
+                    nnz_count += static_cast<int>(_mm_popcnt_u32(mask));
                 }
             }
         }
@@ -1199,7 +1199,7 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
         __m256i acc3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bk.fc2_bias.data() + 24));
         const std::int8_t* fc2_p = v3_fc2_ptr_[bucket];
         while (fc1_mask) {
-            const int k = __builtin_ctz(fc1_mask);
+            const int k = static_cast<int>(_tzcnt_u32(fc1_mask));
             fc1_mask &= fc1_mask - 1;
             const __m256i in = _mm256_set1_epi32(static_cast<int>(fc1_u32[k]));
             const std::int8_t* w = fc2_p + static_cast<std::size_t>(k) * 128;
