@@ -9,10 +9,9 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
-import sqlite3
 import tempfile
 
-from shidare_tools.files import changed_sources, code_fingerprint, digest_files
+from shidare_tools.files import changed_sources, code_fingerprint, connect_database, digest_files
 from shidare_tools.engines import Referee, Teacher
 from shidare_tools.teacher_data import position_key, read_rows
 
@@ -35,7 +34,7 @@ def run(args):
     skipped = defaultdict(int)
     with tempfile.TemporaryDirectory(prefix='shidare-score-') as scratch, \
             Teacher(args.engine, options) as engine, Referee([str(args.referee.resolve())]) as referee:
-        with sqlite3.connect(Path(scratch) / 'positions.sqlite') as db:
+        with connect_database(Path(scratch) / 'positions.sqlite') as db:
             db.execute('CREATE TABLE excluded (position BLOB PRIMARY KEY) WITHOUT ROWID')
             db.execute('CREATE TABLE games (name TEXT PRIMARY KEY) WITHOUT ROWID')
             db.execute('CREATE TABLE seen (position BLOB PRIMARY KEY) WITHOUT ROWID')

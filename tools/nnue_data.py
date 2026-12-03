@@ -2,11 +2,10 @@
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 import tempfile
 
 import numpy as np
-from shidare_tools.files import changed_sources, digest_file
+from shidare_tools.files import changed_sources, connect_database, digest_file
 from shidare_tools.teacher_data import check_row, parse_sfen, position_key
 
 HIDDEN = 32
@@ -74,7 +73,7 @@ def prepare(paths, output, seed=2026, validation_fraction=.2, score_clip_cp=3000
         destination = work / 'data'
         destination.mkdir()
         counts, duplicates, clipped = [0, 0], 0, 0
-        with sqlite3.connect(work / 'dedup.sqlite') as db:
+        with connect_database(work / 'dedup.sqlite') as db:
             db.execute('PRAGMA cache_size=-8192')
             db.execute('CREATE TABLE seen (position BLOB PRIMARY KEY) WITHOUT ROWID')
             db.execute('CREATE TABLE games (name TEXT PRIMARY KEY, split INTEGER) WITHOUT ROWID')

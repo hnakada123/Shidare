@@ -114,7 +114,7 @@ def build_package(args):
     engine_hash = digest_file(args.engine)
     try:
         version = subprocess.run([str(args.engine.resolve()), '--version'], check=True,
-                                 capture_output=True, text=True).stdout.strip()
+                                 capture_output=True, text=True, encoding='utf-8').stdout.strip()
     except OSError as error:
         raise RuntimeError(f'Cannot run the {SYSTEM_NAMES[system]} {cpu} engine here to read its version; '
                            f'package it on {SYSTEM_NAMES[system]}') from error

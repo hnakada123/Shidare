@@ -6,11 +6,10 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import sqlite3
 import zipfile
 
 from shidare_tools.book import read_book as read_book_text
-from shidare_tools.files import digest_file, read_json, write_json
+from shidare_tools.files import connect_database, digest_file, read_json, write_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import key, position_command
 from shidare_tools.engines import Referee
@@ -39,7 +38,7 @@ def verify_holdout(suite, work_db):
             if 'sfen' in opening: excluded_positions.add(key(opening['sfen']))
             if 'source_game' in opening: excluded_games.add(opening['source_game'])
     seen_positions, seen_games = set(), set()
-    with sqlite3.connect(f'file:{work_db.resolve()}?mode=ro', uri=True) as db:
+    with connect_database(f'file:{work_db.resolve()}?mode=ro', uri=True) as db:
         for opening in suite['openings']:
             if opening['group'] != 'holdout':
                 continue

@@ -5,6 +5,7 @@ Usage: python3 -B tests/test_book.py [--engine build/shidare]
        [--validator build/shidare_book_positions]
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tool_imports import ROOT
+from tool_imports import ROOT, TEXT
 import build_book as book
 from shidare_tools import usi
 from test_engine import Engine
@@ -65,7 +66,9 @@ class ProcessLifetimeTests(unittest.TestCase):
             for process in processes:
                 if process.poll() is None:
                     process.kill()
-                process.communicate(timeout=5)
+                for pipe in (process.stdin, process.stdout):
+                    pipe.close()
+                process.wait(timeout=5)
 
 
 class ImportTests(unittest.TestCase):
@@ -127,7 +130,7 @@ class ImportTests(unittest.TestCase):
                            '--work-db', str(dbpath), '--min-game-plies', '4',
                            '--source-url', 'https://example.invalid/test-fixture', '--source-sha256', '0' * 64],
                            check=True, capture_output=True)
-            with sqlite3.connect(dbpath) as db:
+            with closing(sqlite3.connect(dbpath)) as db, db:
                 stats = json.loads(db.execute("SELECT value FROM metadata WHERE key='import_stats'").fetchone()[0])
                 self.assertEqual(stats['duplicate'], 1)
                 self.assertEqual(stats['unfinished_or_abnormal'], 1)
@@ -152,7 +155,7 @@ class ImportTests(unittest.TestCase):
             details = json.loads((root / 'screened.positions.jsonl').read_text())
             self.assertGreater(details['entries'][0]['depth'], 0)
             self.assertIsNotNone(details['analysis'])
-            repeated = subprocess.run(screened, check=True, capture_output=True, text=True)
+            repeated = subprocess.run(screened, check=True, capture_output=True, **TEXT)
             self.assertIn('1 cached, 0 pending', repeated.stdout)
             self.assertEqual(measured, (root / 'screened.db').read_bytes())
             review = root / 'review.json'
@@ -160,14 +163,14 @@ class ImportTests(unittest.TestCase):
                            'positions': [{'sfen': details['sfen'], 'history': details['history']}]}
             review.write_text(json.dumps(review_data))
             deeper = screened + ['--review-positions', str(review), '--review-nodes', '40000']
-            result = subprocess.run(deeper, check=True, capture_output=True, text=True)
+            result = subprocess.run(deeper, check=True, capture_output=True, **TEXT)
             self.assertIn('0 cached, 1 pending', result.stdout)
             self.assertEqual(json.loads((root / 'screened.positions.jsonl').read_text())['nodes_per_search'], 40000)
             self.assertEqual(json.loads((root / 'screened.json').read_text())['deep_review']['positions'], 1)
-            self.assertIn('1 cached, 0 pending', subprocess.run(deeper, check=True, capture_output=True, text=True).stdout)
+            self.assertIn('1 cached, 0 pending', subprocess.run(deeper, check=True, capture_output=True, **TEXT).stdout)
             review_data['engine_sha256'] = 'wrong engine'
             review.write_text(json.dumps(review_data))
-            refused = subprocess.run(deeper, capture_output=True, text=True)
+            refused = subprocess.run(deeper, capture_output=True, **TEXT)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn('different engine', refused.stderr)
 
@@ -213,7 +216,7 @@ class ImportTests(unittest.TestCase):
     def test_reserve_multipv_slot_for_discovered_move(self):
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/build_book.py'),
                                  'export', '--work-db', 'unused.sqlite', '--engine', str(ENGINE),
-                                 '--max-candidates', '32'], capture_output=True, text=True)
+                                 '--max-candidates', '32'], capture_output=True, **TEXT)
         self.assertEqual(result.returncode, 2)
         self.assertIn('reserve one MultiPV slot', result.stderr)
 

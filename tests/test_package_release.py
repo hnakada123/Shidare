@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import unittest
 import zipfile
 
-from tool_imports import ROOT
+from tool_imports import ROOT, TEXT
 import package_release as package
 from shidare_tools.files import digest_file
 from shidare_tools.usi import START_KEY
@@ -57,7 +57,7 @@ class PackageTests(unittest.TestCase):
             outside = root / 'unrelated cwd'
             outside.mkdir()
             result = subprocess.run([str(engine)], input='usi\nisready\nposition startpos\ngo nodes 50\nquit\n',
-                                    text=True, capture_output=True, check=True, cwd=outside)
+                                    **TEXT, capture_output=True, check=True, cwd=outside)
             self.assertIn('book loaded ', result.stdout)
             self.assertIn('bestmove 7g7f', result.stdout)
             self.assertFalse(manifest['book_redistribution_confirmed'])
@@ -161,7 +161,10 @@ class PackageTests(unittest.TestCase):
                 self.assertNotIn('avx2', top)
 
     def test_bundled_nnue_autoload_from_unrelated_cwd(self):
-        import numpy as np
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest('numpy is not installed (needed to write the sample NNUE file)')
         import train_nnue as trainer
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -188,20 +191,20 @@ class PackageTests(unittest.TestCase):
             outside.mkdir()
             # 1) Auto-load on isready without explicit setoption
             res1 = subprocess.run([str(engine)], input='usi\nisready\nposition startpos\ngo nodes 50\nquit\n',
-                                  text=True, capture_output=True, check=True, cwd=outside)
+                                  **TEXT, capture_output=True, check=True, cwd=outside)
             self.assertIn('option name EvalFile type string default eval/shidare.nnue', res1.stdout)
             self.assertIn('info string evaluation NNUE', res1.stdout)
             # 2) Explicit relative setoption (as sent by GUIs echoing defaults) and explicit reset to <empty>
             res2 = subprocess.run([str(engine)],
                                   input='usi\nsetoption name EvalFile value eval/shidare.nnue\nisready\n'
                                         'setoption name EvalFile value <empty>\nisready\nquit\n',
-                                  text=True, capture_output=True, check=True, cwd=outside)
+                                  **TEXT, capture_output=True, check=True, cwd=outside)
             self.assertIn('info string evaluation NNUE', res2.stdout)
             self.assertIn('info string evaluation handcrafted', res2.stdout)
             # 3) 手順に反して探索中に最初の isready が届いても、探索を止めて bestmove を返してから
             #    NNUE に差し替える（探索スレッドが使う評価関数・置換表を探索中に入れ替えない）。
             res3 = subprocess.run([str(engine)], input='usi\nposition startpos\ngo infinite\nisready\nquit\n',
-                                  text=True, capture_output=True, check=True, cwd=outside, timeout=60)
+                                  **TEXT, capture_output=True, check=True, cwd=outside, timeout=60)
             lines = res3.stdout.splitlines()
             bestmoves = [i for i, line in enumerate(lines) if line.startswith('bestmove ')]
             self.assertEqual(len(bestmoves), 1, res3.stdout)

@@ -12,9 +12,8 @@ import json
 import math
 from pathlib import Path
 import re
-import sqlite3
 
-from shidare_tools.files import atomic_write, code_fingerprint, digest_file, fingerprint
+from shidare_tools.files import atomic_write, code_fingerprint, connect_database, digest_file, fingerprint
 from shidare_tools.cli import positive
 from shidare_tools.book import write_book
 from shidare_tools.engines import Engine
@@ -128,7 +127,7 @@ def import_games(args):
     stats = Counter()
     corpus_hash = hashlib.sha256()
     seen = set()
-    with sqlite3.connect(temporary) as db, LineProcess([str(args.validator.resolve()), str(args.max_ply)]) as worker:
+    with connect_database(temporary) as db, LineProcess([str(args.validator.resolve()), str(args.max_ply)]) as worker:
         db.executescript('''
             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE games (id TEXT PRIMARY KEY, source TEXT, source_sha256 TEXT,
@@ -274,7 +273,7 @@ def evaluate_holdout(db, exported):
 def export_book(args):
     if not args.work_db.is_file():
         raise ValueError('Import a corpus first')
-    with sqlite3.connect(args.work_db) as db:
+    with connect_database(args.work_db) as db:
         metadata = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM metadata')}
         if metadata['schema_version'] != SCHEMA_VERSION:
             raise ValueError('Unsupported work DB version')
