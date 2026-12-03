@@ -659,6 +659,8 @@ td code { white-space: nowrap; }
   .steps { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
+  /* ナビの項目が並ぶ幅を確保する（サブタイトルを途中で省略表示させない） */
+  .brand-sub { display: none; }
   .split, .train-card { grid-template-columns: minmax(0, 1fr); }
   .train-card { gap: 1.75rem; padding: 1.75rem; }
 }

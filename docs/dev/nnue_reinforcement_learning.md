@@ -21,14 +21,15 @@ flowchart LR
 - **CPU**: AMD Ryzen 7 2700X（8 コア / 16 スレッド, AVX2 / FMA / BMI2 対応）
 - **GPU**: NVIDIA GeForce GTX 1060 6GB（CUDA 12.4 / `.venv-gpu/`）
 - **RAM**: 31 GiB
-- **ビルド構成**（どちらも CMake の出力だけを置くので、いつ削除・再構成してもよい）:
+- **ビルド構成**（どれも CMake の出力だけを置くので、いつ削除・再構成してもよい）:
   - `build-avx2/`（`-DSHIDARE_ARCH=avx2`）: 本番・データ生成・ベンチマーク用
   - `build/`（`-DSHIDARE_ARCH=portable`）: 汎用 CPU 互換検証用
+  - `build-release-avx2/`・`build-release-portable/`（完全静的リンク）: 配布 ZIP 用（§8 ステップ 4）
 - **成果物の置き場所**（`work/` は Git 管理外で GitHub にも上がらない。作り直せないので消さず、別途バックアップする）:
   - `work/training/`: 自己対局データ（`.sdata`）、各世代・各実験のモデル（`shidare_v3_*.nnue`）、ゲート対局の記録（`gate_*`・`confirm_*`・`final_*`）
   - `work/models/`: 採用したモデル（現在は `shidare_v3_gen2a_final_512.nnue`）
   - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`）
-  - `work/release/`: 配布 ZIP（§8 ステップ 4）。現在の ZIP は Gen 2A 最終モデルを同梱した 2026-12-02 作成のもので、LICENSE は入っていない
+  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。v1.0.0 として GitHub に公開したのは、Gen 2A 最終モデルを同梱した `shidare-1.0.0-linux-x86_64-avx2.zip`・`shidare-1.0.0-linux-x86_64-portable.zip`（2026-12-03 作成。ZIP 内のフォルダー名にビルド種別を入れる前のもので、どちらも `shidare-1.0.0-linux-x86_64-release/`）。名前に版のない `shidare-linux-x86_64-*.zip`（2026-12-02 作成）は LICENSE を含まない公開前の ZIP
   - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
   - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON 内のパスは `build/yaneuraou-goal/`（現 `work/training/`）などの旧パスのまま
 
@@ -269,17 +270,59 @@ python3 tools/validate_matches.py --output work/training/gate_gen2b_vs_gen2a
 ```
 
 ### ステップ 4: 採用と配布
-ゲートを通過したモデルだけを `work/models/` に置き、配布 ZIP を `work/release/` に作ります。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README（冒頭のバナー `assets/banner/` を含む）、LICENSE（GPL-3.0）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。既存の ZIP を上書きしないよう、ファイル名に世代を入れます。
+ゲートを通過したモデルだけを `work/models/` に置きます。
 
 ```bash
 cp work/training/shidare_v3_gen2b_512.nnue work/training/shidare_v3_gen2b_512.json work/models/
+```
 
-python3 tools/package_release.py --engine build-avx2/shidare \
-  --eval-file work/models/shidare_v3_gen2b_512.nnue \
-  --output work/release/shidare-gen2b-linux-x86_64-avx2.zip
-python3 tools/package_release.py --engine build/shidare \
-  --eval-file work/models/shidare_v3_gen2b_512.nnue \
-  --output work/release/shidare-gen2b-linux-x86_64-portable.zip
+GitHub のリリースは版ごとのタグ（`v<版>`）に付くので、新しいモデルを公開するときは先に `src/version.h` の版を上げます（README の記載も合わせる）。
+
+配布用の実行ファイルは、`build/`・`build-avx2/` とは別のディレクトリで**完全静的リンク**してビルドします。開発機（Arch Linux）の glibc・libstdc++ は新しいため、動的リンクのままでは Ubuntu など glibc の古いディストリビューションで起動できません。静的リンクした実行ファイルは glibc の版に依存せず、Linux カーネル 4.4 以上で動きます。
+
+```bash
+for arch in portable avx2; do
+  cmake -S . -B build-release-$arch -DCMAKE_BUILD_TYPE=Release \
+    -DSHIDARE_ARCH=$arch -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON \
+    -DCMAKE_EXE_LINKER_FLAGS=-static
+  cmake --build build-release-$arch --parallel 8
+  ctest --test-dir build-release-$arch --output-on-failure
+  file build-release-$arch/shidare   # 「statically linked」と表示されること
+done
+```
+
+配布 ZIP は `work/release/` に作ります。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README（冒頭のバナー `assets/banner/` を含む）、LICENSE（GPL-3.0）、USAGE.txt、manifest.json（同梱物の SHA-256）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。`package_release.py` はビルド種別（avx2 / portable）を実行ファイル横の `CMakeCache.txt` から読み取り、ZIP 内のフォルダー名（例: `shidare-1.0.0-linux-x86_64-avx2/`）と USAGE.txt に入れます。そのため両方の ZIP を同じ場所に展開しても混ざりません。ビルド種別が分からない実行ファイルや `native` のビルドからは、配布用の ZIP を作りません。ファイル名にも版を入れるので、既存の ZIP は上書きされません。
+
+```bash
+version=$(build-release-avx2/shidare --version | cut -d' ' -f2)
+for arch in avx2 portable; do
+  python3 tools/package_release.py --engine build-release-$arch/shidare \
+    --eval-file work/models/shidare_v3_gen2b_512.nnue \
+    --output work/release/shidare-$version-linux-x86_64-$arch.zip
+done
+(cd work/release && sha256sum shidare-$version-linux-x86_64-*.zip > shidare-$version-SHA256SUMS)
+```
+
+公開する前に、開発機より glibc の古いディストリビューションのコンテナで ZIP を展開し、同梱の NNUE を自動で読み込むこと（`info string evaluation NNUE`）と、探索して `bestmove` を返すことを確かめます。
+
+```bash
+check=$(mktemp -d)
+for arch in avx2 portable; do
+  unzip -q work/release/shidare-$version-linux-x86_64-$arch.zip -d "$check"
+  docker run --rm --network none -v "$check":/c:ro ubuntu:24.04 sh -c \
+    "(printf 'usi\nisready\nposition startpos\ngo depth 8\n'; sleep 5; echo quit) | /c/shidare-$version-linux-x86_64-$arch/shidare" \
+    | grep -E 'evaluation NNUE|bestmove'
+done
+```
+
+最後に、タグを付けて GitHub のリリースを作ります。リリースノートには、ZIP の選び方（AVX2 対応 CPU なら avx2 版）、動作環境、使い方、同梱物、SHA-256 を書きます（[v1.0.0 のリリース](https://github.com/hnakada123/Shidare/releases/tag/v1.0.0)が例）。README の「ダウンロード」と紹介ページは最新のリリースを指すので、リンクを書き換える必要はありません。
+
+```bash
+git tag -a v$version -m "Shidare $version" && git push origin v$version
+gh release create v$version --verify-tag --title "Shidare $version" --notes-file release-notes.md \
+  work/release/shidare-$version-linux-x86_64-avx2.zip \
+  work/release/shidare-$version-linux-x86_64-portable.zip \
+  work/release/shidare-$version-SHA256SUMS
 ```
 
 `work/` は GitHub に上がらないため、世代を採用したら `work/training/` と `work/models/` をバックアップしてください。

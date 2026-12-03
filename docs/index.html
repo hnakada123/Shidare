@@ -20,6 +20,7 @@
     <nav class="site-nav" aria-label="サイト">
       <a class="nav-secondary" href="#features">機能</a>
       <a class="nav-secondary" href="#start">使い方</a>
+      <a class="nav-secondary" href="https://github.com/hnakada123/Shidare/releases/latest">ダウンロード</a>
       <a href="#training">学習</a>
       <a href="https://github.com/hnakada123/Shidare">GitHub</a>
     </nav>
@@ -44,7 +45,8 @@
       教師データの生成から学習、比較対局による採用判定までの道具も同じリポジトリにそろえています。
     </p>
     <div class="hero-actions">
-      <a class="button primary" href="#start">使い方を見る</a>
+      <a class="button primary" href="https://github.com/hnakada123/Shidare/releases/latest">Linux 版をダウンロード</a>
+      <a class="button" href="#start">使い方を見る</a>
       <a class="button" href="#training">学習と検証を見る</a>
     </div>
     <ul class="home-facts">
@@ -129,8 +131,8 @@
     <p class="section-lead">USI に対応した将棋 GUI に、単独のエンジンとして登録して使います。</p>
     <ol class="steps">
       <li>
-        <h3>ビルドする</h3>
-        <p>リポジトリを取得して CMake で<a href="#build">ビルド</a>します。実行ファイルは <code>build/shidare</code> です。AVX2 に対応した CPU では、<code>-DSHIDARE_ARCH=avx2</code> を付けたビルドで NNUE の推論が速くなります。</p>
+        <h3>入手する</h3>
+        <p>Linux（x86_64）では、NNUE を同梱した ZIP を <a href="https://github.com/hnakada123/Shidare/releases/latest">Releases</a> から入手できます。AVX2 に対応した CPU なら <code>avx2</code> 版、それ以外は <code>portable</code> 版を選び、ZIP 全体を展開します。ほかの OS では、リポジトリを取得して CMake で<a href="#build">ビルド</a>します（実行ファイルは <code>build/shidare</code>）。</p>
       </li>
       <li>
         <h3>将棋 GUI に登録する</h3>

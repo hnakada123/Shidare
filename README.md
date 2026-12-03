@@ -9,6 +9,10 @@
 
 C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰み探索、手作り評価関数（HCE）、独自形式の NNUE、および教師データ生成・学習・比較対局のツールを含みます。**既定の評価は HCE** です。ただし実行ファイルと同じ場所に `eval/shidare.nnue` があるとき（NNUE を同梱した配布 ZIP）は、`EvalFile` を指定しなくても `isready` でその NNUE を読み込みます。リポジトリからビルドした `build/shidare` の横には `eval/` がないため、HCE で動きます。棋力や段級位は外部の対局基準に対して未校正です。
 
+## ダウンロード
+
+Linux（x86_64）向けの実行ファイルを、NNUE を同梱した ZIP で [Releases](https://github.com/hnakada123/Shidare/releases/latest) に置いています。AVX2 対応 CPU なら `avx2` 版、それ以外は `portable` 版を選んでください（`grep -q -w avx2 /proc/cpuinfo && echo AVX2 対応` で確かめられます）。どちらも完全静的リンクなので、ディストリビューションや glibc の版に依存しません。ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の `shidare` を選びます。実行ファイルと `eval/` フォルダーの位置関係は変えないでください。ほかの OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
+
 ## ディレクトリ構成
 
 | パス | 内容 | Git |
@@ -22,7 +26,7 @@ C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰
 | `docs/index.html`、`docs/assets/` | 紹介ページ（GitHub Pages 用）と、そのスタイルシート・アイコン（`assets/icon/shidare-icon-small.svg` の写し） | 管理 |
 | `docs/dev/` | 開発記録（[NNUE 強化学習の記録](docs/dev/nnue_reinforcement_learning.md)、[今後の計画](docs/dev/future_rl_roadmap.md)） | 管理 |
 | `book/` | 定跡の生成記録と配布条件（[book/README.md](book/README.md)）。定跡本体は配布条件の確認まで除外 | 一部 |
-| `build/`、`build-avx2/` | CMake の出力。いつ消してもよい | 除外 |
+| `build/`、`build-avx2/`、`build-release-*/` | CMake の出力（`build-release-*/` は配布 ZIP 用の静的リンクビルド）。いつ消してもよい | 除外 |
 | `work/` | 学習データ・モデル・実験記録・配布 ZIP。作り直せないので消さないこと。GitHub に上がらないため、別途バックアップを推奨 | 除外 |
 | `.venv/`、`.venv-gpu/` | Python 仮想環境（CPU 用の NumPy/SciPy、GPU 学習用の PyTorch） | 除外 |
 
