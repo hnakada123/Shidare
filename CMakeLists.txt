@@ -167,6 +167,7 @@ if(SHIDARE_BUILD_TESTS)
         shidare_add_python_test(shidare_search_regressions test_search_regressions.py ${ENGINE} ${REFEREE})
         shidare_add_python_test(shidare_compare_books_tests test_compare_books.py ${ENGINE} ${REFEREE})
         shidare_add_python_test(shidare_package_release_tests test_package_release.py ${ENGINE})
+        shidare_add_python_test(shidare_fetch_model_tests test_fetch_model.py)
         execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
             RESULT_VARIABLE SHIDARE_HAVE_TUNING_PYTHON OUTPUT_QUIET ERROR_QUIET)
         if(SHIDARE_HAVE_TUNING_PYTHON EQUAL 0)

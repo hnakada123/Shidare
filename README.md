@@ -33,7 +33,7 @@ ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行�
 | `docs/dev/` | 開発記録（[NNUE 強化学習の記録](docs/dev/nnue_reinforcement_learning.md)、[今後の計画](docs/dev/future_rl_roadmap.md)） | 管理 |
 | `book/` | 定跡の生成記録と配布条件（[book/README.md](book/README.md)）。定跡本体は配布条件の確認まで除外 | 一部 |
 | `build/`、`build-avx2/`、`build-release-*/` | CMake の出力（`build-release-*/` は配布 ZIP 用の静的リンクビルド）。いつ消してもよい | 除外 |
-| `work/` | 学習データ・モデル・実験記録・配布 ZIP。作り直せないので消さないこと。GitHub に上がらないため、別途バックアップを推奨 | 除外 |
+| `work/` | 学習データ・モデル・実験記録・配布 ZIP。作り直せないので消さないこと。GitHub に上がらないため、別途バックアップを推奨。採用中の NNUE モデルは GitHub のモデル用リリースにもあり、`tools/fetch_model.py` で `work/models/` に取得できる | 除外 |
 | `.venv/`、`.venv-gpu/` | Python 仮想環境（CPU 用の NumPy/SciPy、GPU 学習用の PyTorch） | 除外 |
 
 ## ビルドと検証

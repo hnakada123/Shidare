@@ -126,7 +126,8 @@ def build_package(args):
     eval_file = getattr(args, 'eval_file', None)
     if eval_file:
         if not eval_file.is_file():
-            raise FileNotFoundError(f'EvalFile not found: {eval_file}')
+            raise FileNotFoundError(f'EvalFile not found: {eval_file} (work/ is not in Git; '
+                                    'run tools/fetch_model.py to download the adopted model into work/models/)')
         contents['eval/shidare.nnue'] = eval_file
     if (ROOT / 'README.md').is_file():
         contents['README.md'] = ROOT / 'README.md'

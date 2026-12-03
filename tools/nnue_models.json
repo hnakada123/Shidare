@@ -1,0 +1,13 @@
+{
+  "adopted": "shidare_v3_gen2a_final_512",
+  "models": {
+    "shidare_v3_gen2a_final_512": {
+      "description": "Gen 2A 最終モデル（v1.0.0 の配布 ZIP の eval/shidare.nnue と同じファイル）",
+      "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-gen2a-final/",
+      "files": {
+        "shidare_v3_gen2a_final_512.nnue": "e2c43de1a4b9d6b09443ffb76a2a435d0d4e5c5d320a81975a5f65a4fe59177f",
+        "shidare_v3_gen2a_final_512.json": "f62119d005b20e80a04daea1d23d8f98d9859ad31200e48068453342835cb05f"
+      }
+    }
+  }
+}

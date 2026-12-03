@@ -27,7 +27,7 @@ flowchart LR
   - `build-release-avx2/`・`build-release-portable/`（`-DSHIDARE_STATIC=ON`）: 配布 ZIP 用（§8 ステップ 4）
 - **成果物の置き場所**（`work/` は Git 管理外で GitHub にも上がらない。作り直せないので消さず、別途バックアップする）:
   - `work/training/`: 自己対局データ（`.sdata`）、各世代・各実験のモデル（`shidare_v3_*.nnue`）、ゲート対局の記録（`gate_*`・`confirm_*`・`final_*`）
-  - `work/models/`: 採用したモデル（現在は `shidare_v3_gen2a_final_512.nnue`）
+  - `work/models/`: 採用したモデル（現在は `shidare_v3_gen2a_final_512.nnue`）。1 ファイル 100 MB を超えて Git に入らないので、GitHub のモデル用リリース（プレリリース。現在はタグ `nnue-gen2a-final`）にも置き、名前と SHA-256 を `tools/nnue_models.json` に記録している。clone しただけの PC では `tools/fetch_model.py` で取得する（§8 ステップ 4）
   - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`）
   - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。v1.0.0 として GitHub に公開しているのは、Gen 2A 最終モデルを同梱した `shidare-1.0.0-linux-x86_64-avx2.zip`・`shidare-1.0.0-linux-x86_64-portable.zip`。2026-12-03 にビルド種別入りのフォルダー名で作り直して差し替えた（実行ファイル・NNUE・README は `v1.0.0` タグ時点のまま）。差し替え前の ZIP（展開先はどちらも `shidare-1.0.0-linux-x86_64-release/`）は `work/release/superseded-v1.0.0/` に残している。名前に版のない `shidare-linux-x86_64-*.zip`（2026-12-02 作成）は LICENSE を含まない公開前の ZIP
   - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
@@ -276,6 +276,17 @@ python3 tools/validate_matches.py --output work/training/gate_gen2b_vs_gen2a
 cp work/training/shidare_v3_gen2b_512.nnue work/training/shidare_v3_gen2b_512.json work/models/
 ```
 
+`work/` は Git に入らないので、ほかの PC（Windows・macOS で配布 ZIP を作る PC など）でも同じモデルを使えるよう、採用したモデルを GitHub のモデル用リリースに置きます。タグは `nnue-<世代>` とし、プレリリースかつ「最新」にしない設定で作ります（README の「ダウンロード」が指す最新のリリースを変えないため）。リリースノートは [`nnue-gen2a-final`](https://github.com/hnakada123/Shidare/releases/tag/nnue-gen2a-final) が例です。
+
+```bash
+gh release create nnue-gen2b --target main --prerelease --latest=false \
+  --title "NNUE モデル: Gen 2B（開発用）" --notes-file model-notes.md \
+  work/models/shidare_v3_gen2b_512.nnue work/models/shidare_v3_gen2b_512.json
+sha256sum work/models/shidare_v3_gen2b_512.nnue work/models/shidare_v3_gen2b_512.json
+```
+
+続いて `tools/nnue_models.json` にモデルを足し（`release_url` は `https://github.com/hnakada123/Shidare/releases/download/nnue-gen2b/`、`files` は上の SHA-256）、`adopted` をそのモデルの名前に変えてコミットします。`tools/fetch_model.py` はこの記録を見て、採用中のモデルを取得・検証します。
+
 GitHub のリリースは版ごとのタグ（`v<版>`）に付くので、新しいモデルを公開するときは先に `src/version.h` の版を上げます（README の記載も合わせる）。
 
 配布する実行ファイルは、そのタグのソースからビルドしたものに限ります（リリースノートで、タグのソースを実行ファイルに対応するソースとして示すため）。公開済みの版に別の OS の ZIP を後から足せるのは、その版のタグのソースがその OS で正しく動く場合だけです。v1.0.0 のタグには Windows で実行ファイルの場所を調べる処理がない（同梱の NNUE を自動で読み込めない）ので、Windows 版はこの処理を入れた v1.0.1 から配布します（v1.0.1 では、MSVC で avx2 版をビルドできるようにもした）。
@@ -341,12 +352,15 @@ otool -L build-release-portable/shidare   # /usr/lib の libc++ と libSystem �
 
 ZIP 内のフォルダー名（例: `shidare-1.0.0-linux-x86_64-avx2/`）は、版・OS・CPU・ビルド種別からできています。OS と CPU（`linux`・`windows`・`macos` と `x86_64`・`arm64`）は実行ファイルのヘッダーから、ビルド種別（avx2 / portable）は実行ファイル横の `CMakeCache.txt`（Visual Studio ではその 1 つ上）から読み取ります。そのため、ZIP を作るマシンの表記（`AMD64`・`Darwin` など）に左右されず、複数の ZIP を同じ場所に展開しても混ざりません。ビルド種別が分からない実行ファイルや `native` のビルドからは、配布用の ZIP を作りません。`--output` のファイル名もフォルダー名と同じ形にそろえます。ファイル名に版が入るので、既存の ZIP は上書きされません。
 
+同梱する NNUE は、`tools/nnue_models.json` に記録した採用中のモデル（現在は Gen 2A 最終モデル `shidare_v3_gen2a_final_512.nnue`）です。`tools/fetch_model.py` は、そのモデルを GitHub のモデル用リリースから `work/models/` に取得し、記録した SHA-256 で検証します。すでに `work/models/` にあれば検証だけをします。標準出力にはモデルのパスだけが出るので、そのまま `--eval-file` に渡します。clone しただけの PC でも、この手順でモデルがそろいます。
+
 ```bash
 # Linux（macOS では linux-x86_64 を macos-arm64 などに変える）
 version=$(build-release-portable/shidare --version | cut -d' ' -f2)
+model=$(python3 tools/fetch_model.py)
 for arch in avx2 portable; do
   python3 tools/package_release.py --engine build-release-$arch/shidare \
-    --eval-file work/models/shidare_v3_gen2b_512.nnue \
+    --eval-file "$model" \
     --output work/release/shidare-$version-linux-x86_64-$arch.zip
 done
 ```
@@ -354,9 +368,10 @@ done
 ```powershell
 # Windows
 $version = (& build-release-portable\Release\shidare.exe --version).Split(' ')[1]
+$model = py tools\fetch_model.py
 foreach ($arch in 'avx2', 'portable') {
   py tools\package_release.py --engine build-release-$arch\Release\shidare.exe `
-    --eval-file work\models\shidare_v3_gen2b_512.nnue `
+    --eval-file $model `
     --output work\release\shidare-$version-windows-x86_64-$arch.zip
 }
 ```
