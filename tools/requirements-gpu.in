@@ -1,0 +1,5 @@
+# GPU 学習環境（tools/setup_gpu_venv.sh が作る .venv-gpu）の直接の依存。
+# 実際に入れる版とハッシュは requirements-gpu.txt（`tools/setup_gpu_venv.sh --lock` で作り直す）。
+# GTX 1060（sm_61）は CUDA 12.4 までの PyTorch が必要。
+torch==2.6.0+cu124
+numpy>=2.0,<3.0

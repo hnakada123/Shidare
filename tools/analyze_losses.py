@@ -16,7 +16,7 @@ from shidare_tools.files import (changed_sources, code_fingerprint, digest_file,
                                  frozen_manifest, option_files, write_json)
 from shidare_tools.cli import positive
 from shidare_tools.usi import (Score, compare_scores, completed_iteration, is_book_hit, position_command,
-                               significant, teacher_record)
+                               searchmoves, significant, teacher_record)
 from shidare_tools.engines import Referee, Teacher, replay, teacher_move_comparison
 
 VERSION = 2
@@ -117,7 +117,7 @@ def annotate(record, referee):
 def search(teacher, command, nodes, moves=None):
     teacher.send('setoption name MultiPV value ' + ('2' if moves else '1'))
     teacher.send(command)
-    teacher.send(f'go nodes {nodes}' + (' searchmoves ' + ' '.join(moves) if moves else ''))
+    teacher.send(f'go nodes {nodes}' + searchmoves(moves))
     lines = teacher.until('bestmove ', timeout=120)
     if is_book_hit(lines):
         raise RuntimeError('Teacher unexpectedly used a book')

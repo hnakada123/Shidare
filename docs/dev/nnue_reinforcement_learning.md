@@ -95,7 +95,7 @@ flowchart LR
 
 ## 4. GPU 学習パイプライン
 
-実装ファイル: `tools/train_nnue_gpu.py`（学習の段取り）, `tools/nnue_v3_model.py`（PyTorch のモデルと書き出し用の畳み込み）, `tools/shidare_tools/nnue_v3.py`（PyTorch に依存しない量子化と SHIDNN01 v3/v4 の書き出し）, `tools/shidare_tools/sdata.py`（`libshidare_sdata.so` の ctypes 結合）, `tools/setup_gpu_venv.sh`（`.venv-gpu/` に Python 3.12 + PyTorch 2.6.0 / CUDA 12.4 の環境を作り、uv は `work/tools/` に置く）
+実装ファイル: `tools/train_nnue_gpu.py`（学習の段取り）, `tools/nnue_v3_model.py`（PyTorch のモデルと書き出し用の畳み込み）, `tools/shidare_tools/nnue_v3.py`（PyTorch に依存しない量子化と SHIDNN01 v3/v4 の書き出し）, `tools/shidare_tools/sdata.py`（`libshidare_sdata.so` の ctypes 結合）, `tools/setup_gpu_venv.sh`（`.venv-gpu/` に Python 3.12 + PyTorch 2.6.0 / CUDA 12.4 の環境を、ハッシュ固定の `tools/requirements-gpu.txt` から作る。uv がなければ `tools/requirements-uv.txt` の版を PyPI から `work/tools/` に入れる）
 
 ### 4.1 仮想 Factorizer と正則化設計
 `HalfKA_hm` の 104,098 特徴量を直接学習すると出現頻度の低い玉位置・駒配置で過学習しやすいため、学習時のみ入力特徴変換層を以下の合成和として表現し、エクスポート時に 1 枚の `int16` 重みテーブルへ畳み込みます：

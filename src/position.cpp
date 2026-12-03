@@ -687,7 +687,7 @@ bool Position::set_sfen(const std::string& sfen, bool tsume) {
     try {
         std::size_t used = 0;
         const int number = std::stoi(tokens[3], &used);
-        if (used != tokens[3].size() || number < 1) return false;
+        if (used != tokens[3].size() || number < 1 || number > kMaxSfenMoveNumber) return false;
         ply_count_ = number - 1;
     } catch (...) {
         return false;

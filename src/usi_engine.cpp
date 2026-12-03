@@ -86,6 +86,9 @@ void UsiEngine::handle_line(const std::string& line) {
                 if (!error.empty()) {
                     ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
                 } else {
+                    // 評価関数と置換表は探索スレッドが参照している。手順に反して探索中に最初の isready が
+                    // 届いた場合も、差し替える前に探索を止める（stop と同じく bestmove は返す）。
+                    stop_search(true);
                     evaluator_.set_nnue_model(std::move(model));
                     install_evaluator();
                     ProtocolOutput{} << "info string evaluation NNUE " << bundled_eval.string() << std::endl;

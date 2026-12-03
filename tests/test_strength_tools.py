@@ -178,6 +178,105 @@ class StrengthToolsTests(unittest.TestCase):
                 batch.run(args)
 
 
+class UsiInputTests(unittest.TestCase):
+    """入力データ由来の値で USI の行を増やせないこと、相手エンジンの出力で読み取りが止まらないこと。"""
+
+    def test_line_process_rejects_multi_line_commands(self):
+        from shidare_tools.usi import LineProcess
+        with LineProcess([sys.executable, '-c', 'import sys\nfor line in sys.stdin: print(line.strip(), flush=True)']) as echo:
+            for command in ('position startpos\nsetoption name EvalFile value x', 'isready\r', 'usi\0'):
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'single line'):
+                    echo.send(command)
+            echo.send('isready')
+            self.assertEqual(echo.receive(10), 'isready')
+
+    def test_move_lists_are_validated(self):
+        from shidare_tools.usi import position_command, searchmoves
+        self.assertEqual(position_command([]), 'position startpos')
+        self.assertEqual(position_command(None), 'position startpos')
+        self.assertEqual(position_command(['7g7f', 'P*5e', '8h2b+']), 'position startpos moves 7g7f P*5e 8h2b+')
+        self.assertEqual(searchmoves(()), '')
+        self.assertEqual(searchmoves(['2g2f', '7g7f']), ' searchmoves 2g2f 7g7f')
+        for bad in (['7g7f\nisready'], ['7g7f infinite'], [''], [None], ['7g7f+x']):
+            with self.subTest(moves=bad):
+                with self.assertRaisesRegex(ValueError, 'Invalid USI move'):
+                    position_command(bad)
+                with self.assertRaisesRegex(ValueError, 'Invalid USI move'):
+                    searchmoves(bad)
+
+    def test_non_utf8_engine_output_does_not_stop_the_reader(self):
+        from shidare_tools.usi import LineProcess
+        script = ("import sys\nsys.stdout.buffer.write(b'info string \\x82\\xa0\\x93\\xfa\\nbestmove 7g7f\\n')\n"
+                  "sys.stdout.flush()\nsys.stdin.read()\n")
+        with LineProcess([sys.executable, '-c', script]) as engine:
+            lines = engine.until('bestmove ', timeout=10)
+        self.assertEqual(lines[-1], 'bestmove 7g7f')
+        self.assertTrue(lines[0].startswith('info string '))
+
+    def test_reader_failure_is_reported_as_exit_not_timeout(self):
+        import queue
+        from types import SimpleNamespace
+        from shidare_tools.usi import LineProcess, ResponseFailure
+
+        def broken_stdout():
+            yield 'usiok\n'
+            raise UnicodeDecodeError('utf-8', b'\x82', 0, 1, 'invalid start byte')
+        reader = LineProcess.__new__(LineProcess)  # 子プロセスなしで読み取り処理だけを試す
+        reader.lines = queue.Queue()
+        reader.process = SimpleNamespace(stdout=broken_stdout())
+        with self.assertRaises(UnicodeDecodeError):
+            reader._read()
+        self.assertEqual(reader.receive(1), 'usiok')
+        with self.assertRaises(ResponseFailure) as failure:
+            reader.receive(1)
+        self.assertEqual(failure.exception.failure, 'engine_exit')
+
+    def test_teacher_positions_reject_injected_commands(self):
+        sent = []
+
+        class RecordingReferee:
+            def __init__(self, *args):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def state(self, command):
+                sent.append(command)
+                return dict(side='b', outcome='none', legal={'5e5d'}, sfen=command.split(' ', 2)[2])
+
+        class RecordingTeacher(RecordingReferee):
+            identity = ['id name fixture']
+            def send(self, command):
+                sent.append(command)
+            def analyze(self, command, go, timeout):
+                sent.append(command)
+                return '5e5d', dict(depth=4, score_cp=100)
+
+        sfen = '4k4/9/9/9/4P4/9/9/9/4K4 b - 1'
+        with tempfile.TemporaryDirectory() as temp:
+            positions = Path(temp) / 'positions.jsonl'
+            output = Path(temp) / 'teacher.jsonl'
+            args = teacher.argument_parser().parse_args([
+                '--engine', str(ENGINE), '--referee', str(REFEREE), '--output', str(output),
+                '--positions', str(positions), '--min-depth', '1'])
+            with patch.object(teacher, 'Teacher', RecordingTeacher), \
+                    patch.object(teacher, 'Referee', RecordingReferee):
+                for bad in (sfen + '\nsetoption name EvalFile value /tmp/attacker.nnue\nisready',
+                            sfen.replace(' 1', ' 2147483647'), 'not an sfen', 42):
+                    with self.subTest(sfen=bad):
+                        positions.write_text(json.dumps(dict(sfen=bad, source_game='g1')) + '\n')
+                        sent.clear()
+                        with self.assertRaisesRegex(ValueError, 'Invalid sfen on line 1'):
+                            teacher.generate(**vars(args))
+                        self.assertFalse(any('setoption' in command or 'position' in command for command in sent))
+                positions.write_text(json.dumps(dict(sfen=sfen, source_game='g1')) + '\n')
+                sent.clear()
+                report = teacher.generate(**vars(args))
+            self.assertEqual(report['statistics']['accepted'], 1)
+            self.assertIn('position sfen ' + sfen, sent)
+
+
 class ProvenanceTests(unittest.TestCase):
     def test_code_fingerprint_follows_static_imports_under_tools(self):
         from shidare_tools import files

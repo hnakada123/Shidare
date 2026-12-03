@@ -11,6 +11,8 @@ import math
 PIECES = 'PLNSGBRK'
 PROMOTED = {'P': 7, 'L': 8, 'N': 9, 'S': 10, 'B': 11, 'R': 12}
 HAND_LIMITS = (18, 4, 4, 4, 4, 2, 2)
+# エンジンの set_sfen と同じ手数の上限（src/position.h の kMaxSfenMoveNumber）。
+MAX_SFEN_MOVE_NUMBER = 1_000_000
 DECISIVE_CP = 29000
 
 
@@ -32,7 +34,7 @@ def parse_sfen(sfen):
     fields = sfen.split()
     if len(fields) != 4 or fields[1] not in ('b', 'w'):
         raise ValueError('Invalid SFEN fields')
-    if not fields[3].isdigit() or int(fields[3]) < 1:
+    if not (fields[3].isascii() and fields[3].isdigit()) or not 1 <= int(fields[3]) <= MAX_SFEN_MOVE_NUMBER:
         raise ValueError('Invalid SFEN move number')
     rows = fields[0].split('/')
     if len(rows) != 9:

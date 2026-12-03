@@ -20,6 +20,10 @@ enum class EnteringKingRule : int {
     TryRule,
 };
 
+// SFEN の手数（第 4 欄）の上限。実際の対局よりずっと大きく、以後の着手や探索で手数を足しても
+// int があふれない値にしておく。
+inline constexpr int kMaxSfenMoveNumber = 1000000;
+
 struct PositionRules {
     int max_moves_to_draw = 500;
     EnteringKingRule entering_king_rule = EnteringKingRule::CSARule24;

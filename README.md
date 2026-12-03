@@ -157,7 +157,8 @@ python tools/train_nnue.py \
 大規模な NNUE v3/v4 モデルの生成・学習には、C++ ネイティブ高速データ生成器 `shidare_datagen`（バイナリ `.sdata` 形式）および PyTorch CUDA 学習スクリプト `tools/train_nnue_gpu.py`（C++ 共有ライブラリ `libshidare_sdata.so` 連携・仮想ファクタライザ・SWA 対応）を使用できます。
 
 ```sh
-# 1. PyTorch CUDA 学習用仮想環境をセットアップ（.venv-gpu）
+# 1. PyTorch CUDA 学習用仮想環境をセットアップ（.venv-gpu）。
+#    tools/requirements-gpu.txt の版と SHA-256 に一致するものだけを入れる。版の更新は --lock で作り直す
 bash tools/setup_gpu_venv.sh
 
 # 2. Shidare 自身によるマルチスレッド自己対局データの生成（.sdata）

@@ -351,6 +351,22 @@ TEST_CASE(position_perft) {
     CHECK_EQ(perft(position, 3), 2702);
 }
 
+TEST_CASE(position_sfen_move_number_limit) {
+    // 手数は以後の着手・探索で足しても int があふれない範囲に限る（巨大な手数での符号付きオーバーフロー防止）。
+    const std::string board = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - ";
+    Position position;
+    CHECK(position.set_sfen(board + std::to_string(kMaxSfenMoveNumber)));
+    CHECK(position.apply_usi_move("7g7f"));
+    CHECK_EQ(position.ply_count(), kMaxSfenMoveNumber);
+    CHECK(position.to_sfen().size() > board.size());
+    for (const std::string& number : {std::to_string(kMaxSfenMoveNumber + 1),
+                                      std::to_string(std::numeric_limits<int>::max()),
+                                      std::string("99999999999999999999")}) {
+        CHECK_MSG(!position.set_sfen(board + number), number);
+        CHECK_MSG(!position.set_sfen(board + number, true), number);
+    }
+}
+
 TEST_CASE(position_special_rules) {
     Position position;
     // 打ち歩詰め: 1b に歩を打つと詰みなので合法手に含まれない

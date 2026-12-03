@@ -1,0 +1,3 @@
+# setup_gpu_venv.sh が uv を持たない環境で PyPI から入れる uv の版。
+# ハッシュは requirements-uv.txt（`tools/setup_gpu_venv.sh --lock` で作り直す）。
+uv==0.13.10

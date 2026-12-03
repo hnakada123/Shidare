@@ -270,6 +270,8 @@ class EngineTests(unittest.TestCase):
             'k8/9/9/9/9/9/9/9/9 b 999999999999P 1',
             'k8/9/9/9/9/9/9/9/+9 b - 1',
             'k8/9/9/9/9/9/9/9/9 b - 0',
+            'k8/9/9/9/9/9/9/9/9 b - 1000001',
+            'k8/9/9/9/9/9/9/9/9 b - 2147483647',
         ):
             with self.subTest(sfen=sfen):
                 self.assertEqual(self.solve(sfen)[0], 'invalid')

@@ -124,6 +124,15 @@ class PackageTests(unittest.TestCase):
                                   text=True, capture_output=True, check=True, cwd=outside)
             self.assertIn('info string evaluation NNUE', res2.stdout)
             self.assertIn('info string evaluation handcrafted', res2.stdout)
+            # 3) 手順に反して探索中に最初の isready が届いても、探索を止めて bestmove を返してから
+            #    NNUE に差し替える（探索スレッドが使う評価関数・置換表を探索中に入れ替えない）。
+            res3 = subprocess.run([str(engine)], input='usi\nposition startpos\ngo infinite\nisready\nquit\n',
+                                  text=True, capture_output=True, check=True, cwd=outside, timeout=60)
+            lines = res3.stdout.splitlines()
+            bestmoves = [i for i, line in enumerate(lines) if line.startswith('bestmove ')]
+            self.assertEqual(len(bestmoves), 1, res3.stdout)
+            self.assertLess(bestmoves[0], lines.index('readyok'))
+            self.assertIn('info string evaluation NNUE', res3.stdout)
 
 
 if __name__ == '__main__':

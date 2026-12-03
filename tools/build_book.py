@@ -19,7 +19,7 @@ from shidare_tools.cli import positive
 from shidare_tools.book import write_book
 from shidare_tools.engines import Engine
 from shidare_tools.usi import (LineProcess, ResponseFailure, START_KEY, completed_iteration, key, position_command,
-                               search_record)
+                               search_record, searchmoves)
 
 START_ROWS = [
     '-KY-KE-GI-KI-OU-KI-GI-KE-KY', '*-HI*****-KA*', '-FU' * 9,
@@ -240,7 +240,7 @@ def analyze_position(pos, executable, nodes):
     moves = sorted(set(requested) | {discovered['pv'][0]})
     # 比較対象を同じ完了深さで測る。候補探索への置換表の持越しも避ける。
     _, lines = search_lines(executable, dict(ANALYSIS_PROFILE, MultiPV=len(moves)), position,
-                            f'go nodes {nodes} searchmoves ' + ' '.join(moves))
+                            f'go nodes {nodes}' + searchmoves(moves))
     depth, infos = completed_iteration(lines, moves)
     if depth is None:
         return {'error': 'incomplete_search', 'engine': identity}

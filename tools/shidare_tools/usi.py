@@ -25,8 +25,10 @@ class ResponseFailure(RuntimeError):
 
 class LineProcess:
     def __init__(self, command):
+        # 他のエンジンは UTF-8 以外（Shift_JIS の info string など）も出しうる。1 バイトで読み取りを
+        # 止めないよう、読めないバイトは置換文字にする（指し手・評価値の行は ASCII なので影響しない）。
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=None, text=True, encoding='utf-8', bufsize=1)
+                                        stderr=None, text=True, encoding='utf-8', errors='replace', bufsize=1)
         self.lines = queue.Queue()
         self.reader = threading.Thread(target=self._read, daemon=True)
         try:
@@ -38,11 +40,17 @@ class LineProcess:
             raise
 
     def _read(self):
-        for line in self.process.stdout:
-            self.lines.put(line.rstrip('\r\n'))
-        self.lines.put(None)
+        try:
+            for line in self.process.stdout:
+                self.lines.put(line.rstrip('\r\n'))
+        finally:
+            # 読み取りが例外で止まっても、待っている側には終了として伝える（時間切れと誤認させない）。
+            self.lines.put(None)
 
     def send(self, line):
+        # 1 回の送信は 1 行。入力データ由来の改行で別の USI コマンドを差し込ませない。
+        if any(char in line for char in '\r\n\0'):
+            raise ValueError(f'USI command must be a single line: {line!r}')
         self.process.stdin.write(line + '\n')
         self.process.stdin.flush()
 
@@ -95,13 +103,29 @@ class LineProcess:
         self.close()
 
 
-def position_command(moves):
-    return 'position startpos' + (' moves ' + ' '.join(moves) if moves else '')
-
-
 MATE_SCORE = 30000
 DECISIVE_CP = 29000
 MOVE = re.compile(r'(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])')
+
+
+def usi_moves(moves):
+    """USI 形式の指し手の列を空白区切りにする。書式違い（空白や改行を含む値など）は ValueError。"""
+    moves = list(moves or ())
+    for move in moves:
+        if not isinstance(move, str) or not MOVE.fullmatch(move):
+            raise ValueError(f'Invalid USI move: {move!r}')
+    return ' '.join(moves)
+
+
+def position_command(moves):
+    text = usi_moves(moves)
+    return 'position startpos' + (' moves ' + text if text else '')
+
+
+def searchmoves(moves):
+    """go コマンドに付ける ' searchmoves ...'。moves が空なら空文字列。"""
+    text = usi_moves(moves)
+    return ' searchmoves ' + text if text else ''
 
 
 @total_ordering

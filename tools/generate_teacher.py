@@ -18,6 +18,7 @@ from shidare_tools.files import code_fingerprint, digest_file, option_files
 from shidare_tools.cli import positive
 from shidare_tools.usi import multipv_candidates, position_command
 from shidare_tools.engines import Referee, Teacher
+from shidare_tools.teacher_data import parse_sfen
 
 
 def sampling_offset(seed, game, interval):
@@ -110,13 +111,22 @@ def generate(*, engine, referee, output, positions=None, option=(), nodes=10000,
 
     with Teacher(engine, options) as teacher, Referee([str(referee.resolve())]) as judge:
         if positions:
-            for line in Path(positions).read_text().splitlines():
+            for number, line in enumerate(Path(positions).read_text().splitlines(), 1):
                 if not line.strip():
                     continue
                 source = json.loads(line)
                 if not source.get('source_game'):
                     raise ValueError('Every source position needs source_game')
-                command = 'position sfen ' + source['sfen']
+                # 入力の SFEN は 1 行の正しい SFEN に限る。改行入りの値で審判・教師へ別の USI コマンドを
+                # 差し込ませない（送信側の LineProcess.send でも改行を拒否する）。
+                sfen = source.get('sfen')
+                try:
+                    if not isinstance(sfen, str):
+                        raise ValueError('sfen must be a string')
+                    parse_sfen(sfen)
+                except ValueError as error:
+                    raise ValueError(f'Invalid sfen on line {number} of {positions}: {error}') from None
+                command = 'position sfen ' + ' '.join(sfen.split())
                 state = judge.state(command)
                 if state['outcome'] != 'none':
                     continue

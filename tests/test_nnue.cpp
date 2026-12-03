@@ -402,6 +402,8 @@ TEST_CASE(nnue_v3_rejects_saturating_weights) {
     CHECK(error.find("range") != std::string::npos);
 }
 
+constexpr int kHandLimitsForTest[7] = {18, 4, 4, 4, 4, 2, 2};
+
 TEST_CASE(nnue_v3_sdata_features_match) {
     // Verify SdataRecord encode/decode matches NnueModel::active_features_v3 bit-for-bit.
     const Position game = random_game(777, 160);
@@ -416,6 +418,26 @@ TEST_CASE(nnue_v3_sdata_features_match) {
     corrupt = record;
     corrupt.king_sq[1] = static_cast<std::int8_t>(kSquareCount);
     CHECK(!sdata_record_valid(corrupt));
+    // 持ち駒の枚数・駒の総数・盤上の駒の欄も検査する（特徴量を水増しした記録を拒否する）。
+    corrupt = record;
+    corrupt.hands[0][0] = 19;
+    CHECK(!sdata_record_valid(corrupt));
+    corrupt = record;
+    corrupt.hands[1][6] = 3;
+    CHECK(!sdata_record_valid(corrupt));
+    corrupt = record;
+    for (int c = 0; c < 2; ++c) {
+        for (int t = 0; t < 7; ++t) corrupt.hands[c][t] = static_cast<std::uint8_t>(kHandLimitsForTest[t]);
+    }
+    CHECK(!sdata_record_valid(corrupt));
+    if (record.piece_count > 0) {
+        corrupt = record;
+        corrupt.pieces[0] = static_cast<std::uint16_t>((record.pieces[0] & ~31U) | 29U);
+        CHECK(!sdata_record_valid(corrupt));
+        corrupt = record;
+        corrupt.pieces[0] = static_cast<std::uint16_t>((kSquareCount << 5) | (record.pieces[0] & 31U));
+        CHECK(!sdata_record_valid(corrupt));
+    }
     for (const Color perspective : {Color::Black, Color::White}) {
         auto expected = NnueModel::active_features_v3(game, perspective);
         std::int32_t buffer[128];

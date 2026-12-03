@@ -34,12 +34,27 @@ static_assert(sizeof(SdataRecord) == 112, "SdataRecord must be exactly 112 bytes
 
 // ファイルにはヘッダーがない（--append や連結で記録を足せるようにするため）。
 // 代わりに読み込み側で各記録の欄が値域内かを確かめ、別形式や壊れたファイルを弾く。
+// 盤上の駒・持ち駒も検査し、細工した記録で 1 局面の特徴量を学習側の上限（局面あたり 64 個）より
+// 増やせないようにする（上限を超えた局面は特徴量なしで学習に混ざってしまう）。
 inline bool sdata_record_valid(const SdataRecord& rec) {
     if (rec.piece_count > 40 || rec.stm > 1 || rec.wdl > 2 || rec.bucket > 7) return false;
     for (const int king : rec.king_sq) {
         if (king < -1 || king >= kSquareCount) return false;
     }
-    return true;
+    for (int i = 0; i < rec.piece_count; ++i) {
+        const int square = static_cast<int>(rec.pieces[i] >> 5);
+        const int code = static_cast<int>(rec.pieces[i] & 31);
+        if (code < 1 || code > 28 || square >= kSquareCount) return false;
+    }
+    // 将棋の駒は全部で 40 枚。盤上（玉を含む）と持ち駒の合計がそれを超える記録は作れない。
+    int total = rec.piece_count;
+    for (int c = 0; c < 2; ++c) {
+        for (int t = 0; t < 7; ++t) {
+            if (rec.hands[c][t] > nnue_features::kHandLimits[static_cast<std::size_t>(t + 1)]) return false;
+            total += rec.hands[c][t];
+        }
+    }
+    return total <= 40;
 }
 
 // 記録した駒から位相バケットを数え直す（v3_bucket_of と同じ定義。bucket 欄のない古い記録にも使える）。

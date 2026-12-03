@@ -327,6 +327,53 @@ class TrainingTests(unittest.TestCase):
             self.assertNotEqual(appended.returncode, 0)
             self.assertIn('not a multiple of 112', appended.stderr)
 
+    def test_shidare_datagen_reports_a_dead_usi_teacher(self):
+        import os
+        import subprocess
+        datagen = ENGINE.resolve().parent / 'shidare_datagen'
+        if not datagen.exists() or os.name == 'nt':
+            self.skipTest('shidare_datagen with --usi-teacher (POSIX) not built')
+        with tempfile.TemporaryDirectory() as temp:
+            # usi・isready には答え、最初の探索要求で終了する教師。
+            teacher = Path(temp) / 'dying_teacher'
+            teacher.write_text(f'#!{sys.executable}\n' + (
+                'import sys\n'
+                'for line in sys.stdin:\n'
+                '    command = line.strip()\n'
+                '    if command == "usi": print("id name dying\\nusiok", flush=True)\n'
+                '    elif command == "isready": print("readyok", flush=True)\n'
+                '    elif command.startswith("go"): sys.exit(0)\n'))
+            teacher.chmod(0o755)
+            out = Path(temp) / 'dead.sdata'
+            result = subprocess.run([
+                str(datagen), '--output', str(out), '--positions', '8', '--threads', '2',
+                '--usi-teacher', str(teacher),
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+            # SIGPIPE で黙って終わらず（-13）、理由を示して失敗し、記録の途中で切れたファイルを残さない。
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('USI teacher exited or stopped responding', result.stderr)
+            self.assertIn('FAILED: 2 worker(s)', result.stderr)
+            self.assertEqual(out.stat().st_size % 112, 0)
+
+    def test_shidare_datagen_convert_skips_unusable_scores(self):
+        import subprocess
+        datagen = ENGINE.resolve().parent / 'shidare_datagen'
+        if not datagen.exists():
+            self.skipTest('shidare_datagen not built')
+        sfen = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1'
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'teacher.jsonl'
+            # nan・inf・int を超える値は 0 cp などに化けさせず飛ばす。wdl の nan も同じ。
+            source.write_text(''.join(f'{{"sfen": "{sfen}", "score_cp": {score}, "source_game": "g{i}"}}\n'
+                                      for i, score in enumerate(('nan', 'inf', '-1e300', '4294967296', '120')))
+                              + f'{{"sfen": "{sfen}", "score_cp": 10, "wdl": nan, "source_game": "g9"}}\n')
+            out = Path(temp) / 'converted.sdata'
+            result = subprocess.run([str(datagen), '--convert-jsonl', str(source), '--output', str(out)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('wrote 1 records (5 skipped)', result.stderr)
+            self.assertEqual(out.stat().st_size, 112)
+
 
 def v3_features(position, perspective):
     """HalfKA_hm の有効特徴量（src/nnue_features.h と同じ定義）。perspective は 0=先手, 1=後手。"""

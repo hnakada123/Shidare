@@ -13,7 +13,7 @@ from pathlib import Path
 from shidare_tools.files import digest_file, fingerprint as files_fingerprint, frozen_manifest, read_json, write_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import (ResponseFailure, Score, compare_scores, is_book_hit, parse_search, position_command,
-                               significant as is_significant)
+                               searchmoves, significant as is_significant)
 from shidare_tools.engines import Player, Referee
 from shidare_tools.parallel import parallel_jobs
 
@@ -128,7 +128,7 @@ class AnalysisCache:
         with Player(self.args.engine, analysis=True, overrides=multipv) as engine:
             command = f'go nodes {request["nodes"]}'
             if candidates:
-                command += ' searchmoves ' + ' '.join(candidates)
+                command += searchmoves(candidates)
             search = engine.go(position_command(request['history']), command, timeout=300)
             if search['failure']:
                 raise ResponseFailure(search['failure'], search['lines'])

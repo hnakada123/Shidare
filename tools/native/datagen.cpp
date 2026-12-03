@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -230,7 +232,19 @@ public:
     // quick は開始局面の確認に使う浅い探索。position_command は同じ局面の USI の position コマンド。
     virtual TeacherResult analyze(const shogi::Position& position, const std::string& position_command,
                                   bool quick) = 0;
+    // 教師が使えなくなった（外部エンジンが終了した・書き込めない）。以後の結果は対局の判定に使えない。
+    virtual bool failed() const { return false; }
 };
+
+// 外部エンジンが返す "score cp N" の N。読めなければ nullopt。巨大な値は符号反転や abs で
+// あふれないよう丸める（記録の上限 --score-limit よりずっと大きいので、記録されないことは変わらない）。
+std::optional<int> parse_score_cp(const char* text) {
+    constexpr long long kBound = 1000000;
+    char* end = nullptr;
+    const long long value = std::strtoll(text, &end, 10);
+    if (end == text) return std::nullopt;
+    return static_cast<int>(std::clamp(value, -kBound, kBound));
+}
 
 class NativeTeacher final : public Teacher {
 public:
@@ -279,9 +293,22 @@ public:
     bool start() {
         int in_pipe[2]{-1, -1};
         int out_pipe[2]{-1, -1};
-        if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) return false;
+        // 他のワーカーが同時に起動する教師へパイプの端が漏れると、相手が終了しても EOF にならない。
+        // close-on-exec にして、各子プロセスには自分の標準入出力だけを渡す（dup2 先は継承される）。
+        const auto close_all = [&]() {
+            for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1]}) {
+                if (fd >= 0) close(fd);
+            }
+        };
+        if (!make_cloexec_pipe(in_pipe) || !make_cloexec_pipe(out_pipe)) {
+            close_all();
+            return false;
+        }
         const pid_t pid = fork();
-        if (pid < 0) return false;
+        if (pid < 0) {
+            close_all();
+            return false;
+        }
         if (pid == 0) {
             dup2(in_pipe[0], STDIN_FILENO);
             dup2(out_pipe[1], STDOUT_FILENO);
@@ -321,13 +348,15 @@ public:
         send("setoption name ResignValue value 99999");
         send("setoption name MaxMovesToDraw value 0");
         for (const auto& [name, value] : cfg_.usi_options) send("setoption name " + name + " value " + value);
-        return wait_ready();
+        return wait_ready() && !failed_;
     }
 
     void new_game() override {
         send("usinewgame");
         wait_ready();
     }
+
+    bool failed() const override { return failed_; }
 
     TeacherResult analyze(const shogi::Position& position, const std::string& position_command,
                           bool quick) override {
@@ -347,9 +376,11 @@ public:
                     continue;
                 }
                 if (const auto cp = line.find(" score cp "); cp != std::string::npos) {
-                    result.score_cp = std::atoi(line.c_str() + cp + 10);
-                    result.exact = true;
-                    result.decisive = false;
+                    if (const auto value = parse_score_cp(line.c_str() + cp + 10)) {
+                        result.score_cp = *value;
+                        result.exact = true;
+                        result.decisive = false;
+                    }
                 } else if (const auto mate = line.find(" score mate "); mate != std::string::npos) {
                     result.score_cp = line[mate + 12] == '-' ? -kMateScoreCp : kMateScoreCp;
                     result.exact = false;
@@ -362,7 +393,7 @@ public:
                 answered = true;
             }
         }
-        if (!answered) return TeacherResult{};  // エンジンが応答しない: 手番側の負けとして扱う
+        if (!answered) return TeacherResult{};  // エンジンが終了した: 呼び出し側が failed() で打ち切る
         if (best == "win") {
             result.terminal = {shogi::TerminalOutcome::Win, shogi::TerminalReason::DeclarationWin};
         } else if (best.empty() || best == "resign") {
@@ -388,14 +419,16 @@ private:
     }
 
     void send(const std::string& command) {
-        if (!to_child_) return;
-        std::fputs(command.c_str(), to_child_);
-        std::fputc('\n', to_child_);
-        std::fflush(to_child_);
+        if (!to_child_ || failed_) return;
+        // 終了したエンジンへの書き込みは EPIPE になる（SIGPIPE は main で無視している）。
+        if (std::fputs(command.c_str(), to_child_) == EOF || std::fputc('\n', to_child_) == EOF ||
+            std::fflush(to_child_) != 0) {
+            failed_ = true;
+        }
     }
 
     bool read_line(std::string& out) {
-        if (!from_child_) return false;
+        if (!from_child_ || failed_) return false;
         out.clear();
         char buf[1024];
         while (std::fgets(buf, sizeof(buf), from_child_)) {
@@ -405,7 +438,18 @@ private:
                 return true;
             }
         }
-        return !out.empty();
+        // 出力の終わり: エンジンが終了した。途中までの行は使わない。
+        failed_ = true;
+        return false;
+    }
+
+    static bool make_cloexec_pipe(int fds[2]) {
+#if defined(__linux__)
+        return pipe2(fds, O_CLOEXEC) == 0;
+#else
+        if (pipe(fds) != 0) return false;
+        return fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0;
+#endif
     }
 
     void close_process() {
@@ -429,6 +473,7 @@ private:
     pid_t pid_ = -1;
     FILE* to_child_ = nullptr;
     FILE* from_child_ = nullptr;
+    bool failed_ = false;
 };
 #endif
 
@@ -511,9 +556,23 @@ private:
     int draw_streak_ = 0;
 };
 
+// 出力の .sdata。バッファを通さず記録単位で書く（open_output を参照）。
+struct FileCloser {
+    void operator()(std::FILE* file) const {
+        if (file) std::fclose(file);
+    }
+};
+using OutputFile = std::unique_ptr<std::FILE, FileCloser>;
+
+bool write_records(std::FILE* out, const shogi::SdataRecord* records, std::size_t count) {
+    return count == 0 || std::fwrite(records, sizeof(shogi::SdataRecord), count, out) == count;
+}
+
 struct Totals {
     std::mutex out_mutex;
-    std::ofstream* out = nullptr;
+    std::FILE* out = nullptr;
+    std::atomic_bool write_failed{false};
+    std::atomic<int> teacher_failures{0};
     std::atomic<std::uint64_t> positions{0};
     std::atomic<std::uint64_t> games{0};
     std::atomic<std::uint64_t> black_wins{0};
@@ -527,7 +586,7 @@ class GameWorker {
 public:
     GameWorker(const DatagenConfig& cfg, const std::vector<std::string>& openings, Teacher& teacher,
                Totals& totals, int tid)
-        : cfg_(cfg), openings_(openings), teacher_(teacher), totals_(totals),
+        : cfg_(cfg), openings_(openings), teacher_(teacher), totals_(totals), tid_(tid),
           rng_(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL)) {
         rules_.max_moves_to_draw = cfg.max_plies;
         rules_.entering_king_rule = shogi::EnteringKingRule::CSARule24;
@@ -536,7 +595,8 @@ public:
     }
 
     void run() {
-        while (totals_.positions.load(std::memory_order_relaxed) < cfg_.target_positions) {
+        while (totals_.positions.load(std::memory_order_relaxed) < cfg_.target_positions &&
+               !totals_.write_failed.load(std::memory_order_relaxed) && !teacher_.failed()) {
             const std::uint64_t game_id = totals_.next_game_id.fetch_add(1, std::memory_order_relaxed);
             shogi::Position pos;
             pos.set_rules(rules_);
@@ -544,14 +604,22 @@ public:
             if (!choose_opening(pos, line)) continue;
             teacher_.new_game();
             const int black_wdl = play(pos, line, game_id);
+            // 教師が途中で使えなくなった対局は、勝敗も局面も信用できないので記録しない。
+            if (teacher_.failed()) break;
             finish_game(black_wdl);
+        }
+        if (teacher_.failed()) {
+            totals_.teacher_failures.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(totals_.out_mutex);
+            std::cerr << "[datagen] worker " << tid_
+                      << ": USI teacher exited or stopped responding; this worker stops\n";
         }
     }
 
 private:
     // 開始局面からランダムに数手進め、教師の浅い探索で互角に近い局面を選ぶ（8 回まで）。
     bool choose_opening(shogi::Position& pos, GameLine& line) {
-        for (int attempt = 0; attempt < 8; ++attempt) {
+        for (int attempt = 0; attempt < 8 && !teacher_.failed(); ++attempt) {
             std::string sfen;
             if (!openings_.empty()) sfen = openings_[rng_() % openings_.size()];
             if (sfen.empty() || !pos.set_sfen(sfen)) {
@@ -594,6 +662,7 @@ private:
             if (terminal.is_terminal()) return black_wdl_of(terminal, pos.side_to_move());
 
             const auto result = teacher_.analyze(pos, line.command(), false);
+            if (teacher_.failed()) return 1;  // run() が対局ごと捨てる
             if (!result.has_move) {
                 // 手がなく終局の理由も分からなければ、手番側の負けとする。
                 return result.terminal.is_terminal()
@@ -655,8 +724,12 @@ private:
         const std::uint64_t current = totals_.positions.load(std::memory_order_relaxed);
         if (current >= cfg_.target_positions) return;
         const std::uint64_t take = std::min<std::uint64_t>(records_.size(), cfg_.target_positions - current);
-        totals_.out->write(reinterpret_cast<const char*>(records_.data()),
-                           static_cast<std::streamsize>(take * sizeof(shogi::SdataRecord)));
+        if (totals_.write_failed.load(std::memory_order_relaxed)) return;
+        if (!write_records(totals_.out, records_.data(), static_cast<std::size_t>(take))) {
+            totals_.write_failed.store(true, std::memory_order_relaxed);
+            std::cerr << "[datagen] cannot write " << cfg_.output_path << "; stopping\n";
+            return;
+        }
         const std::uint64_t after = current + take;
         totals_.positions.store(after, std::memory_order_relaxed);
         if (games % 50 == 0 || after >= cfg_.target_positions) {
@@ -675,6 +748,7 @@ private:
     const std::vector<std::string>& openings_;
     Teacher& teacher_;
     Totals& totals_;
+    int tid_;
     std::mt19937_64 rng_;
     std::uniform_real_distribution<double> uniform_{0.0, 1.0};
     shogi::PositionRules rules_;
@@ -731,19 +805,35 @@ std::uint64_t fnv1a_64(const std::string& s) {
 }
 
 // 出力を開く。--append では既存ファイルが記録の途中で切れていないことを先に確かめる。
-bool open_output(const DatagenConfig& cfg, std::ofstream& out) {
+// 書き込みはバッファを通さず記録単位で行い、途中で止まってもファイルが記録の途中で切れないようにする。
+OutputFile open_output(const DatagenConfig& cfg) {
     if (cfg.append) {
         std::error_code ec;
         const auto size = std::filesystem::file_size(cfg.output_path, ec);
         if (!ec && size % sizeof(shogi::SdataRecord) != 0) {
             std::cerr << "Cannot append to " << cfg.output_path << ": size " << size << " is not a multiple of "
                       << sizeof(shogi::SdataRecord) << " bytes\n";
-            return false;
+            return nullptr;
         }
     }
-    out.open(cfg.output_path, std::ios::binary | (cfg.append ? std::ios::app : std::ios::trunc));
-    if (!out) {
+    OutputFile out(std::fopen(cfg.output_path.c_str(), cfg.append ? "ab" : "wb"));
+    if (!out || std::setvbuf(out.get(), nullptr, _IONBF, 0) != 0) {
         std::cerr << "Cannot open output file: " << cfg.output_path << "\n";
+        return nullptr;
+    }
+#if !defined(_WIN32)
+    // 教師の子プロセスに出力ファイルを継承させない（ワーカーを起動する前に開くので競合しない）。
+    if (fcntl(fileno(out.get()), F_SETFD, FD_CLOEXEC) != 0) {
+        std::cerr << "Cannot configure output file: " << cfg.output_path << "\n";
+        return nullptr;
+    }
+#endif
+    return out;
+}
+
+bool close_output(OutputFile out, const std::string& path) {
+    if (std::fclose(out.release()) != 0) {
+        std::cerr << "Cannot write output file: " << path << "\n";
         return false;
     }
     return true;
@@ -755,8 +845,15 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
         std::cerr << "Cannot open input JSONL: " << cfg.convert_jsonl_path << "\n";
         return 1;
     }
-    std::ofstream out;
-    if (!open_output(cfg, out)) return 1;
+    OutputFile out = open_output(cfg);
+    if (!out) return 1;
+    std::vector<shogi::SdataRecord> pending;
+    pending.reserve(4096);
+    const auto flush_pending = [&]() {
+        const bool ok = write_records(out.get(), pending.data(), pending.size());
+        pending.clear();
+        return ok;
+    };
     std::string line;
     std::uint64_t written = 0;
     std::uint64_t skipped = 0;
@@ -779,6 +876,11 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
         std::string perspective;
         const bool flip = extract_json_string(line, "perspective", perspective) && perspective == "black" &&
                           pos.side_to_move() == shogi::Color::White;
+        // nan・inf・int に収まらない値は llround で意味のない値になるため、記録せずに飛ばす。
+        if (!std::isfinite(score_d) || std::abs(score_d) > 1e9) {
+            ++skipped;
+            continue;
+        }
         if (flip) score_d = -score_d;
         const int score_cp = static_cast<int>(std::llround(score_d));
         if (std::abs(score_cp) > cfg.score_limit) {
@@ -788,6 +890,10 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
         std::uint8_t wdl = 1;
         double wdl_d = 0.5;
         if (extract_json_number(line, "wdl", wdl_d)) {
+            if (!std::isfinite(wdl_d)) {
+                ++skipped;
+                continue;
+            }
             wdl = wdl_d > 0.75 ? 2 : (wdl_d < 0.25 ? 0 : 1);
             if (flip) wdl = static_cast<std::uint8_t>(2 - wdl);
         }
@@ -800,10 +906,18 @@ int convert_jsonl_to_sdata(const DatagenConfig& cfg) {
             ++skipped;
             continue;
         }
-        out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+        pending.push_back(rec);
         ++written;
+        if (pending.size() >= 4096 && !flush_pending()) {
+            std::cerr << "Cannot write output file: " << cfg.output_path << "\n";
+            return 1;
+        }
     }
-    out.flush();
+    if (!flush_pending()) {
+        std::cerr << "Cannot write output file: " << cfg.output_path << "\n";
+        return 1;
+    }
+    if (!close_output(std::move(out), cfg.output_path)) return 1;
     std::cerr << "[convert-jsonl] wrote " << written << " records (" << skipped << " skipped) to "
               << cfg.output_path << "\n";
     return 0;
@@ -833,6 +947,10 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return parsed == 1 ? 0 : 2;
     }
+#if !defined(_WIN32)
+    // 教師エンジンが終了した後の書き込みで、プロセスごと黙って終わらないようにする（EPIPE で検出する）。
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     if (!cfg.convert_jsonl_path.empty()) return convert_jsonl_to_sdata(cfg);
 
     const bool usi_teacher = !cfg.usi_teacher_path.empty();
@@ -863,11 +981,11 @@ int main(int argc, char** argv) {
     std::vector<std::string> openings;
     if (!load_openings(cfg.opening_sfens_path, openings)) return 1;
 
-    std::ofstream out;
-    if (!open_output(cfg, out)) return 1;
+    OutputFile out = open_output(cfg);
+    if (!out) return 1;
 
     Totals totals;
-    totals.out = &out;
+    totals.out = out.get();
     totals.next_game_id.store(cfg.seed * 1000003ULL + 1ULL);
     totals.start = std::chrono::steady_clock::now();
 
@@ -877,6 +995,7 @@ int main(int argc, char** argv) {
         threads.emplace_back([&, tid] {
             const auto teacher = make_teacher(cfg, evaluator);
             if (!teacher) {
+                totals.teacher_failures.fetch_add(1, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(totals.out_mutex);
                 std::cerr << "[datagen] worker " << tid << " failed to start USI teacher\n";
                 return;
@@ -885,13 +1004,18 @@ int main(int argc, char** argv) {
         });
     }
     for (auto& thread : threads) thread.join();
-    out.flush();
-    out.close();
+    const bool closed = close_output(std::move(out), cfg.output_path);
 
     const double elapsed =
         std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals.start).count());
     std::cerr << "[datagen] DONE: " << totals.positions.load() << " positions from " << totals.games.load()
               << " games in " << std::fixed << std::setprecision(2) << elapsed << "s ("
               << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s)\n";
+    if (!closed || totals.write_failed.load()) return 1;
+    if (const int failures = totals.teacher_failures.load(); failures > 0) {
+        std::cerr << "[datagen] FAILED: " << failures << " worker(s) lost their USI teacher; "
+                  << "the output holds only games finished before that\n";
+        return 1;
+    }
     return 0;
 }
