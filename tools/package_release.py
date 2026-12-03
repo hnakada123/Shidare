@@ -160,6 +160,15 @@ def build_package(args):
         raise RuntimeError('Package input changed while reading')
     if hashes[executable] != engine_hash:
         raise RuntimeError('Engine changed while checking its version')
+    # リポジトリから同梱するテキストは、v<版> タグのファイルと同じバイト列で配る。Windows の core.autocrlf で
+    # CRLF に変わった作業ツリーから作るとタグと一致しないので、ZIP を作らずに止める（.gitattributes 参照）。
+    crlf = [name for name in sorted(payloads)
+            if (name in ('README.md', 'LICENSE') or (name.startswith('assets/banner/') and name.endswith('.svg')))
+            and b'\r\n' in payloads[name]]
+    if crlf:
+        raise ValueError(f'CRLF line endings in {", ".join(crlf)}, so the ZIP would not match the tagged source; '
+                         'with no uncommitted changes, check them out again with LF: '
+                         'git rm -r --cached -q . then git reset --hard -q')
     if args.book and (json.loads(payloads['book/shidare_book.json']) != metadata or
                       json.loads(payloads['book/redistribution.json']) != permission or
                       hashes['book/shidare_book.db'] != metadata['book_sha256']):

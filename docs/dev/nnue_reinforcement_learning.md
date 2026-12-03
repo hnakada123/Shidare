@@ -348,6 +348,8 @@ otool -L build-release-portable/shidare   # /usr/lib の libc++ と libSystem �
 
 配布 ZIP は、実行ファイルをビルドした OS の上で `work/release/` に作ります（`package_release.py` が実行ファイルを起動して版を確かめるため）。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README（冒頭のバナー `assets/banner/` を含む）、LICENSE（GPL-3.0）、USAGE.txt、manifest.json（同梱物の SHA-256）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。
 
+README、LICENSE、バナーは作業ツリーのファイルをそのまま入れ、ZIP の中身がタグのファイルとバイト単位で同じになるようにします。リポジトリの `.gitattributes` により、テキストファイルは OS や `core.autocrlf` の設定にかかわらず LF で取り出されます。ただし、`.gitattributes` を入れる前（v1.0.1 まで）に Windows で clone した作業ツリーには、CRLF のファイルが残っています。その場合は、コミットしていない変更がない状態で `git rm -r --cached -q .` と `git reset --hard -q` を続けて実行し、LF で取り出し直します（追跡していないファイルと `work/` はそのまま残ります。`git checkout-index --force` は、前回から変わっていないファイルを書き直さないので使えません）。`package_release.py` は、README・LICENSE・SVG のバナーが CRLF だと ZIP を作りません。
+
 ZIP 内のフォルダー名（例: `shidare-1.0.0-linux-x86_64-avx2/`）は、版・OS・CPU・ビルド種別からできています。OS と CPU（`linux`・`windows`・`macos` と `x86_64`・`arm64`）は実行ファイルのヘッダーから、ビルド種別（avx2 / portable）は実行ファイル横の `CMakeCache.txt`（Visual Studio ではその 1 つ上）から読み取ります。そのため、ZIP を作るマシンの表記（`AMD64`・`Darwin` など）に左右されず、複数の ZIP を同じ場所に展開しても混ざりません。ビルド種別が分からない実行ファイルや `native` のビルドからは、配布用の ZIP を作りません。`--output` のファイル名もフォルダー名と同じ形にそろえます。ファイル名に版が入るので、既存の ZIP は上書きされません。
 
 同梱する NNUE は、`tools/nnue_models.json` に記録した採用中のモデル（現在は Gen 2A 最終モデル `shidare_v3_gen2a_final_512.nnue`）です。`tools/fetch_model.py` は、そのモデルを GitHub のモデル用リリースから `work/models/` に取得し、記録した SHA-256 で検証します。すでに `work/models/` にあれば検証だけをします。標準出力にはモデルのパスだけが出るので、そのまま `--eval-file` に渡します。clone しただけの PC でも、この手順でモデルがそろいます。

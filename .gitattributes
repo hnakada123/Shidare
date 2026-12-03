@@ -1,0 +1,6 @@
+# 改行は、取り出す OS や core.autocrlf の設定にかかわらず LF にする。配布 ZIP（tools/package_release.py）は
+# 作業ツリーの README.md・LICENSE・assets/banner/*.svg をそのまま入れるので、Windows で CRLF に変わると
+# ZIP の中身が v<版> タグのファイルと一致しなくなる。
+* text=auto eol=lf
+*.png binary
+*.ico binary

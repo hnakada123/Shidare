@@ -14,6 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import zipfile
 
 from tool_imports import ROOT, TEXT
@@ -92,6 +93,28 @@ class PackageTests(unittest.TestCase):
                 for banner in ('assets/banner/shidare-banner.svg', 'assets/banner/shidare-banner-dark.svg'):
                     self.assertIn(banner, names)
                     self.assertIn(banner, report['files'])
+
+    def test_reject_crlf_text_from_repository(self):
+        # Windows の core.autocrlf で CRLF になった README などを入れると、ZIP の中身がタグのファイルと一致しない。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'assets' / 'banner').mkdir(parents=True)
+            (root / 'README.md').write_bytes(b'# Shidare\r\n')
+            (root / 'LICENSE').write_bytes(b'GPL\n')
+            (root / 'assets' / 'banner' / 'b.svg').write_bytes(b'<svg/>\r\n')
+            (root / 'assets' / 'banner' / 'b.png').write_bytes(b'\x89PNG\r\n\x1a\n')  # バイナリの CR LF は対象外
+            args = SimpleNamespace(engine=ENGINE, book=None, redistribution=None, purpose='release',
+                                   output=root / 'out' / 'engine.zip')
+            with mock.patch.object(package, 'ROOT', root):
+                with self.assertRaisesRegex(ValueError, r'CRLF line endings in README\.md, assets/banner/b\.svg,'):
+                    package.build_package(args)
+                self.assertFalse(args.output.exists())
+                (root / 'README.md').write_bytes(b'# Shidare\n')
+                (root / 'assets' / 'banner' / 'b.svg').write_bytes(b'<svg/>\n')
+                with contextlib.redirect_stdout(io.StringIO()): package.build_package(args)
+            with zipfile.ZipFile(args.output) as archive:
+                names = {name.split('/', 1)[1] for name in archive.namelist()}
+            self.assertLessEqual({'README.md', 'LICENSE', 'assets/banner/b.svg', 'assets/banner/b.png'}, names)
 
     def test_engine_target_from_header(self):
         # ZIP の名前と USAGE.txt の OS・CPU は、ZIP を作るマシンではなく実行ファイルのヘッダーから決める。
