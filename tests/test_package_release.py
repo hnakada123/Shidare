@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,43 @@ class PackageTests(unittest.TestCase):
                 for banner in ('assets/banner/shidare-banner.svg', 'assets/banner/shidare-banner-dark.svg'):
                     self.assertIn(banner, names)
                     self.assertIn(banner, report['files'])
+
+    def test_arch_from_engine_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / 'build'
+            build.mkdir()
+            engine = build / ENGINE.name
+            shutil.copy2(ENGINE, engine)
+            cache = build / 'CMakeCache.txt'
+            cache.write_text('SHIDARE_ARCH:STRING=avx2\n')
+            args = SimpleNamespace(engine=engine, book=None, redistribution=None, purpose='release',
+                                   output=root / 'engine.zip')
+            with contextlib.redirect_stdout(io.StringIO()): report = package.build_package(args)
+            self.assertEqual(report['arch'], 'avx2')
+            with zipfile.ZipFile(args.output) as archive:
+                # avx2版とportable版を同じ場所に展開しても混ざらないよう、フォルダー名に種別が入る。
+                tops = {name.split('/', 1)[0] for name in archive.namelist()}
+                self.assertEqual(len(tops), 1, tops)
+                top = tops.pop()
+                self.assertTrue(top.endswith('-avx2'), top)
+                self.assertIn('AVX2版です。', archive.read(f'{top}/USAGE.txt').decode('utf-8'))
+                self.assertEqual(json.loads(archive.read(f'{top}/manifest.json'))['arch'], 'avx2')
+            args.arch = 'portable'
+            with self.assertRaisesRegex(ValueError, 'SHIDARE_ARCH=avx2'): package.build_package(args)
+            del args.arch
+            cache.write_text('SHIDARE_ARCH:STRING=native\n')
+            with self.assertRaisesRegex(ValueError, 'native'): package.build_package(args)
+            cache.unlink()
+            with self.assertRaisesRegex(ValueError, '--arch'): package.build_package(args)
+            # 配置確認用なら種別が分からなくても作れる（フォルダー名に種別は入らない）。
+            args.purpose = 'preview'
+            with contextlib.redirect_stdout(io.StringIO()): report = package.build_package(args)
+            self.assertIsNone(report['arch'])
+            with zipfile.ZipFile(args.output) as archive:
+                top = archive.namelist()[0].split('/', 1)[0]
+                self.assertTrue(top.endswith('-preview'), top)
+                self.assertNotIn('avx2', top)
 
     def test_bundled_nnue_autoload_from_unrelated_cwd(self):
         import numpy as np

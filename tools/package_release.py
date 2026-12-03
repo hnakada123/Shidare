@@ -12,9 +12,54 @@ import zipfile
 from shidare_tools.files import digest_file, read_json
 
 ROOT = Path(__file__).resolve().parents[1]
+ARCHES = ('portable', 'avx2', 'native')
+
+
+def configured_arch(engine):
+    """実行ファイルを作ったCMakeビルドのSHIDARE_ARCHを返す。ビルドディレクトリの外にあればNone。"""
+    directory = engine.resolve().parent
+    # Visual Studio などの複数構成ビルドでは、実行ファイルが build/Release/ に置かれる。
+    for candidate in (directory, directory.parent):
+        cache = candidate / 'CMakeCache.txt'
+        if cache.is_file():
+            for line in cache.read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('SHIDARE_ARCH:'):
+                    return line.split('=', 1)[1].strip()
+            return None
+    return None
+
+
+def resolve_arch(args):
+    """同梱する実行ファイルのビルド種別（avx2/portable）を決め、配布してよいか確かめる。"""
+    requested = getattr(args, 'arch', None)
+    built = configured_arch(args.engine)
+    if requested and built and requested != built:
+        raise ValueError(f'--arch {requested} differs from SHIDARE_ARCH={built} of the engine build')
+    arch = requested or built
+    if args.purpose == 'release':
+        if not arch:
+            raise ValueError('Cannot tell the SHIDARE_ARCH of the engine; pass --arch')
+        if arch == 'native':
+            raise ValueError('SHIDARE_ARCH=native builds may not run on other CPUs; release portable or avx2 builds')
+    return arch
+
+
+def arch_usage(arch):
+    """USAGE.txtで、どのCPU向けのビルドかを説明する行。"""
+    if arch == 'avx2':
+        return ['AVX2版です。AVX2に対応していないCPUでは起動できません。その場合はportable版を使ってください。']
+    if arch == 'portable':
+        line = 'portable版です。特定のCPU拡張命令を使わずにビルドしています。'
+        if platform.machine().lower() in ('x86_64', 'amd64'):
+            line += 'AVX2対応CPUではavx2版のほうがNNUEの計算が速くなります。'
+        return [line]
+    if arch == 'native':
+        return ['ビルドしたPC専用の最適化（native）を使っています。ほかのPCでは起動できないことがあります。']
+    return []
 
 
 def build_package(args):
+    arch = resolve_arch(args)
     engine_hash = digest_file(args.engine)
     version = subprocess.run([str(args.engine.resolve()), '--version'], check=True,
                              capture_output=True, text=True).stdout.strip()
@@ -63,8 +108,10 @@ def build_package(args):
                       json.loads(payloads['book/redistribution.json']) != permission or
                       hashes['book/shidare_book.db'] != metadata['book_sha256']):
         raise RuntimeError('Book or permission metadata changed while validating')
-    usage = [version, f'{platform.system()} / {platform.machine()}', '',
+    target = ' / '.join([platform.system(), platform.machine()] + ([arch] if arch else []))
+    usage = [version, target, '',
              'ZIP全体を展開し、将棋GUIのUSIエンジン登録で同梱の実行ファイルを選んでください。']
+    usage.extend(arch_usage(arch))
     if eval_file:
         usage.extend(['実行ファイルとevalフォルダーの位置関係を保ってください。',
                       '同梱のNNUE評価関数（eval/shidare.nnue）は起動時に自動で読み込まれます。'])
@@ -79,13 +126,15 @@ def build_package(args):
     payloads['USAGE.txt'] = ('\n'.join(usage) + '\n').encode('utf-8')
     hashes['USAGE.txt'] = hashlib.sha256(payloads['USAGE.txt']).hexdigest()
     report = {'schema_version': 1, 'engine_version': version, 'purpose': args.purpose,
-              'platform': platform.system(), 'machine': platform.machine(),
+              'platform': platform.system(), 'machine': platform.machine(), 'arch': arch,
               'eval_included': eval_file is not None,
               'book_included': args.book is not None,
               'book_redistribution_confirmed': bool(confirmed),
               'files': hashes,
               'instructions': 'Extract the entire directory. Keep eval/ and book/ next to the executable. Select that executable in the USI GUI.'}
-    label = f'shidare-{match[1]}-{platform.system().lower()}-{platform.machine()}-{args.purpose}'
+    # 展開先のフォルダー名。avx2版とportable版を同じ場所に展開しても混ざらないよう、ビルド種別を入れる。
+    label = '-'.join(['shidare', match[1], platform.system().lower(), platform.machine()]
+                     + ([arch] if arch else []) + (['preview'] if args.purpose == 'preview' else []))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temp = args.output.with_name(args.output.name + '.tmp')
     payloads['manifest.json'] = (json.dumps(report, ensure_ascii=False, indent=2) + '\n').encode()
@@ -104,6 +153,8 @@ def build_package(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', type=Path, default=Path('build/shidare'))
+    parser.add_argument('--arch', choices=ARCHES,
+                        help='engine build type; read from CMakeCache.txt next to the engine when omitted')
     parser.add_argument('--eval-file', type=Path)
     parser.add_argument('--book', type=Path)
     parser.add_argument('--redistribution', type=Path, default=ROOT / 'book/redistribution.json')
