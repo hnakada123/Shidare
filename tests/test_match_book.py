@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for book/no-book paired match adjudication and accounting."""
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tool_imports import ROOT
+from tool_imports import ROOT, TEXT
 import match_book as match
 from shidare_tools.stats import book_score
 
@@ -88,7 +89,7 @@ class AccountingTests(unittest.TestCase):
                 for move in moves:
                     sfens.append(referee.state('move ' + move)['sfen'])
             db_path = root / 'work.sqlite'
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db, db:
                 db.execute('CREATE TABLE metadata (key TEXT, value TEXT)')
                 db.execute('INSERT INTO metadata VALUES (?, ?)', ('corpus_sha256', json.dumps('test')))
                 db.execute('CREATE TABLE games (id TEXT, moves TEXT, sfens TEXT, holdout INTEGER)')
@@ -146,7 +147,7 @@ class AccountingTests(unittest.TestCase):
                 '--book', str(book), '--openings', str(openings), '--output', str(root / 'run'),
                 '--nodes', '1000', '--max-plies', '12', '--workers', '2']
             subprocess.run(command, check=True, capture_output=True)
-            again = subprocess.run(command, check=True, capture_output=True, text=True)
+            again = subprocess.run(command, check=True, capture_output=True, **TEXT)
             self.assertIn('2 cached, 0 pending', again.stdout)
             report = match.read_json(root / 'run/summary.json')
             self.assertTrue(report['complete'])
@@ -175,7 +176,7 @@ class AccountingTests(unittest.TestCase):
                        '--openings', str(openings), '--output', str(root / 'run'),
                        '--nodes', '1000', '--max-plies', '8', '--workers', '2']
             subprocess.run(command, check=True, capture_output=True)
-            again = subprocess.run(command, check=True, capture_output=True, text=True)
+            again = subprocess.run(command, check=True, capture_output=True, **TEXT)
             self.assertIn('2 cached, 0 pending', again.stdout)
             report = match.read_json(root / 'run/summary.json')
             stats = report['conditions']['1000']['holdout']

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tool_imports import ROOT
+from tool_imports import ROOT, TEXT
 import compare_books as league
 import validate_book_comparison as audit
 import validate_generated_book as book_audit
@@ -115,7 +115,7 @@ class LeagueTests(unittest.TestCase):
                         self.assertEqual(event['clock_after_ms'], remaining)
                         self.assertEqual(event['charged_ms'], spent)
                         self.assertEqual(event['accepted'], not expired)
-            again = subprocess.run(command, check=True, capture_output=True, text=True)
+            again = subprocess.run(command, check=True, capture_output=True, **TEXT)
             self.assertEqual(again.stdout.count('0 pending'), 2)
 
             # 時計と定跡ヒットの改ざんを、それぞれ再生検証が拒否する。

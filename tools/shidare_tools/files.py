@@ -1,12 +1,24 @@
 """ファイルのハッシュ、原子的な書き込み、JSON、凍結した設定（manifest）の扱い。"""
 import ast
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 
 TOOLS = Path(__file__).resolve().parents[1]
+
+
+@contextmanager
+def connect_database(path, **kwargs):
+    """sqlite3 の接続。抜けるときにコミット（例外ならロールバック）し、接続を閉じる。
+
+    sqlite3.Connection の with はトランザクションを終えるだけで閉じない。開いたままのファイルは
+    Windows では削除・置き換えできないので、一時ディレクトリの片付けや置き換えの前に必ず閉じる。
+    """
+    with closing(sqlite3.connect(path, **kwargs)) as db, db:
+        yield db
 
 
 def digest_file(path):

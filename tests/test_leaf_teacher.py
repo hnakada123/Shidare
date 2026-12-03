@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Leaf labels must follow legal diagnostic PVs and preserve source-game splits."""
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -177,7 +178,7 @@ class LeafTeacherTests(unittest.TestCase):
             with patch.object(leaf, 'LeafWorker', Worker):
                 with self.assertRaisesRegex(RuntimeError, 'interrupted'):
                     leaf.run(args)
-            with sqlite3.connect(args.output / 'work.sqlite') as db:
+            with closing(sqlite3.connect(args.output / 'work.sqlite')) as db, db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM work').fetchone()[0], 4)
             calls.clear()
             Worker.transform = lambda self, row: (calls.append(row['source_game']) or

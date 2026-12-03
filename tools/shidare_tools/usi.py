@@ -34,9 +34,15 @@ class LineProcess:
         try:
             self.reader.start()
         except BaseException:
-            # __enter__ より前の失敗でも子プロセスとパイプを残さない。
+            # __enter__ より前の失敗でも子プロセスとパイプを残さない。communicate() は Windows では
+            # 読み取りスレッドを起動するので、スレッドを起動できないこの場面では使わない。
             self.process.kill()
-            self.process.communicate()
+            for pipe in (self.process.stdin, self.process.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            self.process.wait()
             raise
 
     def _read(self):

@@ -5,9 +5,8 @@ from collections import Counter
 import json
 from pathlib import Path
 import random
-import sqlite3
 
-from shidare_tools.files import digest_file, frozen_manifest, read_json
+from shidare_tools.files import connect_database, digest_file, frozen_manifest, read_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import key
 
@@ -22,7 +21,7 @@ def prepare(args):
             if 'sfen' in opening: excluded_positions.add(key(opening['sfen']))
             if 'source_game' in opening: excluded_games.add(opening['source_game'])
     pools = {n: {} for n in (4, 6, 8)}
-    with sqlite3.connect(f'file:{args.work_db.resolve()}?mode=ro', uri=True) as db:
+    with connect_database(f'file:{args.work_db.resolve()}?mode=ro', uri=True) as db:
         corpus = json.loads(db.execute("SELECT value FROM metadata WHERE key='corpus_sha256'").fetchone()[0])
         for game, encoded_moves, encoded_sfens in db.execute('SELECT id,moves,sfens FROM games WHERE holdout=1 ORDER BY id'):
             if game in excluded_games:

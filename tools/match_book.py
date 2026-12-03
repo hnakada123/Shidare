@@ -10,11 +10,10 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import random
-import sqlite3
 import statistics
 import time
 
-from shidare_tools.files import digest_file, fingerprint, frozen_manifest, read_json, write_json
+from shidare_tools.files import connect_database, digest_file, fingerprint, frozen_manifest, read_json, write_json
 from shidare_tools.cli import positive
 from shidare_tools.usi import key
 from shidare_tools.engines import Player, Referee
@@ -29,7 +28,7 @@ def prepare(args):
     pools = {n: {} for n in (2, 4, 6, 8)}
     exclude_path = getattr(args, 'exclude_openings', None)
     excluded = {key(o['sfen']) for o in read_json(exclude_path)['openings'] if 'sfen' in o} if exclude_path else set()
-    with sqlite3.connect(f'file:{args.work_db.resolve()}?mode=ro', uri=True) as db:
+    with connect_database(f'file:{args.work_db.resolve()}?mode=ro', uri=True) as db:
         metadata = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM metadata')}
         for game_id, moves_text, sfens_text in db.execute(
                 'SELECT id,moves,sfens FROM games WHERE holdout=1 ORDER BY id'):

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-import tool_imports  # noqa: F401  tools/ を import 経路に入れる
+from tool_imports import TEXT  # tools/ も import 経路に入る
 try:
     import numpy as np
     import train_nnue as trainer
@@ -41,6 +41,7 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(manifest['clipped_positions'], 1)
             _, y, _, vy, _ = nnue_data.open_prepared(root / 'data')
             values = np.concatenate((y, vy)) * 600 + 12
+            del y, vy  # memmap を閉じる（開いたままだと Windows では一時ディレクトリを消せない）
             np.testing.assert_allclose(sorted(values), [-4500] * 17 + [6000], atol=.001)
             with self.assertRaisesRegex(ValueError, 'score_clip'):
                 nnue_data.prepare([source], root / 'bad', score_clip_cp=30000)
@@ -154,6 +155,8 @@ class TrainingTests(unittest.TestCase):
                                    batch_size=16, learning_rate=.003, seed=42)
             self.assertEqual(report['hidden'], 64)
             self.assertEqual(report['training_positions'], len(y))
+            # memmap の参照を残すとファイルが開いたままになり、Windows では一時ディレクトリを消せない。
+            del x, y, vx, vy, train, val, indices, targets, active, target
             # A damaged shard must fail before training reads any features.
             with (dataset / 'train.bin').open('r+b') as file:
                 file.write(b'xxxx')
@@ -323,7 +326,7 @@ class TrainingTests(unittest.TestCase):
             appended = subprocess.run([
                 str(datagen), '--output', str(truncated), '--append', '--positions', '8',
                 '--threads', '1', '--nodes', '200', '--depth', '4', '--seed', '5',
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **TEXT)
             self.assertNotEqual(appended.returncode, 0)
             self.assertIn('not a multiple of 112', appended.stderr)
 
@@ -348,7 +351,7 @@ class TrainingTests(unittest.TestCase):
             result = subprocess.run([
                 str(datagen), '--output', str(out), '--positions', '8', '--threads', '2',
                 '--usi-teacher', str(teacher),
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **TEXT, timeout=60)
             # SIGPIPE で黙って終わらず（-13）、理由を示して失敗し、記録の途中で切れたファイルを残さない。
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn('USI teacher exited or stopped responding', result.stderr)
@@ -369,7 +372,7 @@ class TrainingTests(unittest.TestCase):
                               + f'{{"sfen": "{sfen}", "score_cp": 10, "wdl": nan, "source_game": "g9"}}\n')
             out = Path(temp) / 'converted.sdata'
             result = subprocess.run([str(datagen), '--convert-jsonl', str(source), '--output', str(out)],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **TEXT, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('wrote 1 records (5 skipped)', result.stderr)
             self.assertEqual(out.stat().st_size, 112)

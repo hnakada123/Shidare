@@ -2,13 +2,14 @@
 """Paired strength-test controls, resume/audit, clock failures, and pentanomial SPRT."""
 import argparse
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from tool_imports import ROOT
+from tool_imports import ROOT, TEXT
 import match_search as match
 from shidare_tools.stats import constrained_distribution, pentanomial_llr
 
@@ -95,12 +96,12 @@ class IntegrationTests(unittest.TestCase):
                    '--referee', str(REFEREE), '--openings', str(self.openings),
                    '--output', str(self.directory / name), '--max-plies', '6', '--workers', '1',
                    *controls, *extra]
-        return subprocess.run(command, capture_output=True, text=True, check=check, timeout=40)
+        return subprocess.run(command, capture_output=True, **TEXT, check=check, timeout=40)
 
     def validate(self, name, check=True):
         return subprocess.run([sys.executable, '-B', str(ROOT / 'tools/validate_matches.py'),
                                '--output', str(self.directory / name), '--referee', str(REFEREE)],
-                              capture_output=True, text=True, check=check, timeout=20)
+                              capture_output=True, **TEXT, check=check, timeout=20)
 
     def games(self, name):
         return [match.read_json(p) for p in sorted((self.directory / name / 'games').glob('*.json'))]
@@ -108,7 +109,7 @@ class IntegrationTests(unittest.TestCase):
     def fake(self, response):
         path = self.directory / f'fake_{response}.py'
         path.write_text('''#!/usr/bin/env python3
-import sys, time
+import sys
 for raw in sys.stdin:
     line = raw.strip()
     if line == 'usi':
@@ -122,9 +123,16 @@ for raw in sys.stdin:
 ''' + {'resign': "        print('bestmove resign', flush=True)\n",
        'illegal': "        print('bestmove 7g7e', flush=True)\n",
        'exit': "        sys.exit(0)\n",
-       'timeout': "        time.sleep(10)\n"}[response])
+       # 応答しないまま入力の終わりを待つ。眠るだけだと、Windows で起動用の cmd.exe だけが kill されたとき
+       # 残った Python がパイプを持ち続ける。
+       'timeout': "        sys.stdin.read()\n"}[response])
         path.chmod(0o755)
-        return path
+        if os.name != 'nt':
+            return path
+        # Windows は .py を直接実行できないので、同じ名前の .cmd から同じ Python で起動する。
+        launcher = path.with_suffix('.cmd')
+        launcher.write_text(f'@"{sys.executable}" -B "%~dpn0.py" %*\n')
+        return launcher
 
     def test_all_opening_prefixes_are_legal(self):
         suite = match.load_openings(ROOT / 'tests/fixtures/search_openings.json', REFEREE)

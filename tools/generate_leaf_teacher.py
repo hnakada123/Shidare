@@ -14,11 +14,10 @@ import itertools
 import json
 import math
 from pathlib import Path
-import sqlite3
 import threading
 
-from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, fingerprint,
-                                 frozen_manifest, option_files, output_lock, write_json)
+from shidare_tools.files import (changed_sources, code_fingerprint, connect_database, digest_file, digest_files,
+                                 fingerprint, frozen_manifest, option_files, output_lock, write_json)
 from shidare_tools.cli import positive
 from shidare_tools.usi import position_command
 from shidare_tools.engines import Referee, Teacher, replay
@@ -268,7 +267,7 @@ def run(args):
                     registry.append(local.worker)
             return local.worker.transform(row)
         statistics = Counter()
-        with sqlite3.connect(args.output / 'work.sqlite') as db, ExitStack() as input_stack:
+        with connect_database(args.output / 'work.sqlite') as db, ExitStack() as input_stack:
             source_referee = input_stack.enter_context(Referee([str(args.referee.resolve())]))
             db.execute('PRAGMA cache_size=-8192')
             db.execute('CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, payload TEXT, checksum TEXT) WITHOUT ROWID')
