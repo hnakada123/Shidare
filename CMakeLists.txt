@@ -20,6 +20,24 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
+# 配布用ビルド: 実行ファイルを OS 標準のライブラリ以外に依存させない。Linux と MinGW は完全静的リンク
+# （glibc の版にも依存しない）、MSVC は C/C++ ランタイムを静的リンクする（VC++ 再頒布可能パッケージが不要）。
+# macOS は完全な静的リンクができないため受け付けない（CMAKE_OSX_DEPLOYMENT_TARGET で対応する版を決める）。
+# ランタイムの選択は組み込み側と揃える必要があるので、Shidare 自体をビルドするときだけ選べる。
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    option(SHIDARE_STATIC "配布用に実行ファイルを静的リンクする" OFF)
+endif()
+if(SHIDARE_STATIC)
+    if(APPLE)
+        message(FATAL_ERROR "macOS では静的リンクできません。SHIDARE_STATIC を外し、"
+                            "CMAKE_OSX_DEPLOYMENT_TARGET で対応する macOS の版を指定してください")
+    endif()
+    if(MSVC)
+        # 対象を作る前に設定する（各対象の MSVC_RUNTIME_LIBRARY の初期値になる）。
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+endif()
+
 # 詰み探索ライブラリ。GUI（ShogiBoardQ など）が詰み探索だけを組み込むための単位で、
 # 詰み探索が依存する局面実装（position.cpp）も含む。名前は組み込み側から見た役割を表す。
 add_library(shidare_tsume STATIC src/position.cpp src/tsume.cpp)
@@ -166,6 +184,12 @@ set_property(CACHE SHIDARE_ARCH PROPERTY STRINGS portable avx2 native)
 foreach(target IN LISTS SHIDARE_TARGETS)
     # 組み込み側が Qt の自動生成を全体で有効にしていても、Shidare の対象には使わない。
     set_target_properties(${target} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(SHIDARE_STATIC AND NOT MSVC)
+        get_target_property(SHIDARE_TARGET_TYPE ${target} TYPE)
+        if(SHIDARE_TARGET_TYPE STREQUAL "EXECUTABLE")
+            target_link_options(${target} PRIVATE -static)
+        endif()
+    endif()
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /utf-8)
         if(SHIDARE_ARCH STREQUAL "avx2" OR SHIDARE_ARCH STREQUAL "native")

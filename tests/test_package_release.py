@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,33 @@ class PackageTests(unittest.TestCase):
                 for banner in ('assets/banner/shidare-banner.svg', 'assets/banner/shidare-banner-dark.svg'):
                     self.assertIn(banner, names)
                     self.assertIn(banner, report['files'])
+
+    def test_engine_target_from_header(self):
+        # ZIP の名前と USAGE.txt の OS・CPU は、ZIP を作るマシンではなく実行ファイルのヘッダーから決める。
+        elf = lambda osabi, machine: (b'\x7fELF' + bytes([2, 1, 1, osabi]) + bytes(8)
+                                      + struct.pack('<HH', 2, machine))
+        pe = lambda machine: b'MZ' + bytes(0x3A) + struct.pack('<I', 0x40) + b'PE\0\0' + struct.pack('<H', machine)
+        fat = lambda *cpus: struct.pack('>II', 0xCAFEBABE, len(cpus)) + b''.join(
+            struct.pack('>I', cpu) + bytes(16) for cpu in cpus)
+        cases = [
+            (elf(0, 0x3E), ('linux', 'x86_64')),
+            (elf(3, 0xB7), ('linux', 'arm64')),
+            (pe(0x8664), ('windows', 'x86_64')),
+            (pe(0xAA64), ('windows', 'arm64')),
+            (struct.pack('<II', 0xFEEDFACF, 0x0100000C), ('macos', 'arm64')),
+            (fat(0x01000007, 0x0100000C), ('macos', 'universal')),
+            (fat(0x0100000C), ('macos', 'arm64')),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'engine'
+            for header, expected in cases:
+                path.write_bytes(header)
+                self.assertEqual(package.engine_target(path), expected, header[:8])
+            for header, message in ((elf(9, 0x3E), 'Unsupported ELF'), (elf(0, 0x03), 'Unsupported CPU'),
+                                    (b'MZ' + bytes(0x3E), 'no PE header'), (b'#!/bin/sh\n', 'Unknown executable')):
+                path.write_bytes(header)
+                with self.assertRaisesRegex(ValueError, message): package.engine_target(path)
+        self.assertIn(package.engine_target(ENGINE)[0], package.SYSTEM_NAMES)
 
     def test_arch_from_engine_build(self):
         with tempfile.TemporaryDirectory() as directory:
