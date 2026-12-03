@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Shidare</title>
+  <rect width="512" height="512" rx="112" fill="#ffffff"/>
+  <circle cx="256" cy="256" r="186" fill="none" stroke="#284766" stroke-width="48"/>
+  <path d="M256 112C256 202 254 312 256 396 M256 112C222 114 198 146 194 208C190 282 195 352 203 388 M256 112C290 114 314 146 318 208C322 282 317 352 309 388 M256 112C198 108 142 142 130 214C122 268 126 318 138 346 M256 112C314 108 370 142 382 214C390 268 386 318 374 346" fill="none" stroke="#284766" stroke-width="30" stroke-linecap="round"/>
+</svg>

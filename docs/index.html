@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Shidare — 棋力を追求する USI 将棋エンジン</title>
+<meta name="description" content="Shidare は C++17 で実装した USI プロトコル対応の将棋エンジンです。最小構成の Hayanagi をもとに、NNUE 評価関数、Lazy SMP による並列探索、選択的探索で棋力の追求を目標にしています。教師データの生成・学習・比較対局の道具も備えています。">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/shidare-icon-small.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">本文へスキップ</a>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html">
+      <img src="assets/shidare-icon-small.svg" alt="" width="36" height="36">
+      <span class="brand-text"><span class="brand-name">Shidare</span><span class="brand-sub">USI 将棋エンジン</span></span>
+    </a>
+    <nav class="site-nav" aria-label="サイト">
+      <a class="nav-secondary" href="#features">機能</a>
+      <a class="nav-secondary" href="#start">使い方</a>
+      <a href="#training">学習</a>
+      <a href="https://github.com/hnakada123/Shidare">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="home-hero">
+  <div class="home-hero-inner">
+    <svg class="home-mark" viewBox="50 50 412 412" role="img" aria-label="Shidare の紋">
+      <circle cx="256" cy="256" r="196" fill="none" stroke="currentColor" stroke-width="20"/>
+      <path d="M256 104C256 194 254 304 256 418 M256 104C222 106 198 138 194 200C190 274 195 344 203 404 M256 104C290 106 314 138 318 200C322 274 317 344 309 404 M256 104C198 100 142 134 130 206C122 260 126 310 138 360 M256 104C314 100 370 134 382 206C390 260 386 310 374 360" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round"/>
+      <path d="M255.8 155.4C240.2 162.3 233.0 183.6 232.6 195.1C242.5 189.2 257.5 172.4 255.8 155.4Z M255.5 212.8C253.6 229.8 268.4 246.7 278.2 252.8C278.0 241.3 271.0 219.9 255.5 212.8Z M255.2 268.0C239.6 274.9 232.4 296.2 232.0 307.7C241.9 301.8 256.9 284.9 255.2 268.0Z M255.1 325.2C253.4 342.1 268.4 359.0 278.2 365.0C277.9 353.5 270.7 332.1 255.1 325.2Z M194.6 192.4C178.5 197.9 169.4 218.5 168.1 230.0C178.4 224.9 194.8 209.4 194.6 192.4Z M192.6 245.7C190.8 262.6 205.6 279.6 215.4 285.7C215.1 274.1 208.1 252.7 192.6 245.7Z M193.6 298.7C178.4 306.3 172.2 327.9 172.4 339.5C181.9 333.0 196.1 315.5 193.6 298.7Z M197.1 350.7C196.8 367.8 213.2 383.2 223.5 388.3C222.2 376.9 213.2 356.3 197.1 350.7Z M317.4 192.4C317.2 209.4 333.6 224.9 343.9 230.0C342.6 218.5 333.5 197.9 317.4 192.4Z M319.4 245.7C303.9 252.7 296.9 274.1 296.6 285.7C306.4 279.6 321.2 262.6 319.4 245.7Z M318.4 298.7C315.9 315.5 330.1 333.0 339.6 339.5C339.8 327.9 333.6 306.3 318.4 298.7Z M314.9 350.7C298.8 356.3 289.8 376.9 288.5 388.3C298.8 383.2 315.2 367.8 314.9 350.7Z M141.5 168.8C124.4 168.5 108.9 184.8 103.7 195.1C115.2 193.8 135.9 184.9 141.5 168.8Z M127.6 226.1C124.2 242.8 137.5 261.0 146.7 267.9C147.5 256.4 142.4 234.4 127.6 226.1Z M126.7 287.0C111.6 295.0 105.9 316.8 106.4 328.3C115.8 321.7 129.5 303.8 126.7 287.0Z M370.5 168.8C376.1 184.9 396.8 193.8 408.3 195.1C403.1 184.8 387.6 168.5 370.5 168.8Z M384.4 226.1C369.6 234.4 364.5 256.4 365.3 267.9C374.5 261.0 387.8 242.8 384.4 226.1Z M385.3 287.0C382.5 303.8 396.2 321.7 405.6 328.3C406.1 316.8 400.4 295.0 385.3 287.0Z" fill="currentColor"/>
+    </svg>
+    <p class="eyebrow">USI プロトコル対応の将棋エンジン</p>
+    <h1 class="home-title">Shidare</h1>
+    <p class="home-tagline">NNUE と選択的探索で、棋力を追求する</p>
+    <p class="home-lead">
+      Shidare は C++17 で実装した将棋エンジンです。最小構成の将棋エンジン <a href="https://hnakada123.github.io/Hayanagi/">Hayanagi</a> をもとに、
+      棋力の強さを追求することを目標にしています。NNUE 評価関数、Lazy SMP による並列探索、多くの枝刈りを組み合わせた探索を備え、
+      教師データの生成から学習、比較対局による採用判定までの道具も同じリポジトリにそろえています。
+    </p>
+    <div class="hero-actions">
+      <a class="button primary" href="#start">使い方を見る</a>
+      <a class="button" href="#training">学習と検証を見る</a>
+    </div>
+    <ul class="home-facts">
+      <li><span class="fact-value">C++17</span><span class="fact-label">外部ライブラリ不要</span></li>
+      <li><span class="fact-value">1〜128</span><span class="fact-label">探索スレッド数</span></li>
+      <li><span class="fact-value">v1〜v4</span><span class="fact-label">読み込める NNUE の版</span></li>
+      <li><span class="fact-value">GPL-3.0</span><span class="fact-label">ソースコードのライセンス</span></li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section" id="features" aria-labelledby="features-title">
+  <div class="home-section-inner">
+    <h2 id="features-title">主な機能</h2>
+    <p class="section-lead">評価関数、探索、並列化、時間の使い方を、棋力を上げる方向に作り込んでいます。</p>
+    <ul class="feature-grid">
+      <li class="feature">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="5.5" r="2"/><circle cx="5" cy="12" r="2"/><circle cx="5" cy="18.5" r="2"/><circle cx="19" cy="8.5" r="2"/><circle cx="19" cy="15.5" r="2"/><path d="M7 5.5l10 3M7 5.5l10 10M7 12l10-3.5M7 12l10 3.5M7 18.5l10-10M7 18.5l10-3"/></svg></span>
+        <h3>NNUE と HCE の評価関数</h3>
+        <p>既定は手作り評価関数（HCE）で、10 成分の係数を教師データから調整できます。NNUE は玉位置を条件とする量子化ネットワークで、単層の v1/v2 に加え、多層の v3（<code>HalfKA_hm</code>・Pairwise CReLU・8 位相バケット・PSQT）と v4（SCReLU・可変 <code>l2</code>）を読み込みます。探索中は差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD で推論を速めます。</p>
+        <ul class="tag-list"><li><code>EvalFile</code></li><li><code>EvalWeights</code></li><li><code>SHIDNN01</code></li></ul>
+      </li>
+      <li class="feature">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="4.5" r="2"/><circle cx="5.5" cy="19" r="2"/><circle cx="12" cy="19" r="2"/><path d="M12 6.5V17M12 8.5c-4 0-6.5 2.5-6.5 8.5M12 8.5c3 0 4.8 1.4 5.8 4"/><path d="M16.4 16.4l3.2 3.2M19.6 16.4l-3.2 3.2"/></svg></span>
+        <h3>選択的探索</h3>
+        <p>反復深化・PVS・段階的に広げる aspiration window・静止探索を土台に、null move 枝刈り、LMR、Singular Extension／Multi-Cut、ProbCut、Razoring、LMP、Futility・History・SEE 枝刈り、王手延長、IIR を組み合わせています。手はキラー手・カウンター手・continuation／followup history・capture history で並べ替えます。</p>
+        <ul class="tag-list"><li><code>go depth</code></li><li><code>go nodes</code></li><li><code>go movetime</code></li><li><code>MultiPV</code></li></ul>
+      </li>
+      <li class="feature">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h15M15 3l3 3-3 3M3 12h18M18 9l3 3-3 3M3 18h15M15 15l3 3-3 3"/></svg></span>
+        <h3>Lazy SMP の並列探索</h3>
+        <p>通常の探索では、深さをずらした Lazy SMP で複数のスレッドが独立に反復深化し、ロックレスの置換表を共有します。千日手の候補が現れた経路では履歴込みのキーに切り替え、合流局面の誤判定を防ぎます。MultiPV や棋力制限のときは、根の手を分担する並列探索を使います。</p>
+        <ul class="tag-list"><li><code>Threads</code></li><li><code>Hash</code></li></ul>
+      </li>
+      <li class="feature">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.6 2.6M9.5 2.5h5M12 2.5V5"/></svg></span>
+        <h3>時間管理と対局の設定</h3>
+        <p>進行度から見積もった残り手数、最善手の安定性、評価の下落、根の手のノード比率をもとに目標時間を調整し、強制手や詰みが確定したら早く指します。相手の手番中の先読み、探索量を絞る棋力調整、解析モード、やねうら王の DB2016 形式の定跡にも対応しています。</p>
+        <ul class="tag-list"><li><code>USI_Ponder</code></li><li><code>USI_Strength</code></li><li><code>USI_AnalyseMode</code></li><li><code>USI_OwnBook</code></li></ul>
+      </li>
+      <li class="feature">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></span>
+        <h3>詰み探索</h3>
+        <p>標準 USI の <code>go mate</code> で、王手の連続による詰みを調べます。攻方の玉がない局面も扱えます。通常の探索でも、始める前に短手数の詰みを確認します。片玉の詰将棋は、<code>TsumeMode</code> を有効にして独自拡張の <code>go tsume</code> で解けます。</p>
+        <ul class="tag-list"><li><code>go mate</code></li><li><code>go tsume</code></li><li><code>TsumeMode</code></li></ul>
+      </li>
+      <li class="feature">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M17.9 3v3.6h-3.6M6.1 21v-3.6h3.6"/></svg></span>
+        <h3>教師生成・学習・比較対局</h3>
+        <p>外部の USI 教師や、C++ 製の自己対局生成器 <code>shidare_datagen</code> で教師データを作り、CPU（NumPy）または GPU（PyTorch CUDA）で NNUE を学習します。候補は先後を入れ替えた比較対局と SPRT で評価し、棋譜と集計は検証器で確かめ直します。</p>
+        <ul class="tag-list"><li><code>shidare_datagen</code></li><li><code>train_nnue_gpu.py</code></li><li><code>match_search.py</code></li></ul>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section alt" id="hayanagi" aria-labelledby="hayanagi-title">
+  <div class="home-section-inner">
+    <h2 id="hayanagi-title">Hayanagi との違い</h2>
+    <p class="section-lead">Shidare は Hayanagi のソースコードをもとに、評価関数と探索を棋力の方向に広げています。</p>
+    <div class="table-wrap">
+      <table class="compare-table">
+        <thead>
+          <tr><th scope="col">項目</th><th scope="col">Hayanagi</th><th scope="col">Shidare</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">目標</th><td>ソースを読んで仕組みを学べる最小構成</td><td>棋力の追求</td></tr>
+          <tr><th scope="row">評価関数</th><td>駒得・駒の働き・利き・玉の安全度などを見る簡易な手作り評価</td><td>手作り評価（HCE、10 成分の係数を調整できる）と NNUE（v1〜v4）</td></tr>
+          <tr><th scope="row">探索</th><td>PVS・静止探索・置換表・null move・LMR・SEE・aspiration window</td><td>左の手法に加え、Singular Extension／Multi-Cut・ProbCut・Razoring・LMP・各種枝刈り・王手延長・IIR</td></tr>
+          <tr><th scope="row">並列探索</th><td>通常探索・詰み確認・詰み探索・<code>perft</code> をスレッドで分担</td><td>深さをずらした Lazy SMP（MultiPV などでは根の手を分担）</td></tr>
+          <tr><th scope="row">教師データと学習</th><td>なし</td><td>教師生成（外部 USI 教師・自己対局）、NNUE の CPU／GPU 学習、HCE の係数調整</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="more-link">Hayanagi の仕組みは、ソースコードを題材にした<a href="https://hnakada123.github.io/Hayanagi/textbook.html">全 15 章の解説教材</a>で読めます。</p>
+  </div>
+</section>
+
+<section class="home-section" id="start" aria-labelledby="start-title">
+  <div class="home-section-inner">
+    <h2 id="start-title">使い方</h2>
+    <p class="section-lead">USI に対応した将棋 GUI に、単独のエンジンとして登録して使います。</p>
+    <ol class="steps">
+      <li>
+        <h3>ビルドする</h3>
+        <p>リポジトリを取得して CMake で<a href="#build">ビルド</a>します。実行ファイルは <code>build/shidare</code> です。AVX2 に対応した CPU では、<code>-DSHIDARE_ARCH=avx2</code> を付けたビルドで NNUE の推論が速くなります。</p>
+      </li>
+      <li>
+        <h3>将棋 GUI に登録する</h3>
+        <p>GUI のエンジン登録で、Shidare の実行ファイルを選びます。定跡は実行ファイル横の <code>book/shidare_book.db</code> を読みます。リポジトリには定跡本体を含めていません。</p>
+      </li>
+      <li>
+        <h3>評価関数を選ぶ</h3>
+        <p>既定は HCE です。NNUE を使うときは <code>EvalFile</code> にモデルの絶対パスを指定して <code>isready</code> を送ります。NNUE を同梱した配布 ZIP では、実行ファイル横の <code>eval/shidare.nnue</code> を自動で読み込みます。</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section class="home-section alt" id="build" aria-labelledby="build-title">
+  <div class="home-section-inner">
+    <h2 id="build-title">ビルドして動かす</h2>
+    <p class="section-lead">CMake 3.16 以上、C++17 対応コンパイラ、スレッドライブラリがあればビルドできます。</p>
+    <div class="split">
+      <div>
+        <h3>ビルド</h3>
+        <p class="source-ref">ターミナル</p>
+<pre><code>git clone https://github.com/hnakada123/Shidare.git
+cd Shidare
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+./build/shidare --version</code></pre>
+        <p>既定のビルドは <code>-DSHIDARE_ARCH=portable</code> です。AVX2 向けは別のディレクトリに <code>-DSHIDARE_ARCH=avx2</code>（実行するマシン専用なら <code>native</code>）でビルドします。</p>
+      </div>
+      <div>
+        <h3>USI で動かす</h3>
+        <p class="source-ref">USI コマンド</p>
+<pre><code>usi
+setoption name Threads value 4
+setoption name Hash value 128
+isready
+usinewgame
+position startpos moves 7g7f 3c3d
+go btime 60000 wtime 60000 binc 1000 winc 1000
+bench depth 5
+quit</code></pre>
+        <p><code>bench</code>・<code>perft</code>・<code>eval</code> を内蔵しているので、GUI につなぐ前に手元で動作を確かめられます。</p>
+      </div>
+    </div>
+
+    <h3>NNUE を読み込む</h3>
+    <p>GUI の作業ディレクトリに左右されないよう、モデルは絶対パスで指定します。読み込みに成功すると、置換表と探索の学習状態をリセットします。</p>
+    <p class="source-ref">USI コマンド</p>
+<pre><code>setoption name EvalFile value /absolute/path/model.nnue
+isready</code></pre>
+    <p class="source-ref">応答</p>
+<pre><code>info string evaluation NNUE /absolute/path/model.nnue
+readyok</code></pre>
+    <p>HCE に戻すには <code>setoption name EvalFile value &lt;empty&gt;</code> を送ります。<code>load failed</code> が出たときは以前の設定のままなので、対局前に応答を確かめてください。</p>
+
+    <h3>詰将棋を解かせる</h3>
+    <p>標準 USI の <code>go mate</code> で、現在の手番を攻方として解きます。制限時間はミリ秒で指定します。</p>
+    <p class="source-ref">USI コマンド</p>
+<pre><code>position sfen 9/9/6R1+R/5k3/9/7+S1/9/9/9 b 2b4g3s4n4l18p 1
+go mate 5000</code></pre>
+    <p class="source-ref">応答</p>
+<pre><code>checkmate 3c5c+ 4d4e 1c4c P*4d 4c4d</code></pre>
+    <p>不詰を証明できたときは <code>checkmate nomate</code>、時間切れでは <code>checkmate timeout</code> を返します。</p>
+  </div>
+</section>
+
+<section class="home-section" id="options" aria-labelledby="options-title">
+  <div class="home-section-inner">
+    <h2 id="options-title">主な設定</h2>
+    <p class="section-lead">USI のオプションとして GUI から変更できます。</p>
+    <div class="table-wrap">
+      <table class="options-table">
+        <thead>
+          <tr><th>オプション</th><th>既定値</th><th>内容</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Threads</code></td><td>1（1〜128）</td><td>探索に使うスレッド数</td></tr>
+          <tr><td><code>Hash</code> / <code>USI_Hash</code></td><td>16 MB</td><td>置換表の大きさ。どちらも同じ設定です</td></tr>
+          <tr><td><code>EvalFile</code></td><td><code>eval/shidare.nnue</code></td><td>NNUE のモデル。ファイルがなければ HCE で動きます。<code>&lt;empty&gt;</code> で HCE に戻します</td></tr>
+          <tr><td><code>EvalWeights</code></td><td>なし</td><td>HCE の係数ファイル（<code>SHIDARE_HCE 1</code> 形式）</td></tr>
+          <tr><td><code>MultiPV</code></td><td>1（1〜32）</td><td>出力する候補手の数</td></tr>
+          <tr><td><code>USI_Ponder</code></td><td>false</td><td>相手の手番中の先読み</td></tr>
+          <tr><td><code>USI_LimitStrength</code><br><code>USI_Strength</code></td><td>false<br>1（-15〜6）</td><td>探索量を制限する棋力調整。負数は級、正数は段の目安です</td></tr>
+          <tr><td><code>USI_AnalyseMode</code></td><td>false</td><td>棋力制限・定跡による即答・自動投了・先読み要求を止める解析用のモード</td></tr>
+          <tr><td><code>USI_OwnBook</code><br><code>BookFile</code></td><td>true<br><code>shidare_book.db</code></td><td>定跡を使うかと、読むファイル。<code>no_book</code> を選ぶと定跡を使いません</td></tr>
+          <tr><td><code>EnteringKingRule</code></td><td><code>CSARule24</code></td><td>入玉宣言の基準（24 点法・27 点法・トライルールなど）</td></tr>
+          <tr><td><code>UseNullMove</code> など</td><td>true</td><td><code>UseReverseFutility</code>・<code>UseNullMove</code>・<code>UseQsearchPruning</code> は、実験のために個別に止められる枝刈りです</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="more-link">すべてのコマンドとオプションは <a href="https://github.com/hnakada123/Shidare#readme">README</a> にまとめています。</p>
+  </div>
+</section>
+
+<section class="home-section alt" id="training" aria-labelledby="training-title">
+  <div class="home-section-inner">
+    <div class="train-card">
+      <div>
+        <p class="eyebrow">学習と検証</p>
+        <h2 id="training-title">誤差ではなく、<br>対局で強さを確かめる</h2>
+        <p>教師への誤差が下がっても、棋力が上がるとは限りません。Shidare では、学習に使っていない開始局面で先後を入れ替えて対局させ、SPRT で採用を判断します。開発記録には、自己対局による世代別の学習（Gen 0〜Gen 2A、累計約 3,535 万局面）の経過をまとめています。</p>
+        <div class="hero-actions">
+          <a class="button primary" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/nnue_reinforcement_learning.md">開発記録を読む</a>
+          <a class="button" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/future_rl_roadmap.md">今後の計画</a>
+        </div>
+      </div>
+      <ol class="flow-list">
+        <li><span class="flow-title"><span class="flow-num">1</span>教師データを作る</span><span class="flow-desc">外部 USI 教師（<code>generate_teacher_batch.py</code>）や自己対局（<code>shidare_datagen</code>）</span></li>
+        <li><span class="flow-title"><span class="flow-num">2</span>データを整える</span><span class="flow-desc">重複・左右反転の局面を除き、対局単位で学習と検証に分ける</span></li>
+        <li><span class="flow-title"><span class="flow-num">3</span>学習する</span><span class="flow-desc">CPU の <code>train_nnue.py</code>、GPU の <code>train_nnue_gpu.py</code></span></li>
+        <li><span class="flow-title"><span class="flow-num">4</span>比較対局で選ぶ</span><span class="flow-desc"><code>match_search.py</code> で先後交換の対局と SPRT</span></li>
+        <li><span class="flow-title"><span class="flow-num">5</span>結果を検証する</span><span class="flow-desc"><code>validate_matches.py</code> で棋譜・時計・集計を確かめ直す</span></li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<section class="home-section" id="limits" aria-labelledby="limits-title">
+  <div class="home-section-inner">
+    <h2 id="limits-title">知っておきたいこと</h2>
+    <ul class="limit-list">
+      <li>棋力や段級位は、外部の対局基準に対して校正していません。棋力設定の段級位も目安です。</li>
+      <li>リポジトリからビルドした <code>build/shidare</code> の横には <code>eval/</code> がないため、そのままでは HCE で動きます。</li>
+      <li>NNUE のファイル形式は Shidare 独自の <code>SHIDNN01</code> です。他のエンジン向けの評価関数をそのまま <code>EvalFile</code> に指定することはできません。</li>
+      <li>定跡本体は、再配布の条件を確かめ終えるまでリポジトリに含めていません。</li>
+      <li>USI には引き分けを返す <code>bestmove</code> がないため、千日手や持将棋で終局と判定した局面では <code>bestmove resign</code> を返します。</li>
+    </ul>
+    <ul class="link-grid">
+      <li><a href="https://github.com/hnakada123/Shidare#readme"><span class="title">README</span><span class="desc">USI コマンド、学習と比較対局の手順</span></a></li>
+      <li><a href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/nnue_reinforcement_learning.md"><span class="title">NNUE 強化学習の記録</span><span class="desc">アーキテクチャと世代別の学習</span></a></li>
+      <li><a href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/future_rl_roadmap.md"><span class="title">今後の計画</span><span class="desc">Gen 2B 以降のロードマップ</span></a></li>
+      <li><a href="https://hnakada123.github.io/Hayanagi/"><span class="title">Hayanagi</span><span class="desc">Shidare のもとになった最小構成の将棋エンジン</span></a></li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="inner">
+    <a class="footer-brand" href="index.html"><img src="assets/shidare-icon-small.svg" alt="" width="28" height="28"><span>Shidare</span></a>
+    <p class="footer-note">ソースコード: <a href="https://github.com/hnakada123/Shidare">github.com/hnakada123/Shidare</a> ／ GPL-3.0</p>
+  </div>
+</footer>
+</body>
+</html>

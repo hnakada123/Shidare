@@ -19,6 +19,7 @@ C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰
 | `tools/native/` | C++ 製ツール（`shidare_datagen`、`shidare_match_referee`、`shidare_book_positions`、`libshidare_sdata.so`） | 管理 |
 | `bench/` | 速度計測（旧版の実行ファイルとの比較） | 管理 |
 | `assets/` | README 冒頭のバナー（`banner/`、文字をアウトライン化した SVG と 2 倍解像度の PNG。配布 ZIP と `cmake --install` にも README と同じ位置関係で入る）とアイコン（`icon/`、SVG、16〜1024px の PNG、`favicon.ico`。48px 以下は葉を省いた `shidare-icon-small.svg` から書き出す） | 管理 |
+| `docs/index.html`、`docs/assets/` | 紹介ページ（GitHub Pages 用）と、そのスタイルシート・アイコン（`assets/icon/shidare-icon-small.svg` の写し） | 管理 |
 | `docs/dev/` | 開発記録（[NNUE 強化学習の記録](docs/dev/nnue_reinforcement_learning.md)、[今後の計画](docs/dev/future_rl_roadmap.md)） | 管理 |
 | `book/` | 定跡の生成記録と配布条件（[book/README.md](book/README.md)）。定跡本体は配布条件の確認まで除外 | 一部 |
 | `build/`、`build-avx2/` | CMake の出力。いつ消してもよい | 除外 |
