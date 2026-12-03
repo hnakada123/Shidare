@@ -29,6 +29,10 @@ def build_package(args):
         contents['eval/shidare.nnue'] = eval_file
     if (ROOT / 'README.md').is_file():
         contents['README.md'] = ROOT / 'README.md'
+        # README 冒頭の <picture> が相対パスで参照するバナーを、同じ位置関係で同梱する。
+        for banner in sorted((ROOT / 'assets' / 'banner').glob('*')):
+            if banner.is_file():
+                contents[f'assets/banner/{banner.name}'] = banner
     if (ROOT / 'LICENSE').is_file():
         contents['LICENSE'] = ROOT / 'LICENSE'
     metadata, permission = None, None

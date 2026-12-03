@@ -85,6 +85,11 @@ class PackageTests(unittest.TestCase):
             with zipfile.ZipFile(path) as archive:
                 self.assertFalse(any('/book/' in name for name in archive.namelist()))
                 self.assertFalse(any('/eval/' in name for name in archive.namelist()))
+                # README 冒頭の <picture> が参照するバナーが、README と同じ位置関係で入っている。
+                names = {name.split('/', 1)[1] for name in archive.namelist()}
+                for banner in ('assets/banner/shidare-banner.svg', 'assets/banner/shidare-banner-dark.svg'):
+                    self.assertIn(banner, names)
+                    self.assertIn(banner, report['files'])
 
     def test_bundled_nnue_autoload_from_unrelated_cwd(self):
         import numpy as np

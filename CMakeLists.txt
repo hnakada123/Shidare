@@ -52,11 +52,14 @@ add_executable(shidare
 )
 target_link_libraries(shidare PRIVATE shidare_search shidare_usi)
 
-# 実行ファイル・説明書・ライセンスの配置。定跡同梱物は出典確認付きのpackage_release.pyで作成する。
+# 実行ファイル・説明書（冒頭のバナーを含む）・ライセンスの配置。定跡同梱物は出典確認付きのpackage_release.pyで作成する。
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     install(TARGETS shidare RUNTIME DESTINATION . COMPONENT Runtime)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
         install(FILES README.md DESTINATION . COMPONENT Runtime)
+        if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/banner")
+            install(DIRECTORY assets/banner DESTINATION assets COMPONENT Runtime)
+        endif()
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
         install(FILES LICENSE DESTINATION . COMPONENT Runtime)

@@ -269,7 +269,7 @@ python3 tools/validate_matches.py --output work/training/gate_gen2b_vs_gen2a
 ```
 
 ### ステップ 4: 採用と配布
-ゲートを通過したモデルだけを `work/models/` に置き、配布 ZIP を `work/release/` に作ります。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README、LICENSE（GPL-3.0）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。既存の ZIP を上書きしないよう、ファイル名に世代を入れます。
+ゲートを通過したモデルだけを `work/models/` に置き、配布 ZIP を `work/release/` に作ります。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README（冒頭のバナー `assets/banner/` を含む）、LICENSE（GPL-3.0）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。既存の ZIP を上書きしないよう、ファイル名に世代を入れます。
 
 ```bash
 cp work/training/shidare_v3_gen2b_512.nnue work/training/shidare_v3_gen2b_512.json work/models/
