@@ -2,6 +2,7 @@
 #include "evaluation_tables.h"
 #include "position.h"
 #include "nnue.h"
+#include "path_text.h"
 
 #include <algorithm>
 #include <atomic>
@@ -598,9 +599,9 @@ bool validate_evaluation_weights(const EvaluationWeights& weights, std::string* 
     return true;
 }
 
-bool read_evaluation_weights(const std::string& path, EvaluationWeights& weights, std::string& error) {
+bool read_evaluation_weights(const std::filesystem::path& path, EvaluationWeights& weights, std::string& error) {
     std::ifstream input(path);
-    if (!input) { error = "Cannot open evaluation weights: " + path; return false; }
+    if (!input) { error = "Cannot open evaluation weights: " + path_to_text(path); return false; }
     std::string magic;
     int version = 0;
     if (!(input >> magic >> version) || magic != "SHIDARE_HCE" || version != 1) {
@@ -633,7 +634,7 @@ bool Evaluator::set_weights(const EvaluationWeights& weights, std::string* error
     return true;
 }
 
-bool Evaluator::load_weights(const std::string& path, std::string& error) {
+bool Evaluator::load_weights(const std::filesystem::path& path, std::string& error) {
     EvaluationWeights weights{};
     if (!read_evaluation_weights(path, weights, error)) return false;
     return set_weights(weights, &error);

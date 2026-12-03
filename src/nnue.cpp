@@ -1,4 +1,5 @@
 #include "nnue.h"
+#include "path_text.h"
 #include "position.h"
 
 #include <algorithm>
@@ -291,12 +292,12 @@ std::shared_ptr<const NnueModel> NnueModel::create_v3(NnueV3Parameters parameter
     return std::shared_ptr<const NnueModel>(new NnueModel(std::make_unique<NnueV3Parameters>(std::move(parameters))));
 }
 
-std::shared_ptr<const NnueModel> NnueModel::load(const std::string& path, std::string& error) {
+std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& path, std::string& error) {
     error.clear();
     std::ifstream file(path, std::ios::binary);
     std::array<std::uint8_t, 36> header{};
     if (!file.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()))) {
-        error = "Cannot read NNUE header: " + path;
+        error = "Cannot read NNUE header: " + path_to_text(path);
         return {};
     }
     if (!std::equal(header.begin(), header.begin() + 8, kMagic)) {

@@ -18,7 +18,7 @@ std::string book_key(const std::string& sfen, int& ply) {
 }
 }  // namespace
 
-bool Book::load(const std::string& path) {
+bool Book::load(const std::filesystem::path& path) {
     entries_.clear();
     loaded_ = false;
     max_ply_ = 0;

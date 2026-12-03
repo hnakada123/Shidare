@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -25,7 +26,7 @@ struct BookMove {
 
 class Book {
 public:
-    bool load(const std::string& path);
+    bool load(const std::filesystem::path& path);
     bool is_loaded() const { return loaded_; }
     const std::vector<BookEntry>* lookup(const std::string& sfen) const;
     // 局面の定跡手のうち、合法で、allowed を渡したときはその中に含まれる最初の手を選ぶ。

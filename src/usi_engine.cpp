@@ -5,6 +5,7 @@
 #include "engine_paths.h"
 #include "evaluation.h"
 #include "nnue.h"
+#include "path_text.h"
 #include "tsume.h"
 #include "usi_protocol.h"
 #include "version.h"
@@ -82,7 +83,7 @@ void UsiEngine::handle_line(const std::string& line) {
             const auto bundled_eval = default_bundled_eval_path();
             if (!bundled_eval.empty()) {
                 std::string error;
-                auto model = NnueModel::load(bundled_eval.string(), error);
+                auto model = NnueModel::load(bundled_eval, error);
                 if (!error.empty()) {
                     ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
                 } else {
@@ -91,17 +92,17 @@ void UsiEngine::handle_line(const std::string& line) {
                     stop_search(true);
                     evaluator_.set_nnue_model(std::move(model));
                     install_evaluator();
-                    ProtocolOutput{} << "info string evaluation NNUE " << bundled_eval.string() << std::endl;
+                    ProtocolOutput{} << "info string evaluation NNUE " << path_to_text(bundled_eval) << std::endl;
                 }
             }
             eval_file_configured_ = true;
         }
         if (!book_loaded_ && usi_own_book_ && book_file_ != kNoBook) {
             const auto book_path = resolve_book_path(book_dir_, book_file_);
-            if (book_.load(book_path.string())) {
-                ProtocolOutput{} << "info string book loaded " << book_path.string() << std::endl;
+            if (book_.load(book_path)) {
+                ProtocolOutput{} << "info string book loaded " << path_to_text(book_path) << std::endl;
             } else {
-                ProtocolOutput{} << "info string book not found " << book_path.string() << std::endl;
+                ProtocolOutput{} << "info string book not found " << path_to_text(book_path) << std::endl;
             }
             book_loaded_ = true;
         }
@@ -238,8 +239,8 @@ std::vector<Option> UsiEngine::options() {
             stop_search();
             eval_file_configured_ = true;
             std::string error;
-            const std::string resolved_path = resolve_eval_file_path(value);
-            auto model = value.empty() || value == "<empty>" ? nullptr : NnueModel::load(resolved_path, error);
+            auto model = value.empty() || value == "<empty>" ? nullptr
+                                                             : NnueModel::load(resolve_eval_file_path(value), error);
             if (!error.empty()) {
                 ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
             } else {
@@ -253,7 +254,7 @@ std::vector<Option> UsiEngine::options() {
         stop_search();
         std::string error;
         if (value.empty() || value == "<empty>") evaluator_.reset_weights();
-        else evaluator_.load_weights(value, error);
+        else evaluator_.load_weights(path_from_text(value), error);
         if (!error.empty()) {
             ProtocolOutput{} << "info string EvalWeights load failed: " << error << std::endl;
         } else {

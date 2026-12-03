@@ -2,11 +2,21 @@
 
 #include <system_error>
 
+#include "path_text.h"
+
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 
 #include <cstdint>
 #include <cstring>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace shogi {
@@ -28,6 +38,30 @@ std::filesystem::path executable_directory() {
     }
     buffer.resize(std::strlen(buffer.c_str()));
     const auto resolved = fs::canonical(fs::path(buffer), ec);
+#elif defined(_WIN32)
+    // 実行ファイルの絶対パスを幅広文字で得る（日本語などを含むフォルダーでも崩れない）。
+    // 領域が足りないと切り詰めた長さ（領域の大きさ）が返るので、収まるまで広げる。
+    std::wstring buffer(260, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            return {};
+        }
+        if (length < buffer.size()) {
+            buffer.resize(length);
+            break;
+        }
+        if (buffer.size() >= 32768) {  // Windows のパスの上限
+            return {};
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+    // シンボリックリンクを Linux・macOS と同じく実体へ正規化する。できなければ得たパスのまま使う。
+    auto resolved = fs::canonical(fs::path(buffer), ec);
+    if (ec) {
+        ec.clear();
+        resolved = fs::path(buffer);
+    }
 #else
     const auto resolved = fs::read_symlink("/proc/self/exe", ec);
 #endif
@@ -49,33 +83,33 @@ std::filesystem::path default_bundled_eval_path() {
     return {};
 }
 
-std::string resolve_eval_file_path(const std::string& raw) {
+std::filesystem::path resolve_eval_file_path(const std::string& raw) {
     namespace fs = std::filesystem;
-    if (raw.empty() || raw == "<empty>") return raw;
-    fs::path p(raw);
+    const fs::path p = path_from_text(raw);
     std::error_code ec;
-    if (p.is_absolute() || (fs::is_regular_file(p, ec) && !ec)) {
-        return raw;
+    if (p.empty() || p.is_absolute() || (fs::is_regular_file(p, ec) && !ec)) {
+        return p;
     }
     const fs::path exe_dir = executable_directory();
     if (!exe_dir.empty()) {
         const fs::path alt = exe_dir / p;
         ec.clear();
         if (fs::is_regular_file(alt, ec) && !ec) {
-            return alt.string();
+            return alt;
         }
     }
-    return raw;
+    return p;
 }
 
 std::filesystem::path resolve_book_path(const std::string& book_dir, const std::string& book_file) {
     namespace fs = std::filesystem;
-    const fs::path dir(book_dir);
+    const fs::path dir = path_from_text(book_dir);
+    const fs::path file = path_from_text(book_file);
     if (dir.is_absolute()) {
-        return dir / book_file;
+        return dir / file;
     }
     const fs::path exe_dir = executable_directory();
-    return exe_dir.empty() ? dir / book_file : exe_dir / dir / book_file;
+    return exe_dir.empty() ? dir / file : exe_dir / dir / file;
 }
 
 }  // namespace shogi

@@ -3,12 +3,14 @@
 
 #include "evaluation.h"
 #include "nnue.h"
+#include "path_text.h"
 #include "position.h"
 #include "sdata_encode.h"
 #include "test_fixtures.h"
 #include "test_support.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <random>
@@ -234,6 +236,28 @@ TEST_CASE(nnue_save_load_and_corruption) {
     CHECK(!error.empty());
     std::filesystem::remove(path.path());
     CHECK(!NnueModel::load(path.string(), error));
+}
+
+// 日本語を含むフォルダーに置いたモデルも読み込める（Windows では幅広文字のパスで開くので、
+// ANSI コードページに依存しない）。パスと文字列の変換（path_to_text と path_from_text）も往復で戻る。
+TEST_CASE(nnue_load_from_non_ascii_directory) {
+    const auto model = legacy_model();
+    if (!model) return;
+    namespace fs = std::filesystem;
+    std::string error;
+    const TempPath saved(".nnue");
+    CHECK_MSG(model->save(saved.string(), error), error);
+    const TempPath base("-dir");
+    const fs::path directory = base.path() / fs::u8path("評価関数 フォルダー");
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    CHECK_MSG(!ec, ec.message());
+    const fs::path copied = directory / "shidare.nnue";
+    fs::copy_file(saved.path(), copied, ec);
+    CHECK_MSG(!ec, ec.message());
+    CHECK_MSG(NnueModel::load(copied, error) != nullptr, error);
+    CHECK(path_from_text(path_to_text(copied)) == copied);
+    fs::remove_all(base.path(), ec);
 }
 
 TEST_CASE(nnue_rejects_invalid_parameters) {

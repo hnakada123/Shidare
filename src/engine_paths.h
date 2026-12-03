@@ -16,8 +16,9 @@ std::filesystem::path executable_directory();
 std::filesystem::path default_bundled_eval_path();
 
 // EvalFile の値を解決する。絶対パスか作業ディレクトリにあればそのまま、
-// なければ実行ファイル横を探し、どちらにもなければ元の値を返す。
-std::string resolve_eval_file_path(const std::string& raw);
+// なければ実行ファイル横を探し、どちらにもなければ元の値のパスを返す。
+// 値は path_from_text でパスにする（Windows では UTF-8 か ANSI コードページとして解釈）。
+std::filesystem::path resolve_eval_file_path(const std::string& raw);
 
 // BookDir と BookFile から定跡ファイルのパスを作る。相対の BookDir は実行ファイル横を基準にする。
 std::filesystem::path resolve_book_path(const std::string& book_dir, const std::string& book_file);

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -100,7 +101,7 @@ struct NnueV3Parameters {
 
 class NnueModel {
 public:
-    static std::shared_ptr<const NnueModel> load(const std::string& path, std::string& error);
+    static std::shared_ptr<const NnueModel> load(const std::filesystem::path& path, std::string& error);
     static std::shared_ptr<const NnueModel> create(NnueParameters parameters, std::string& error);
     static std::shared_ptr<const NnueModel> create_v3(NnueV3Parameters parameters, std::string& error);
     bool save(const std::string& path, std::string& error) const;

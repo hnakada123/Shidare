@@ -34,7 +34,7 @@ target_link_libraries(shidare_tsume PUBLIC Threads::Threads)
 # 通常探索と評価を本体・単体テストで共有し、同じソースの二重コンパイルを避ける。
 add_library(shidare_search STATIC
     src/search.cpp src/search_root.cpp src/search_worker.cpp src/search_eval.cpp
-    src/time_manager.cpp src/evaluation.cpp src/nnue.cpp)
+    src/time_manager.cpp src/evaluation.cpp src/nnue.cpp src/path_text.cpp)
 target_link_libraries(shidare_search PUBLIC shidare_tsume)
 
 # USI の字句・position コマンド・終局理由の表記。本体と対局審判（match_referee）で共有する。

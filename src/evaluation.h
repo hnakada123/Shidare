@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <cstdint>
@@ -24,7 +25,7 @@ EvaluationFeatures extract_evaluation_features(const Position& position);
 // 各成分が 0 以上 4 以下の有限値か。
 bool validate_evaluation_weights(const EvaluationWeights& weights, std::string* error = nullptr);
 // SHIDARE_HCE 1 形式の重みファイルを読む（値の範囲は検査しない）。
-bool read_evaluation_weights(const std::string& path, EvaluationWeights& weights, std::string& error);
+bool read_evaluation_weights(const std::filesystem::path& path, EvaluationWeights& weights, std::string& error);
 
 // 手番側から見た手作り評価。終局判定と確定スコアの値域への制限は探索側で行う。
 int evaluate_handcrafted_position(const Position& position,
@@ -50,7 +51,7 @@ public:
     void set_nnue_model(std::shared_ptr<const NnueModel> model);
     // 不正な重みは拒否し、設定を変えない。
     bool set_weights(const EvaluationWeights& weights, std::string* error = nullptr);
-    bool load_weights(const std::string& path, std::string& error);
+    bool load_weights(const std::filesystem::path& path, std::string& error);
     void reset_weights();
 
     // 手番側から見た静的評価。NNUE があれば NNUE、なければ手作り評価。

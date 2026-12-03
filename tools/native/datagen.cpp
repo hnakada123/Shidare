@@ -236,8 +236,10 @@ public:
     virtual bool failed() const { return false; }
 };
 
+#if !defined(_WIN32)
 // 外部エンジンが返す "score cp N" の N。読めなければ nullopt。巨大な値は符号反転や abs で
 // あふれないよう丸める（記録の上限 --score-limit よりずっと大きいので、記録されないことは変わらない）。
+// 外部エンジンを教師にする UsiTeacher（POSIX のみ）だけが使う。
 std::optional<int> parse_score_cp(const char* text) {
     constexpr long long kBound = 1000000;
     char* end = nullptr;
@@ -245,6 +247,7 @@ std::optional<int> parse_score_cp(const char* text) {
     if (end == text) return std::nullopt;
     return static_cast<int>(std::clamp(value, -kBound, kBound));
 }
+#endif
 
 class NativeTeacher final : public Teacher {
 public:
