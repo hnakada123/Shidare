@@ -39,8 +39,11 @@ if(SHIDARE_STATIC)
 endif()
 
 # 詰み探索ライブラリ。GUI（ShogiBoardQ など）が詰み探索だけを組み込むための単位で、
-# 詰み探索が依存する局面実装（position.cpp）も含む。名前は組み込み側から見た役割を表す。
-add_library(shidare_tsume STATIC src/position.cpp src/tsume.cpp)
+# 反復深化の探索（tsume.cpp）、証明数探索（tsume_dfpn.cpp と、その表 tsume_proof_table.cpp）、
+# 2 つを同時に動かす解答（tsume_solver.cpp）と、詰み探索が依存する局面実装（position.cpp）を含む。
+# 名前は組み込み側から見た役割を表す。
+add_library(shidare_tsume STATIC
+    src/position.cpp src/tsume.cpp src/tsume_dfpn.cpp src/tsume_proof_table.cpp src/tsume_solver.cpp)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(shidare_tsume PUBLIC src)
 else()
@@ -129,6 +132,7 @@ if(SHIDARE_BUILD_TESTS)
         tests/test_fixtures.cpp
         tests/test_position.cpp
         tests/test_tsume.cpp
+        tests/test_tsume_dfpn.cpp
         tests/test_parallel.cpp
         tests/test_search.cpp
         tests/test_transposition.cpp

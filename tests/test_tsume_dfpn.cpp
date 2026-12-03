@@ -1,0 +1,498 @@
+// 証明数探索 TsumeDfpnSearch の契約（詰み・手数内に詰まない・不詰の区別、最短の手数と手順、stop、
+// 表が一杯になったときの動き）と、反復深化の探索と組み合わせた解答 solve_tsume を検証する。
+
+#include "position.h"
+#include "test_support.h"
+#include "tsume.h"
+#include "tsume_dfpn.h"
+#include "tsume_solver.h"
+
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace shogi;
+
+namespace {
+
+using Dfpn = TsumeDfpnSearch;
+using Status = TsumeDfpnSearch::Status;
+
+// 探索が終わるはずの局面に使う制限時間（負荷のかかった環境でも足りる長さ。普通は 1 秒もかからない）
+constexpr int kAmpleMs = 60000;
+
+struct Problem {
+    const char* sfen;
+    const char* solution;  // 詰みまでの手順（最短の手数）
+};
+
+// 5 手詰（test_tsume.cpp と同じ問題）
+constexpr Problem kShortProblems[] = {
+    {"9/9/6R1+R/5k3/9/7+S1/9/9/9 b 2b4g3s4n4l18p 1", "3c5c+ 4d4e 1c4c P*4d 4c4d"},
+    {"9/9/9/R8/9/9/1k2+S4/9/3+N5 b RG2b3g3s3n4l18p 1", "G*9g 8g8h R*8g 8h9i 9g9h"},
+    {"9/9/9/9/9/9/7+S1/5G2k/9 b RSr2b3g2s4n4l18p 1", "R*1g 1h2i S*3h 2i3i 4h4i"},
+    {"5k3/9/9/3+P1B1N1/9/9/9/9/9 b RSrb4g3s3n4l17p 1", "S*3b 4a4b R*4a 4b5b 4d5c+"},
+    {"1l7/k8/9/G8/3+R5/9/9/9/9 b R2b3g4s4n3l18p 1", "R*9c 9b8b 6e6b P*7b 9d8c"},
+};
+
+// 31 手詰。反復深化の探索は、どれも数秒では解けない。
+// 初手 2f3e 以外の王手は、どれも詰まない
+constexpr Problem kMate31 = {
+    "6+L2/7g1/5G3/3G2kN+b/4L2P+P/6+N+P1/7L1/9/9 b S2rbg3s2nl15p 1",
+    "2f3e 3d2c S*3d 2c1c 1e1d 1c1d B*2c 2b2c 3d2c 1d2c 3e3d 2c1d G*1c 1d1c 2d1b+ 1c1b 3d2c 1b2c 2e2d 2c3d "
+    "4c3c 3d4d 6d5d 4d3c 2d2c+ 3c4b 5d5c 4b3a 2c2b 3a4a 5c5b"};
+// 玉方の合駒が多い。合駒を取った後の詰みの結論を、ほかの種類の合駒にも使わないと、約 1300 万局面かかる
+constexpr Problem kMate31Interposing = {
+    "9/8S/4+P4/4P4/9/6P2/7gk/R4+B3/2+B1L2L1 b r3g3s4n2l15p 1",
+    "7i3e 1g1h 4h3i 1h1i 9h1h 1i1h 3e1g 2g1g 3i1g 1h1g G*2h 1g2f 2h2g 2f2e 2g2f 2e2d 2f2e 2d3c 1b2c+ 3c2c "
+    "2e2d 2c3b 2d2c 3b4a 5c4b 4a4b 5d5c+ 4b4a 5c5b 4a3a 2c2b"};
+// 最短の手数を確かめるのに数秒かかる（誤った初手が、30 手近く王手が続いて詰まない）
+constexpr const char* kMate31Hard = "8k/6+P2/8p/5P1+Pr/9/7g1/6N2/5L+BL+R/9 b Nb3g4s2n2l14p 1";
+
+// 33・41・51・59 手詰（最終手より前の攻方の手は 1 つだけ）
+constexpr Problem kLongProblems[] = {
+    {"6+N1B/4L1L2/5GSk1/3GnS1N1/4L2P1/6G2/9/7L1/9 b 2rbg2sn17p 1",
+     "1a2b+ 2c1d 2b1c 1d1c 2d1b+ 1c1b 3c2b+ 1b2b 4d3c+ 2b1a 3a2a 1a2a 3b3a+ 2a1b 3c2c 1b2c 2e2d 2c3d 4c4d 3d4d "
+     "6d5d 4d3d N*4f 3d3c 2d2c+ 3c4b 5d5c 4b3a 2c2b 3a4a 5b5a+ 4a5a 5c5b"},
+    {"6+N1B/1G2L1L2/5GSkS/4nS1N1/4L2P1/5SG2/9/7L1/9 b 2rbgn17p 1",
+     "1c1b 2c1d 1b2c 1d2c 1a2b+ 2c1d 2b1c 1d1c 2d1b+ 1c1b 3c2b+ 1b2b 4d3c+ 2b1a 3a2a 1a2a 3b3a+ 2a1b 3c2c 1b2c "
+     "2e2d 2c3d 4f4e 3d4c 4e5d 4c4b 3a3b 4b3b 2d2c+ 3b4a N*3c 4a3a 2c2b 3a4b 5d5c+ 4b3c 2b2c 3c4d 5c5d 4d3d 2c2d"},
+    {"6+L1B/5SL1+n/5GS1S/3+Pp2Nk/2L2+B1P1/4G1G2/5R2+s/7Lg/9 b r2n15p 1",
+     "4g1g 1h1g S*2c 1b2c 4e2c 1d2c 1c1b 2c1d 1b2c 1d2c 1a2b+ 2c1d 2b1c 1d1c 2d1b+ 1c1b 3c2b+ 1b2b 4b3c+ 2b1a "
+     "3a2a 1a2a 3b3a+ 2a1b 3c2c 1b2c 2e2d 2c3d 5f4e 3d4c 4e5d 4c4b 3a3b 4b3b 2d2c+ 3b3a 2c2b 3a4a P*4b 4a5b "
+     "6d6c 5b4b 6c5c 4b5a N*6c 5a4a 2b3b 4a3b 5d4c 3b4a 4c4b"},
+    {"6G+RB/5SL1n/2L2GS1S/3+P1p1N1/7P1/4+N1S1+P/4B1rLg/8k/6G2 b nl14p 1",
+     "1f1g 1h1g 5g3e 1g1f G*1g 1f1e 3e2f 1e1d 2a2c 1d2c 1c1b 2c1d 1b2c 1d2c 1a2b+ 2c1d 2b1c 1d1c 2d1b+ 1c1b "
+     "3c2b+ 1b2b 2f4d 2b1b 4d2b+ 1b2b 4b3c+ 2b1a 3a2a 1a2a 3b3a+ 2a1b 3c2c 1b2c 2e2d 2c3d 5f4e 3d4c 4e5d 4c4b "
+     "3a3b 4b3b 2d2c+ 3b3a 2c2b 3a4a P*4b 4a5b 6d6c 5b4b 6c5c 4b5a N*6c 5a4a 2b3b 4a3b 5d4c 3b4a 5c4b"},
+};
+
+// 実戦の局面（駒が多く、王手も応手も多い）の 11 手詰
+constexpr const char* kRealGameMate11 =
+    "l2K3+R1/6g1p/4G2p1/pN1+B4L/2P2+r1L1/1p2p4/PP2P1+pk1/8L/7S1 b B2G2S3N4Ps4p 175";
+
+// 王手は続けられるが、同じ局面に戻るだけで詰まない。反復深化の探索は「詰まない」と言い切れない
+constexpr const char* kPerpetualCheck = "4k4/9/9/9/9/9/9/9/4R4 b - 1";
+// 1b に歩を打てば玉は動けないが、打ち歩詰めは指せない（詰まない）。香なら L*1b で詰み
+constexpr const char* kPawnDrop = "7nk/7p1/7G1/9/9/9/9/9/9 b P 1";
+constexpr const char* kLanceDrop = "7nk/7p1/7G1/9/9/9/9/9/9 b L 1";
+// 3 手詰（9a7c、9e9f、7c9e）
+constexpr const char* kMate3 = "+B8/9/2r6/9/k8/2+B6/9/9/9 b r4g4s4n4l18p 1";
+
+std::vector<std::string> split(const std::string& text) {
+    std::vector<std::string> tokens;
+    std::string token;
+    for (const char ch : text) {
+        if (ch == ' ') {
+            if (!token.empty()) tokens.push_back(token);
+            token.clear();
+        } else {
+            token += ch;
+        }
+    }
+    if (!token.empty()) tokens.push_back(token);
+    return tokens;
+}
+
+Position load(const std::string& sfen, const std::string& moves = "") {
+    Position position;
+    CHECK_MSG(position.set_sfen(sfen, true), sfen);
+    for (const std::string& move : split(moves)) {
+        CHECK_MSG(position.apply_usi_move(move), sfen + " " + move);
+    }
+    return position;
+}
+
+std::string usi(const Position& position, const Move& move) {
+    return move.is_valid() ? position.move_to_usi(move) : "none";
+}
+
+std::string usi_line(Position position, const std::vector<Move>& line) {
+    std::string text;
+    for (const Move& move : line) {
+        if (!text.empty()) text += ' ';
+        text += position.move_to_usi(move);
+        position.do_move(move);
+    }
+    return text;
+}
+
+// line が、position から合法手だけで進み、attacker の手がどれも王手で、最後に詰んでいるか
+bool valid_mate_line(Position position, Color attacker, const std::vector<Move>& line) {
+    for (const Move& move : line) {
+        if (!move.is_valid()) return false;
+        const bool attack = position.side_to_move() == attacker;
+        if (!position.apply_usi_move(position.move_to_usi(move))) return false;
+        if (attack && !position.is_in_check(position.side_to_move())) return false;
+    }
+    return position.side_to_move() != attacker && position.is_in_check(position.side_to_move()) &&
+           !position.has_legal_move();
+}
+
+Dfpn::Result prove(const Position& position, Color attacker, int max_plies = Dfpn::kNoPlyLimit,
+                   int millis = kAmpleMs) {
+    std::atomic_bool stop{false};
+    Dfpn search;
+    return search.solve(position, attacker, max_plies, millis, stop);
+}
+
+Dfpn::Result prove_line(const Position& position, Color attacker, int max_plies = Dfpn::kNoPlyLimit,
+                        int millis = kAmpleMs) {
+    std::atomic_bool stop{false};
+    Dfpn search;
+    return search.solve_line(position, attacker, max_plies, millis, stop);
+}
+
+// 開始局面: 最短の手数と初手を確かめ、詰みまでの手順を返す。
+// unique_first_move: 最短の詰みの初手が 1 つだけの問題（初手も手順と一致する）
+void check_solves(const Problem& problem, bool unique_first_move) {
+    const Position root = load(problem.sfen);
+    const auto solution = split(problem.solution);
+    const int plies = static_cast<int>(solution.size());
+    const Dfpn::Result result = prove_line(root, root.side_to_move());
+    CHECK_MSG(result.status == Status::Mate && result.exact, problem.sfen);
+    CHECK_MSG(result.plies == plies, problem.sfen + std::string(" plies ") + std::to_string(result.plies));
+    if (unique_first_move) {
+        CHECK_MSG(usi(root, result.move) == solution[0], problem.sfen + std::string(" ") + usi(root, result.move));
+    }
+    CHECK_MSG(static_cast<int>(result.line.size()) == plies, problem.sfen);
+    if (!result.line.empty()) {
+        CHECK_MSG(usi(root, result.line.front()) == usi(root, result.move), problem.sfen);
+    }
+    CHECK_MSG(valid_mate_line(root, root.side_to_move(), result.line),
+              problem.sfen + std::string(" ") + usi_line(root, result.line));
+}
+
+TEST_CASE(dfpn_rules) {
+    struct Case {
+        const char* name;
+        const char* sfen;
+        int max_plies;
+        Status status;
+        int plies;
+        const char* move;
+    };
+    const int unlimited = Dfpn::kNoPlyLimit;
+    const Case cases[] = {
+        {"perpetual check", kPerpetualCheck, unlimited, Status::NoMate, 0, "none"},
+        {"perpetual check within 9", kPerpetualCheck, 9, Status::NoMate, 0, "none"},
+        {"pawn drop mate", kPawnDrop, unlimited, Status::NoMate, 0, "none"},
+        {"lance drop mate", kLanceDrop, unlimited, Status::Mate, 1, "L*1b"},
+        {"lance drop mate within 1", kLanceDrop, 1, Status::Mate, 1, "L*1b"},
+        // 手数が残っていなければ、1 手詰でも詰ませられない
+        {"lance drop mate within 0", kLanceDrop, 0, Status::TooLong, 0, "none"},
+        // 攻方の最後の王手は、王手の後に詰んでいるかどうかだけで決まる。手数が 1 手余っていても同じ
+        {"lance drop mate within 2", kLanceDrop, 2, Status::Mate, 1, "L*1b"},
+        {"three plies within 1", kMate3, 1, Status::TooLong, 0, "none"},
+        {"three plies within 2", kMate3, 2, Status::TooLong, 0, "none"},
+        {"three plies within 3", kMate3, 3, Status::Mate, 3, "9a7c"},
+        {"three plies within 4", kMate3, 4, Status::Mate, 3, "9a7c"},
+        // 王手をかけられる駒が無い
+        {"no check", "4k4/9/9/9/9/9/9/9/G8 b - 1", unlimited, Status::NoMate, 0, "none"},
+        // 後手が攻方
+        {"white attacker", "9/9/9/9/9/9/1g7/2g6/K8 w r 1", unlimited, Status::Mate, 1, ""},
+    };
+    for (const Case& entry : cases) {
+        const Position position = load(entry.sfen);
+        const Dfpn::Result result = prove(position, position.side_to_move(), entry.max_plies);
+        CHECK_MSG(result.status == entry.status, entry.name);
+        CHECK_MSG(result.plies == entry.plies, entry.name);
+        // 攻方手番の局面: 詰みなら詰ませる手を返す。詰まないときに返す手（玉方の応手）は無い
+        CHECK_MSG(result.exact == (entry.status == Status::Mate), entry.name);
+        if (entry.move[0] != '\0') {
+            CHECK_MSG(usi(position, result.move) == entry.move, entry.name + std::string(" ") + usi(position, result.move));
+        } else {
+            CHECK_MSG(result.move.is_valid(), entry.name);
+        }
+    }
+}
+
+// 玉方手番で手数が残っていないとき: 詰んでいれば詰み、応手があれば手数内に詰まない
+TEST_CASE(dfpn_no_plies_left) {
+    const Position mated = load(kLanceDrop, "L*1b");
+    Dfpn::Result result = prove(mated, Color::Black, 0);
+    CHECK_EQ(result.status, Status::Mate);
+    CHECK_EQ(result.plies, 0);
+    CHECK(result.exact);
+    CHECK(!result.move.is_valid());
+
+    const Position escaping = load(kLanceDrop, "2c1b");  // 金で王手。玉で取れる
+    result = prove(escaping, Color::Black, 0);
+    CHECK_EQ(result.status, Status::TooLong);
+    Position next = escaping;
+    CHECK(result.move.is_valid() && next.apply_usi_move(escaping.move_to_usi(result.move)));
+}
+
+// 反復深化の探索が解ける問題では、手数が同じになる。正解手順の上の局面も、残りの手数ちょうどで詰む
+TEST_CASE(dfpn_agrees_with_iterative_search) {
+    std::atomic_bool stop{false};
+    for (const Problem& problem : kShortProblems) {
+        // 5 手で詰む初手が複数ある問題もある（2 問目は G*9g のほかに R*8h）
+        check_solves(problem, false);
+        const Position root = load(problem.sfen);
+        CHECK_MSG(prove(root, Color::Black, 3).status == Status::TooLong, problem.sfen);
+
+        const auto solution = split(problem.solution);
+        Position position = root;
+        for (std::size_t played = 0; played < solution.size(); ++played) {
+            CHECK(position.apply_usi_move(solution[played]));
+            const int remaining = static_cast<int>(solution.size() - played) - 1;
+            const std::string where = problem.sfen + std::string(" after ") + std::to_string(played + 1);
+            const Dfpn::Result result = prove_line(position, Color::Black, remaining);
+            CHECK_MSG(result.status == Status::Mate && result.exact && result.plies == remaining, where);
+            CHECK_MSG(static_cast<int>(result.line.size()) == remaining, where);
+            if (remaining > 0) CHECK_MSG(valid_mate_line(position, Color::Black, result.line), where);
+            TsumeSearch iterative;
+            const TsumeResult expected = iterative.solve(position, Color::Black, remaining, kAmpleMs, stop);
+            CHECK_MSG(expected.status == TsumeStatus::Mate && expected.plies == result.plies, where);
+        }
+    }
+
+    // 手順を外れた手: 長い詰み（S*4b は 7 手詰）と、逃れ（R*1i には 1h1i）
+    const Position longer = load(kShortProblems[3].sfen, "S*4b");
+    CHECK_EQ(prove(longer, Color::Black, 4).status, Status::TooLong);
+    Dfpn::Result result = prove(longer, Color::Black, 6);
+    CHECK(result.status == Status::Mate && result.exact);
+    CHECK_EQ(result.plies, 6);
+
+    const Position escape = load(kShortProblems[2].sfen, "R*1i");
+    result = prove(escape, Color::Black);
+    CHECK_EQ(result.status, Status::NoMate);
+    // 詰みを防ぐ応手を返す。その後は、攻方に詰みが無い
+    Position next = escape;
+    CHECK(result.move.is_valid() && next.apply_usi_move(escape.move_to_usi(result.move)));
+    CHECK_EQ(prove(next, Color::Black).status, Status::NoMate);
+}
+
+// 長手数の問題: 手数を限らない探索が最初に見つける詰みは最短より長いことが多いが、最短の手数と手順を返す。
+// 最短より 2 手短い手数では詰まない
+TEST_CASE(dfpn_long_problems) {
+    check_solves(kMate31, true);
+    for (const Problem& problem : kLongProblems) check_solves(problem, true);
+
+    for (const Problem* problem : {&kMate31, &kLongProblems[0], &kLongProblems[1]}) {
+        const Position root = load(problem->sfen);
+        const int plies = static_cast<int>(split(problem->solution).size());
+        const Dfpn::Result result = prove_line(root, Color::Black, plies - 2);
+        CHECK_MSG(result.status == Status::TooLong, problem->sfen);
+        CHECK_MSG(result.line.empty(), problem->sfen);
+        // 手数の上限がちょうどでも、同じ結論になる
+        const Dfpn::Result bounded = prove(root, Color::Black, plies);
+        CHECK_MSG(bounded.status == Status::Mate && bounded.exact && bounded.plies == plies, problem->sfen);
+    }
+}
+
+// 玉方手番の局面（初手の後）: 最長抵抗の応手から始まる手順を返す。誤った初手は「詰まない」と確かめ、
+// 詰みを防ぐ応手を返す
+TEST_CASE(dfpn_defense_positions) {
+    const Position root = load(kMate31.sfen);
+    const auto solution = split(kMate31.solution);
+    int wrong = 0;
+    for (const Move& first : root.generate_checking_moves()) {
+        const std::string first_usi = root.move_to_usi(first);
+        Position after = root;
+        after.do_move(first);
+        if (first_usi == solution[0]) {
+            const Dfpn::Result result = prove_line(after, Color::Black, 30);
+            CHECK(result.status == Status::Mate && result.exact);
+            CHECK_EQ(result.plies, 30);
+            CHECK_EQ(usi(after, result.move), solution[1]);
+            CHECK_EQ(result.line.size(), std::size_t{30});
+            CHECK(valid_mate_line(after, Color::Black, result.line));
+            continue;
+        }
+        ++wrong;
+        const Dfpn::Result result = prove(after, Color::Black);
+        CHECK_MSG(result.status == Status::NoMate, first_usi);
+        Position next = after;
+        CHECK_MSG(result.move.is_valid() && next.apply_usi_move(after.move_to_usi(result.move)), first_usi);
+        CHECK_MSG(prove(next, Color::Black).status == Status::NoMate, first_usi);
+    }
+    CHECK(wrong >= 5);
+}
+
+// 調べる局面の数は時間に関係なく決まるので、探索の工夫が効いていることを局面の数で確かめる
+TEST_CASE(dfpn_node_counts_stay_small) {
+    // 証明駒: 合駒を取った後の詰みの結論を、ほかの種類の合駒にも使う（使わないと約 1300 万局面）
+    const Position interposing = load(kMate31Interposing.sfen);
+    Dfpn::Result result = prove_line(interposing, Color::Black);
+    CHECK(result.status == Status::Mate && result.exact);
+    CHECK_EQ(result.plies, 31);
+    CHECK(valid_mate_line(interposing, Color::Black, result.line));
+    CHECK_MSG(result.nodes < 1000000, std::to_string(result.nodes));
+
+    // 攻方の最後の王手の後の局面を、訪ねずにその場で確かめる（1 つずつ訪ねて結論を覚えると、表が埋まって
+    // 時間があっても判定できない）
+    const Position real_game = load(kRealGameMate11);
+    result = prove_line(real_game, Color::Black);
+    CHECK(result.status == Status::Mate && result.exact);
+    CHECK_EQ(result.plies, 11);
+    CHECK(valid_mate_line(real_game, Color::Black, result.line));
+    CHECK_MSG(result.nodes < 1000000, std::to_string(result.nodes));
+}
+
+// 局面ごとの結論（不詰）の表が一杯になっても打ち切らず、調べた局面の数の少ない結論から捨てて続ける。
+// 表を最小（64 番地）にしても、結論は既定の大きさの表と同じになる
+TEST_CASE(dfpn_continues_after_verdict_table_is_full) {
+    struct Case {
+        const char* sfen;
+        int max_plies;
+        Status status;
+        int plies;
+    };
+    const Case cases[] = {
+        {kLongProblems[0].sfen, Dfpn::kNoPlyLimit, Status::Mate, 33},
+        {kMate31.sfen, 29, Status::TooLong, 0},
+        {kPerpetualCheck, Dfpn::kNoPlyLimit, Status::NoMate, 0},
+    };
+    for (const Case& entry : cases) {
+        std::atomic_bool stop{false};
+        const Position position = load(entry.sfen);
+        Dfpn ample;
+        const Dfpn::Result expected = ample.solve_line(position, Color::Black, entry.max_plies, kAmpleMs, stop);
+        CHECK_MSG(expected.status == entry.status, entry.sfen);
+        CHECK_MSG(expected.discarded_verdicts == 0, entry.sfen);
+
+        Dfpn::TableLimits limits;
+        limits.verdict_slots = 64;
+        Dfpn tight(limits);
+        const Dfpn::Result result = tight.solve_line(position, Color::Black, entry.max_plies, kAmpleMs, stop);
+        CHECK_MSG(result.discarded_verdicts > 0, entry.sfen);
+        CHECK_MSG(result.status == entry.status, entry.sfen);
+        CHECK_MSG(result.plies == entry.plies, entry.sfen);
+        CHECK_MSG(result.exact == expected.exact, entry.sfen);
+        if (entry.status == Status::Mate) {
+            CHECK_MSG(result.exact && valid_mate_line(position, Color::Black, result.line), entry.sfen);
+        }
+    }
+}
+
+TEST_CASE(dfpn_stop_and_time_limit) {
+    const Position hard = load(kMate31Hard);
+    std::atomic_bool running{false};
+    Dfpn search;
+    const auto start = std::chrono::steady_clock::now();
+    Dfpn::Result result = search.solve_line(hard, Color::Black, 31, 100, running);
+    // 詰みを見つけても、最短の手数を確かめられなければ exact にしない（手順も返さない）
+    CHECK(result.status == Status::Unknown || (result.status == Status::Mate && !result.exact));
+    CHECK(result.line.empty());
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    result = search.solve(hard, Color::Black, Dfpn::kNoPlyLimit, 50, running);
+    CHECK(result.status == Status::Unknown || (result.status == Status::Mate && !result.exact));
+
+    std::atomic_bool stop{true};
+    CHECK_EQ(search.solve_line(hard, Color::Black, 31, kAmpleMs, stop).status, Status::Cancelled);
+    // もう 1 つの停止の印でも止まる
+    CHECK_EQ(search.solve(hard, Color::Black, 30, kAmpleMs, running, &stop).status, Status::Cancelled);
+
+    // 別スレッドからの stop に速やかに応答する
+    stop.store(false);
+    std::thread stopper([&stop]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stop.store(true);
+    });
+    const auto stop_start = std::chrono::steady_clock::now();
+    result = search.solve(hard, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+    stopper.join();
+    CHECK_EQ(result.status, Status::Cancelled);
+    CHECK(std::chrono::steady_clock::now() - stop_start < std::chrono::seconds(2));
+
+    // 中断後も同じインスタンスで正しく解ける
+    const Position easy = load(kLanceDrop);
+    CHECK_EQ(search.solve(easy, Color::Black, 1, kAmpleMs, running).status, Status::Mate);
+    const Position root = load(kMate31.sfen);
+    result = search.solve_line(root, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, running);
+    CHECK(result.status == Status::Mate && result.exact && result.plies == 31);
+}
+
+// ---- 反復深化の探索と組み合わせた解答 ----
+
+TsumeSolution solve_position(const Position& position, int millis = kAmpleMs, int threads = 1,
+                             int grace_ms = kTsumeSolverGraceMs) {
+    std::atomic_bool stop{false};
+    return solve_tsume(position, millis, stop, threads, grace_ms);
+}
+
+// 短い問題は反復深化の探索の手順を使う（証明数探索が先に終わっても、反復深化の探索の結論を待つ）。
+// 待ち時間を制限時間と同じにして、処理の遅い環境でも反復深化の探索が間に合うようにする
+TEST_CASE(tsume_solver_short_problems_use_iterative_line) {
+    for (const int threads : {1, 4}) {
+        for (const Problem& problem : kShortProblems) {
+            const Position root = load(problem.sfen);
+            const TsumeSolution solution = solve_position(root, kAmpleMs, threads, kAmpleMs);
+            CHECK_MSG(solution.status == TsumeSolution::Status::Mate, problem.sfen);
+            CHECK_MSG(!solution.by_proof_number, problem.sfen);
+            CHECK_MSG(solution.line.size() == 5, problem.sfen);
+            CHECK_MSG(valid_mate_line(root, Color::Black, solution.line), problem.sfen);
+
+            // 反復深化の探索だけで再構成した手順と同じ
+            std::atomic_bool stop{false};
+            TsumeSearch solver;
+            Position work = root;
+            std::string expected;
+            TsumeResult step = solver.solve(work, Color::Black, 63, kAmpleMs, stop, threads);
+            while (step.status == TsumeStatus::Mate && step.plies > 0) {
+                if (!expected.empty()) expected += ' ';
+                expected += work.move_to_usi(step.move);
+                work.do_move(step.move);
+                step = solver.solve(work, Color::Black, step.plies - 1, kAmpleMs, stop, threads);
+            }
+            CHECK_MSG(usi_line(root, solution.line) == expected, problem.sfen);
+        }
+    }
+    const Position first = load(kShortProblems[0].sfen);
+    CHECK_EQ(usi_line(first, solve_position(first, kAmpleMs, 1, kAmpleMs).line),
+             std::string(kShortProblems[0].solution));
+}
+
+// 反復深化の探索が時間内に解けない長手数の問題と、王手が続くだけの不詰は、証明数探索の結論を使う
+TEST_CASE(tsume_solver_uses_proof_number_search) {
+    const Problem& longest = kLongProblems[3];
+    const Position root = load(longest.sfen);
+    const auto start = std::chrono::steady_clock::now();
+    TsumeSolution solution = solve_position(root, 20000, 2);
+    CHECK_EQ(solution.status, TsumeSolution::Status::Mate);
+    CHECK(solution.by_proof_number);
+    CHECK_EQ(solution.line.size(), std::size_t{59});
+    CHECK(valid_mate_line(root, Color::Black, solution.line));
+    const std::string first_move = split(longest.solution)[0];
+    CHECK_EQ(root.move_to_usi(solution.line.front()), first_move);
+    // 制限時間を待たずに答える
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(15));
+
+    solution = solve_position(load(kPerpetualCheck));
+    CHECK_EQ(solution.status, TsumeSolution::Status::NoMate);
+    CHECK(solution.by_proof_number);
+    CHECK(solution.line.empty());
+
+    // どちらの探索でも分かる不詰
+    solution = solve_position(load(kPawnDrop));
+    CHECK_EQ(solution.status, TsumeSolution::Status::NoMate);
+}
+
+TEST_CASE(tsume_solver_stop_and_time_limit) {
+    const Position hard = load(kMate31Hard);
+    const auto start = std::chrono::steady_clock::now();
+    TsumeSolution solution = solve_position(hard, 50, 2);
+    CHECK_EQ(solution.status, TsumeSolution::Status::Unknown);
+    CHECK(!solution.exhausted);  // 時間切れは、探索の上限ではない
+    CHECK(solution.line.empty());
+
+    std::atomic_bool stop{true};
+    solution = solve_tsume(hard, kAmpleMs, stop, 2);
+    CHECK_EQ(solution.status, TsumeSolution::Status::Cancelled);
+
+    stop.store(false);
+    std::thread stopper([&stop]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stop.store(true);
+    });
+    solution = solve_tsume(hard, 0, stop, 2);
+    stopper.join();
+    CHECK_EQ(solution.status, TsumeSolution::Status::Cancelled);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+}
+
+}  // namespace

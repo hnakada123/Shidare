@@ -27,6 +27,11 @@ PROBLEMS = [
      'R*9c 9b8b 6e6b P*7b 9d8c'),
 ]
 
+# 59 手詰（初手 1f1g）。反復深化の探索では数十秒かけても解けない。
+LONG_PROBLEM = '6G+RB/5SL1n/2L2GS1S/3+P1p1N1/7P1/4+N1S1+P/4B1rLg/8k/6G2 b nl14p 1'
+# 31 手詰。証明数探索でも、最短の手数を確かめるのに数秒かかる。
+HARD_PROBLEM = '8k/6+P2/8p/5P1+Pr/9/7g1/6N2/5L+BL+R/9 b Nb3g4s2n2l14p 1'
+
 
 class Engine:
     def __init__(self, executable):
@@ -408,6 +413,32 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(any(line.startswith('bestmove ') for line in lines))
         self.engine.send(difficult + '\ngo mate 600000\nposition startpos\ngo mate 1000')
         self.assertEqual(self.engine.until('checkmate '), ['checkmate nomate'])
+
+    def test_standard_mate_uses_proof_number_search(self):
+        # 59 手詰。反復深化の探索は時間内に解けないので、証明数探索が最短の手順を返す。
+        for threads in (1, 4):
+            self.engine.send(f'setoption name Threads value {threads}')
+            with self.subTest(threads=threads):
+                self.engine.send('position sfen ' + LONG_PROBLEM + '\ngo mate 30000')
+                lines = self.engine.until('checkmate ', timeout=30)
+                moves = lines[-1].split()[1:]
+                self.assertEqual(len(moves), 59, lines)
+                self.assertEqual(moves[0], '1f1g')
+                self.engine.send('setoption name TsumeMode value true')
+                status, result = self.solve(LONG_PROBLEM, 'defense', 1, ' '.join(moves))
+                self.assertEqual((status, result.get('plies')), ('mate', '0'))
+                self.engine.send('setoption name TsumeMode value false')
+        # 王手は続くが、同じ局面に戻るだけで詰まない。反復深化の探索は 63 手で打ち切るので不詰と言い切れないが、
+        # 証明数探索は不詰を確かめる。
+        self.engine.send('position sfen 4k4/9/9/9/9/9/9/9/4R4 b - 1\ngo mate infinite')
+        self.assertEqual(self.engine.until('checkmate ')[-1], 'checkmate nomate')
+        # 長手数の問題の探索中でも stop にすぐ応じる（2 つの探索の両方が止まる）。
+        self.engine.send('position sfen ' + HARD_PROBLEM + '\ngo mate infinite')
+        time.sleep(0.05)
+        self.engine.send('stop')
+        self.assertEqual(self.engine.until('checkmate ', timeout=3)[-1], 'checkmate timeout')
+        self.engine.send('position sfen ' + PROBLEMS[0][0] + '\ngo mate 5000')
+        self.assertEqual(self.engine.until('checkmate ')[-1], 'checkmate ' + PROBLEMS[0][1])
 
     def test_signed_mate_scores_and_search_information(self):
         position = 'position sfen 9/9/6R1+R/5k3/9/7+S1/9/9/4K4 b 2b4g3s4n4l18p 1'

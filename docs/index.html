@@ -90,7 +90,7 @@
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></span>
         <h3>詰み探索</h3>
-        <p>標準 USI の <code>go mate</code> で、王手の連続による詰みを調べます。攻方の玉がない局面も扱えます。通常の探索でも、始める前に短手数の詰みを確認します。片玉の詰将棋は、<code>TsumeMode</code> を有効にして独自拡張の <code>go tsume</code> で解けます。</p>
+        <p>標準 USI の <code>go mate</code> で、王手の連続による詰みを調べます。反復深化の探索と証明数探索（df-pn）を同時に動かし、長手数の詰みや、王手が続くだけで詰まない局面の不詰も確かめます。攻方の玉がない局面も扱えます。通常の探索でも、始める前に短手数の詰みを確認します。片玉の詰将棋は、<code>TsumeMode</code> を有効にして独自拡張の <code>go tsume</code> で解けます。</p>
         <ul class="tag-list"><li><code>go mate</code></li><li><code>go tsume</code></li><li><code>TsumeMode</code></li></ul>
       </li>
       <li class="feature">
@@ -116,6 +116,7 @@
           <tr><th scope="row">目標</th><td>ソースを読んで仕組みを学べる最小構成</td><td>棋力の追求</td></tr>
           <tr><th scope="row">評価関数</th><td>駒得・駒の働き・利き・玉の安全度などを見る簡易な手作り評価</td><td>手作り評価（HCE、10 成分の係数を調整できる）と NNUE（v1〜v4）</td></tr>
           <tr><th scope="row">探索</th><td>PVS・静止探索・置換表・null move・LMR・SEE・aspiration window</td><td>左の手法に加え、Singular Extension／Multi-Cut・ProbCut・Razoring・LMP・各種枝刈り・王手延長・IIR</td></tr>
+          <tr><th scope="row">詰み探索</th><td>反復深化の探索（63 手まで）</td><td>反復深化の探索に加え、証明数探索（df-pn）で長手数の詰みと不詰を確かめる</td></tr>
           <tr><th scope="row">並列探索</th><td>通常探索・詰み確認・詰み探索・<code>perft</code> をスレッドで分担</td><td>深さをずらした Lazy SMP（MultiPV などでは根の手を分担）</td></tr>
           <tr><th scope="row">教師データと学習</th><td>なし</td><td>教師生成（外部 USI 教師・自己対局）、NNUE の CPU／GPU 学習、HCE の係数調整</td></tr>
         </tbody>
@@ -194,7 +195,7 @@ readyok</code></pre>
 go mate 5000</code></pre>
     <p class="source-ref">応答</p>
 <pre><code>checkmate 3c5c+ 4d4e 1c4c P*4d 4c4d</code></pre>
-    <p>不詰を証明できたときは <code>checkmate nomate</code>、時間切れでは <code>checkmate timeout</code> を返します。</p>
+    <p>不詰を証明できたときは <code>checkmate nomate</code>、時間切れでは <code>checkmate timeout</code> を返します。反復深化の探索（63 手まで）と証明数探索（df-pn、255 手まで）を同時に動かし、先に出た結論を使います。</p>
   </div>
 </section>
 

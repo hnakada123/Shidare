@@ -294,9 +294,11 @@ void TsumeSearch::store(std::uint64_t key, int remaining, const TsumeResult& res
 }
 
 void TsumeSearch::prepare(Color attacker, const std::atomic_bool& stop,
+                          const std::atomic_bool* also_stop,
                           std::chrono::steady_clock::time_point deadline) {
     attacker_ = attacker;
     stop_ = &stop;
+    also_stop_ = also_stop;
     nodes_ = 0;
     added_entries_ = 0;
     deadline_ = deadline;
@@ -319,11 +321,13 @@ void TsumeSearch::prepare(Color attacker, const std::atomic_bool& stop,
 }
 
 void TsumeSearch::prepare_worker(Color attacker, const std::atomic_bool& stop,
+                                 const std::atomic_bool* also_stop,
                                  std::chrono::steady_clock::time_point deadline,
                                  AtomicEntry* shared_table, std::size_t table_size,
                                  std::uint16_t generation) {
     attacker_ = attacker;
     stop_ = &stop;
+    also_stop_ = also_stop;
     nodes_ = 0;
     added_entries_ = 0;
     deadline_ = deadline;
@@ -336,9 +340,12 @@ void TsumeSearch::prepare_worker(Color attacker, const std::atomic_bool& stop,
 }
 
 TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max_plies,
-                              int time_limit_ms, const std::atomic_bool& stop, int threads) {
-    prepare(attacker, stop, time_limit_ms == 0 ? std::chrono::steady_clock::time_point::max()
-        : std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, time_limit_ms)));
+                              int time_limit_ms, const std::atomic_bool& stop, int threads,
+                              const std::atomic_bool* also_stop) {
+    prepare(attacker, stop, also_stop,
+            time_limit_ms == 0 ? std::chrono::steady_clock::time_point::max()
+                               : std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(std::max(1, time_limit_ms)));
     max_plies = std::clamp(max_plies, 0, kMaxPlies);
     threads_ = std::clamp(threads, 1, 128);
     position_ = position;
@@ -397,7 +404,8 @@ TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vecto
         }
         std::atomic_size_t cutoff{pending.size()};
         for (TsumeSearch& worker : workers_) {
-            worker.prepare_worker(attacker_, *stop_, deadline_, table_, table_size_, generation_);
+            worker.prepare_worker(attacker_, *stop_, also_stop_, deadline_, table_, table_size_,
+                                  generation_);
         }
         team_->run(pending.size(), [&](std::size_t p_idx, std::size_t worker_index) {
             if (p_idx > cutoff.load(std::memory_order_relaxed)) return;
@@ -427,7 +435,7 @@ TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vecto
         }
     }
 
-    if (stop_->load(std::memory_order_relaxed)) {
+    if (stop_requested()) {
         return TsumeResult{TsumeStatus::Cancelled, {}, 0, 0};
     }
 
@@ -462,7 +470,7 @@ TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vecto
 
 TsumeResult TsumeSearch::visit(int remaining, int ply) {
     ++nodes_;
-    if (stop_->load(std::memory_order_relaxed)) {
+    if (stop_requested()) {
         return TsumeResult{TsumeStatus::Cancelled, {}, 0, 0};
     }
     if (root_cutoff_ != nullptr && root_index_ > root_cutoff_->load(std::memory_order_relaxed)) {

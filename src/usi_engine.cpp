@@ -7,6 +7,8 @@
 #include "nnue.h"
 #include "path_text.h"
 #include "tsume.h"
+#include "tsume_dfpn.h"
+#include "tsume_solver.h"
 #include "usi_protocol.h"
 #include "version.h"
 
@@ -460,46 +462,36 @@ void UsiEngine::start_mate(const std::string& line) {
     const int threads = std::clamp(threads_.load(), 1, kMaxThreads);
     stop_requested_.store(false);
     search_thread_ = std::thread([this, snapshot, threads, deadline, infinite]() {
-        TsumeSearch solver;
-        Position work = snapshot;
-        const Color attacker = snapshot.side_to_move();
-        const auto solve = [&](int depth) {
-            if (!infinite && Clock::now() >= deadline) {
-                TsumeResult expired;
-                expired.status = TsumeStatus::Timeout;
-                return expired;
-            }
-            const int remaining = infinite ? 0 : std::max(1, static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count()));
-            return solver.solve(work, attacker, depth, remaining, stop_requested_, threads);
-        };
+        // 反復深化の探索と証明数探索を同時に動かし、先に出た結論を使う（tsume_solver.h）。
+        // 0 ミリ秒の指定は、探索せずに時間切れにする。
+        TsumeSolution solution;
+        const int remaining = infinite ? 0 : static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
+        if (infinite || remaining > 0) {
+            solution = solve_tsume(snapshot, remaining, stop_requested_, threads);
+        }
 
-        auto result = solve(63);
-        const bool depth_limit = result.status == TsumeStatus::Limit;
         std::string response = "timeout";
-        if (result.status == TsumeStatus::NoMate) {
+        if (solution.status == TsumeSolution::Status::NoMate) {
             response = "nomate";
-        } else if (result.status == TsumeStatus::Mate) {
-            // 子局面の証明を再利用して、最長抵抗を含む合法な全手順を再構成する。
-            // 再構成にも同じ時間制限と stop を適用する。
+        } else if (solution.status == TsumeSolution::Status::Mate) {
+            // 手順は solve_tsume が合法性と最後の詰みを確かめている。
+            Position work = snapshot;
             std::string pv;
-            while (result.status == TsumeStatus::Mate && result.plies > 0) {
-                if (!result.move.is_valid()) break;
-                const std::string move = work.move_to_usi(result.move);
-                if (!work.apply_usi_move(move)) break;
+            for (const Move& move : solution.line) {
                 if (!pv.empty()) pv += ' ';
-                pv += move;
-                result = solve(result.plies - 1);
+                pv += work.move_to_usi(move);
+                work.do_move(move);
             }
-            if (result.status == TsumeStatus::Mate && result.plies == 0 && !pv.empty() &&
-                work.is_in_check(work.side_to_move()) && !work.has_legal_move()) {
-                response = pv;
-            }
+            response = pv;
         }
 
         std::unique_lock<std::mutex> lock(search_state_mutex_);
-        if (depth_limit && !suppress_bestmove_) {
-            ProtocolOutput{} << "info string mate search depth limit 63 reached" << std::endl;
+        if (solution.exhausted && !suppress_bestmove_) {
+            // 続けても結論は出ない。時間切れの応答は、期限か stop まで待ってから返す。
+            ProtocolOutput{} << "info string mate search limit reached (iterative deepening "
+                             << TsumeSearch::kMaxPlies << " plies, proof-number search "
+                             << TsumeDfpnSearch::kMaxPlies << " plies or its tables)" << std::endl;
             const auto stopped = [this]() { return stop_requested_.load() || suppress_bestmove_; };
             if (infinite) search_state_cv_.wait(lock, stopped);
             else search_state_cv_.wait_until(lock, deadline, stopped);

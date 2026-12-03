@@ -34,8 +34,10 @@ public:
     // position から attacker が王手を続けて max_plies 手以内に詰むかを調べる。
     // 深さ 1,3,5,…（玉方手番なら 0,2,4,…）と延ばし、最初に確定した結果を返す。
     // time_limit_ms == 0 は時間無制限（stop による中断は可能）。
+    // also_stop（省略可）が true になっても中断する（並行する別の探索が先に結論を出したときに使う）。
     TsumeResult solve(const Position& position, Color attacker, int max_plies,
-                      int time_limit_ms, const std::atomic_bool& stop, int threads = 1);
+                      int time_limit_ms, const std::atomic_bool& stop, int threads = 1,
+                      const std::atomic_bool* also_stop = nullptr);
 
 private:
     // ロックレス共有置換表エントリ（16 バイト）。
@@ -65,12 +67,17 @@ private:
 
     TsumeResult visit(int remaining, int ply);
     TsumeResult visit_parallel(int remaining, int ply, const std::vector<Move>& moves);
-    void prepare(Color attacker, const std::atomic_bool& stop,
+    void prepare(Color attacker, const std::atomic_bool& stop, const std::atomic_bool* also_stop,
                  std::chrono::steady_clock::time_point deadline);
     void prepare_worker(Color attacker, const std::atomic_bool& stop,
+                        const std::atomic_bool* also_stop,
                         std::chrono::steady_clock::time_point deadline,
                         AtomicEntry* shared_table, std::size_t table_size,
                         std::uint16_t generation);
+    bool stop_requested() const {
+        return stop_->load(std::memory_order_relaxed) ||
+               (also_stop_ != nullptr && also_stop_->load(std::memory_order_relaxed));
+    }
     bool probe(std::uint64_t key, int remaining, TsumeResult& result) const;
     void store(std::uint64_t key, int remaining, const TsumeResult& result);
     void insert_entry(const Entry& entry);
@@ -85,6 +92,7 @@ private:
     Color attacker_ = Color::Black;
     Color table_attacker_ = Color::Black;
     const std::atomic_bool* stop_ = nullptr;
+    const std::atomic_bool* also_stop_ = nullptr;
     std::chrono::steady_clock::time_point deadline_;
     std::uint64_t nodes_ = 0;
     std::array<std::vector<Move>, kMaxPlies + 1> move_stack_;
