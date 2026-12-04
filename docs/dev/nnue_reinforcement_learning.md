@@ -31,7 +31,7 @@ flowchart LR
   - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`）
   - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。v1.0.0 として GitHub に公開しているのは、Gen 2A 最終モデルを同梱した `shidare-1.0.0-linux-x86_64-avx2.zip`・`shidare-1.0.0-linux-x86_64-portable.zip`。2026-12-03 にビルド種別入りのフォルダー名で作り直して差し替えた（実行ファイル・NNUE・README は `v1.0.0` タグ時点のまま）。差し替え前の ZIP（展開先はどちらも `shidare-1.0.0-linux-x86_64-release/`）は `work/release/superseded-v1.0.0/` に残している。名前に版のない `shidare-linux-x86_64-*.zip`（2026-12-02 作成）は LICENSE を含まない公開前の ZIP
   - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
-  - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON 内のパスは `build/yaneuraou-goal/`（現 `work/training/`）などの旧パスのまま
+  - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON が指す学習ファイルは、現在の `work/training/` で同名のファイルを参照する
 
 ---
 
