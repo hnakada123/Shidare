@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "source": "自己対局の開局を分散するための手作りの指し出し。各手順を同じ頻度で選ぶ。",
+  "openings": [
+    {"id": "yagura", "moves": ["7g7f", "8c8d", "7i6h", "3c3d", "6g6f", "7a6b", "2g2f", "5a4b"]},
+    {"id": "bishop_exchange", "moves": ["7g7f", "8c8d", "7i7h", "3c3d", "8h2b+", "3a2b"]},
+    {"id": "double_wing", "moves": ["2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "3i3h", "7a7b"]},
+    {"id": "side_pawn", "moves": ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "2e2d", "2c2d", "2h2d", "8e8f", "8g8f", "8b8f", "2d3d"]},
+    {"id": "black_fourth_file", "moves": ["7g7f", "3c3d", "6g6f", "8c8d", "2h6h", "8d8e", "8h7g", "7a6b"]},
+    {"id": "white_fourth_file", "moves": ["7g7f", "3c3d", "2g2f", "4c4d", "2f2e", "8b4b", "5i6h", "2b3c"]},
+    {"id": "black_third_file", "moves": ["7g7f", "3c3d", "6g6f", "8c8d", "2h7h", "5a4b"]},
+    {"id": "white_third_file", "moves": ["7g7f", "3c3d", "2g2f", "4c4d", "2f2e", "8b3b"]},
+    {"id": "black_central", "moves": ["7g7f", "8c8d", "5g5f", "5a4b", "2h5h"]},
+    {"id": "white_central", "moves": ["7g7f", "3c3d", "2g2f", "5c5d", "4i5h", "8b5b"]},
+    {"id": "double_ranging", "moves": ["7g7f", "3c3d", "6g6f", "4c4d", "2h7h", "8b4b"]},
+    {"id": "anaguma", "moves": ["7g7f", "3c3d", "2g2f", "4c4d", "2f2e", "8b4b", "5i6h", "2b3c", "6h7h", "5a6b", "8h7g", "6b7b", "7h8h", "7b8b", "9g9f", "7a7b", "9i9h", "6a5b", "8h9i"]}
+  ]
+}

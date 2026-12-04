@@ -10,9 +10,11 @@
 // - 見積もり（証明数・反証数）は深さごとに覚える（手順が輪になる局面で、数字だけが増えて進まなくなるのを防ぐ）。
 
 #include "tsume_dfpn.h"
+#include "tsume_ordering.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 
 namespace shogi {
 
@@ -326,6 +328,9 @@ TsumeDfpnSearch::Visit TsumeDfpnSearch::visit(Numbers limit, int depth, const Si
 void TsumeDfpnSearch::prepare_children(const Site& site, int depth, bool attack, bool last_check,
                                        const std::vector<Move>& moves, std::vector<Child>& children) {
     children.assign(moves.size(), Child{});
+    const bool rank_checks = use_learned_order_ && attack && !last_check && moves.size() > 1;
+    const int king = rank_checks ? position_.find_king(opposite(attacker_)) : -1;
+    int highest_priority = std::numeric_limits<int>::min();
     for (std::size_t i = 0; i < moves.size(); ++i) {
         const Move& move = moves[i];
         const int captured = position_.piece_at(move.to);
@@ -337,8 +342,26 @@ void TsumeDfpnSearch::prepare_children(const Site& site, int depth, bool attack,
         position_.unmake_move(move, undo);
         if (mated) break;
         if (last_check) continue;
-        if (!look_up(children[i], !attack, depth + 1) && !attack && move.drop) {
+        if (king >= 0) {
+            const int priority = tsume_ordering::score(move, captured, king, attacker_);
+            children[i].check_priority = static_cast<std::int16_t>(std::clamp(priority, -32767, 32767));
+        }
+        if (look_up(children[i], !attack, depth + 1)) continue;
+        if (king >= 0) {
+            children[i].unvisited_check = true;
+            highest_priority = std::max<int>(highest_priority, children[i].check_priority);
+        } else if (!attack && move.drop) {
             children[i].numbers.dn = 1 + kDropWeight * static_cast<std::uint32_t>(hand_kind(move.piece));
+        }
+    }
+    // 新規の王手で最も有望なものの証明数を 1 とする。学習スコアは対数尤度を
+    // 64 倍した整数で、1 単位離れるごとに証明数を足す（最大 4）。表から得た値は優先する。
+    if (king >= 0) {
+        for (Child& child : children) {
+            if (child.unvisited_check) {
+                const int gap = (highest_priority - child.check_priority) / 64;
+                child.numbers.pn = static_cast<std::uint32_t>(1 + std::min(3, gap));
+            }
         }
     }
 }
@@ -386,8 +409,8 @@ TsumeDfpnSearch::Tally TsumeDfpnSearch::search_children(std::uint64_t key, int d
 
 // 攻方の最後の王手の後の局面（position_ はその局面）。詰んでいれば true
 bool TsumeDfpnSearch::judge_after_last_check(Child& child) {
-    position_.generate_legal_moves(replies_);
-    if (replies_.empty() && position_.is_in_check(position_.side_to_move())) {
+    const bool has_reply = position_.has_legal_move();
+    if (!has_reply && position_.is_in_check(position_.side_to_move())) {
         child.numbers = {0, kInfinite};
         child.length = 0;
         child.proof_hand = with_defender_limits(Hand{}, child.site.hand);
@@ -395,7 +418,7 @@ bool TsumeDfpnSearch::judge_after_last_check(Child& child) {
         return true;
     }
     child.numbers = {kInfinite, 0};
-    child.disproof.limited = !replies_.empty();
+    child.disproof.limited = has_reply;
     return false;
 }
 
@@ -463,6 +486,7 @@ TsumeDfpnSearch::Tally TsumeDfpnSearch::tally(const std::vector<Child>& children
     std::uint32_t min_pn = kInfinite;
     std::uint32_t min_dn = kInfinite;
     std::uint32_t best = kInfinite + 1;
+    const bool rank_checks = use_learned_order_ && attack;
     bool any_proven = false;
     bool any_disproven = false;
     int shortest = 0;
@@ -512,7 +536,8 @@ TsumeDfpnSearch::Tally TsumeDfpnSearch::tally(const std::vector<Child>& children
             any_disproven = true;
         }
         const std::uint32_t value = attack ? numbers.pn : numbers.dn;
-        if (value < best) {
+        if (value < best || (rank_checks && value == best &&
+                             children[i].check_priority > children[result.best].check_priority)) {
             result.second = best;
             best = value;
             result.best = i;

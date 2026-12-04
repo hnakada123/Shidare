@@ -222,6 +222,9 @@ std::vector<Option> UsiEngine::options() {
         use_move_hints_ = value;
         reset_search();
     }));
+    table.push_back(check_option("UseEndgameMateProbe", false, [this](bool value) {
+        use_endgame_mate_probe_ = value;
+    }));
     const auto pruning_option = [this, reset_search](const char* name, bool UsiEngine::*flag) {
         return check_option(name, true, [this, reset_search, flag](bool value) {
             stop_search();
@@ -325,6 +328,9 @@ std::vector<Option> UsiEngine::options() {
                                          book_loaded_ = false;
                                      }
                                  }));
+    table.push_back(check_option("UseLearnedTsumeOrder", false, [this](bool value) {
+        use_learned_tsume_order_ = value;
+    }));
     table.push_back(check_option("TsumeMode", false, [this](bool value) {
         stop_search();
         tsume_mode_ = value;
@@ -461,14 +467,14 @@ void UsiEngine::start_mate(const std::string& line) {
     const Position snapshot = position_;
     const int threads = std::clamp(threads_.load(), 1, kMaxThreads);
     stop_requested_.store(false);
-    search_thread_ = std::thread([this, snapshot, threads, deadline, infinite]() {
+    search_thread_ = std::thread([this, snapshot, threads, deadline, infinite, learned = use_learned_tsume_order_]() {
         // 反復深化の探索と証明数探索を同時に動かし、先に出た結論を使う（tsume_solver.h）。
         // 0 ミリ秒の指定は、探索せずに時間切れにする。
         TsumeSolution solution;
         const int remaining = infinite ? 0 : static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
         if (infinite || remaining > 0) {
-            solution = solve_tsume(snapshot, remaining, stop_requested_, threads);
+            solution = solve_tsume(snapshot, remaining, stop_requested_, threads, kTsumeSolverGraceMs, learned);
         }
 
         std::string response = "timeout";
@@ -592,6 +598,7 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
     SearchOptions options;
     options.limit_strength = limit_strength_ && !analyse_mode_;
     options.use_move_hints = use_move_hints_;
+    options.use_endgame_mate_probe = use_endgame_mate_probe_;
     options.use_reverse_futility = use_reverse_futility_;
     options.use_null_move = use_null_move_;
     options.use_qsearch_pruning = use_qsearch_pruning_;

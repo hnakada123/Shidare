@@ -38,7 +38,8 @@ inline constexpr int kTsumeSolverGraceMs = 500;
 // threads は使うスレッド数の目安。証明数探索が 1 本、反復深化の探索が残り（少なくとも 1 本）を使うので、
 // threads == 1 でも 2 本のスレッドが動く。
 // grace_ms は上の待ち時間（テストでは、処理の遅い環境でも結果が変わらないように長くする）。
+// use_learned_order は証明数探索で学習済みの王手順序を使う。
 TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std::atomic_bool& stop,
-                          int threads = 1, int grace_ms = kTsumeSolverGraceMs);
+                          int threads = 1, int grace_ms = kTsumeSolverGraceMs, bool use_learned_order = false);
 
 }  // namespace shogi

@@ -13,6 +13,8 @@ from shidare_tools.files import changed_sources, code_fingerprint, digest_files,
 from shidare_tools.cli import positive
 from shidare_tools.usi import multipv_candidates as candidates, position_command
 from shidare_tools.engines import Referee, Teacher
+from shidare_tools.match import check_openings
+from shidare_tools.teacher_data import position_key
 
 
 def generate(args):
@@ -22,12 +24,29 @@ def generate(args):
         raise ValueError('Use --multipv instead of --option MultiPV')
     options = args.option + [f'MultiPV={args.multipv}']
     files = option_files(dict(option.split('=', 1) for option in options))
-    sources = digest_files((args.engine, args.referee)) | code_fingerprint(__file__) | files
+    inputs = [args.engine, args.referee, *args.exclude_openings]
+    if args.prefixes:
+        inputs.append(args.prefixes)
+    sources = digest_files(inputs) | code_fingerprint(__file__) | files
     rng, openings, seen = random.Random(args.seed), [], set()
+    sfens = []
     with Teacher(args.engine, options) as teacher, Referee([str(args.referee.resolve())]) as referee:
+        prefixes = [[]]
+        if args.prefixes:
+            entries = json.loads(args.prefixes.read_text(encoding='utf-8'))['openings']
+            check_openings(entries, referee)
+            prefixes = [entry['moves'] for entry in entries]
+        excluded = set()
+        for path in args.exclude_openings:
+            reserved = json.loads(path.read_text(encoding='utf-8'))['openings']
+            check_openings(reserved)
+            for opening in reserved:
+                sfen = referee.state(position_command(opening['moves']))['sfen']
+                excluded.add(position_key(sfen, mirror=True))
         for attempt in range(args.count * 30):
-            history = []
-            state = referee.state('position startpos')
+            prefix = prefixes[len(openings) % len(prefixes)]
+            history = prefix.copy()
+            state = referee.state(position_command(history))
             teacher.send('usinewgame')
             for _ in range(rng.randint(args.min_plies, args.max_plies)):
                 teacher.send(position_command(history)); teacher.send(f'go nodes {args.nodes}')
@@ -43,14 +62,18 @@ def generate(args):
                 state = referee.state('move ' + move)
                 if state['outcome'] != 'none':
                     break
-            if len(history) < args.min_plies or state['outcome'] != 'none':
+            if len(history) < len(prefix) + args.min_plies or state['outcome'] != 'none':
                 continue
             _, score = teacher.analyze(position_command(history), f'go nodes {args.nodes}', 120)
             key = ' '.join(state['sfen'].split()[:3])
             if not score or abs(score['score_cp']) > args.max_score or key in seen:
                 continue
+            if excluded and position_key(state['sfen'], mirror=True) in excluded:
+                continue
             seen.add(key)
             openings.append(dict(id=f'opening_{len(openings):06d}', group=args.group, moves=history))
+            if args.format == 'sfen':
+                sfens.append(state['sfen'])
             print(f'openings={len(openings)} attempts={attempt + 1}', flush=True)
             if len(openings) == args.count:
                 break
@@ -63,9 +86,17 @@ def generate(args):
         max_score_cp=args.max_score, min_plies=args.min_plies, max_plies=args.max_plies,
         teacher=teacher.identity, options=options, sources=sources,
         limitation='Teacher-sampled variations can share opening families; reserve before tuning'))
+    if args.prefixes:
+        suite['provenance']['prefixes'] = str(args.prefixes)
+    if args.exclude_openings:
+        suite['provenance']['excluded_opening_suites'] = list(map(str, args.exclude_openings))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temp = args.output.with_suffix(args.output.suffix + '.tmp')
-    temp.write_text(json.dumps(suite, indent=2) + '\n')
+    if args.format == 'sfen':
+        provenance = json.dumps(suite['provenance'], ensure_ascii=True)
+        temp.write_text('# ' + provenance + '\n' + '\n'.join(sfens) + '\n')
+    else:
+        temp.write_text(json.dumps(suite, indent=2) + '\n')
     temp.replace(args.output)
     return suite
 
@@ -76,6 +107,12 @@ if __name__ == '__main__':
     parser.add_argument('--referee', type=Path, default=Path('build/shidare_match_referee'))
     parser.add_argument('--option', action='append', default=[])
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--format', choices=('json', 'sfen'), default='json',
+                        help='Match suite (json) or datagen --opening-sfens input (sfen)')
+    parser.add_argument('--prefixes', type=Path,
+                        help='Start equally often from each move list in this JSON suite; min/max-plies are additional')
+    parser.add_argument('--exclude-openings', nargs='+', type=Path, default=[],
+                        help='Reserve the final positions of these JSON opening suites, including mirror images')
     parser.add_argument('--count', type=positive, default=100)
     parser.add_argument('--nodes', type=positive, default=10000)
     parser.add_argument('--multipv', type=positive, default=4)

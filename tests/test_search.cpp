@@ -7,6 +7,7 @@
 #include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <sstream>
 #include <vector>
 
 using namespace shogi;
@@ -173,6 +174,55 @@ TEST_CASE(search_quiet_mate_beyond_frontier) {
         CHECK_EQ(Search::mate_distance(repeated.score_cp), 3);
         CHECK_EQ(repeated.pv, "R*8g 8h9i 9g9h");
     }
+}
+
+// Gen2A 自己対局の終盤。5手では詰まず、7手なら全応手を読み切れる。
+TEST_CASE(search_bounded_endgame_mate_probe) {
+    Position root;
+    CHECK(root.set_sfen("lR5nl/3g2k2/1+Npppp1p1/8p/1S2P1g2/PSPP1P2P/1P2K2R1/2S2G2L/L3s1b2 b GN5Pbn 131"));
+    std::atomic_bool stop{false};
+    SearchOptions options;
+    options.use_endgame_mate_probe = true;
+    options.max_depth = 7;
+    options.node_limit = 16384;
+    const auto ignore_info = [](const SearchInfo&) {};
+    for (int threads : {1, 3}) {
+        Search search;
+        options.threads = threads;
+        const auto result = search.find_best_move(root, options, stop, ignore_info);
+        CHECK_EQ(Search::mate_distance(result.score_cp), 7);
+        CHECK(result.nodes <= options.node_limit / 16);
+        Position replay = root;
+        std::istringstream line(result.pv);
+        int plies = 0;
+        for (std::string move; line >> move; ++plies) CHECK(replay.apply_usi_move(move));
+        CHECK_EQ(plies, 7);
+        CHECK(replay.side_to_move_in_check() && !replay.has_legal_move());
+    }
+
+    Search search;
+    options.threads = 1;
+    options.restrict_searchmoves = true;
+    options.searchmoves = {"5g6g"};
+    const auto restricted = search.find_best_move(root, options, stop, ignore_info);
+    CHECK_EQ(root.move_to_usi(restricted.best_move), "5g6g");
+    options.restrict_searchmoves = false;
+
+    options.node_limit = 8;
+    const auto tiny = search.find_best_move(root, options, stop, ignore_info);
+    CHECK(tiny.has_best_move && tiny.nodes <= 8);
+    CHECK(!Search::mate_distance(tiny.score_cp));
+    options.node_limit = 16384;
+
+    PositionRules rules = root.rules();
+    // 6手目の応手の直後に手数引き分けになる場合は、末端の1手詰判定に渡さない。
+    rules.max_moves_to_draw = root.ply_count() + 6;
+    root.set_rules(rules);
+    CHECK(!Search::mate_distance(search.find_best_move(root, options, stop, ignore_info).score_cp));
+    // 上限に達した局面でも王手がかかっていれば局面ルールは詰みを優先する。
+    rules.max_moves_to_draw += 1;
+    root.set_rules(rules);
+    CHECK_EQ(Search::mate_distance(search.find_best_move(root, options, stop, ignore_info).score_cp), 7);
 }
 
 TEST_CASE(search_move_limit_horizon_isolation) {

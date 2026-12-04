@@ -10,6 +10,7 @@
 #include "search.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -68,6 +69,9 @@ struct DatagenConfig {
     int draw_adjudicate_count = 12;
     double random_move_prob = 0.0;
     double record_prob = 1.0;
+    std::optional<double> endgame_record_prob;
+    int max_qsearch_gap = 0;
+    bool endgame_mate_probe = false;
     std::uint64_t seed = 20260101ULL;
 };
 
@@ -141,6 +145,18 @@ const std::vector<OptionSpec>& option_table() {
         {"--record-prob", "P", "Probability of recording an eligible position (default 1.0)",
          set_value(&DatagenConfig::record_prob,
                    [](const std::string& t) { return std::clamp(std::stod(t), 0.01, 1.0); })},
+        {"--endgame-record-prob", "P", "Recording probability for NNUE buckets 6 and 7 (default: --record-prob)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             std::size_t end = 0;
+             const double p = std::stod(text, &end);
+             if (end != text.size() || !(p >= 0.0 && p <= 1.0)) return false;
+             cfg.endgame_record_prob = p;
+             return true;
+         }},
+        {"--max-qsearch-gap", "CP", "Native teacher: require settled qsearch within CP of label (0 disables)",
+         set_int_at_least(&DatagenConfig::max_qsearch_gap, 0)},
+        {"--endgame-mate-probe", nullptr, "Enable the native teacher's UseEndgameMateProbe search option",
+         [](DatagenConfig& cfg, const std::string&) { return cfg.endgame_mate_probe = true; }},
         {"--adjudicate-cp", "C", "Adjudicate a win at |score| >= C (default 2500)",
          set_int_at_least(&DatagenConfig::adjudicate_cp, 200)},
         {"--adjudicate-count", "K", "Consecutive plies for win adjudication (default 5)",
@@ -208,6 +224,10 @@ int parse_args(int argc, char** argv, DatagenConfig& cfg) {
         }
     }
     if (cfg.output_path.empty()) return 2;
+    if ((cfg.max_qsearch_gap > 0 || cfg.endgame_mate_probe) && !cfg.usi_teacher_path.empty()) {
+        std::cerr << "--max-qsearch-gap and --endgame-mate-probe require the native teacher\n";
+        return 2;
+    }
     cfg.max_random_plies = std::max(cfg.max_random_plies, cfg.min_random_plies);
     return 0;
 }
@@ -251,11 +271,13 @@ std::optional<int> parse_score_cp(const char* text) {
 
 class NativeTeacher final : public Teacher {
 public:
-    NativeTeacher(const shogi::Evaluator& evaluator, const DatagenConfig& cfg) : search_(evaluator) {
+    NativeTeacher(const shogi::Evaluator& evaluator, const DatagenConfig& cfg)
+        : search_(evaluator), verify_scores_(cfg.max_qsearch_gap > 0) {
         search_.set_private_hash_mb(cfg.hash_mb);
         play_.threads = 1;
         play_.node_limit = cfg.nodes;
         play_.max_depth = cfg.max_depth;
+        play_.use_endgame_mate_probe = cfg.endgame_mate_probe;
         quick_.threads = 1;
         quick_.node_limit = std::min<std::uint64_t>(cfg.nodes, 1500);
         quick_.max_depth = 5;
@@ -272,13 +294,15 @@ public:
         result.move = found.best_move;
         result.score_cp = found.score_cp;
         result.decisive = shogi::Search::is_decisive_score(found.score_cp);
-        result.exact = result.has_move && !result.decisive;
+        // 予算切れで最初の深さも完了しなかった場合の仮の値は静止探索との比較に使えない。
+        result.exact = result.has_move && !result.decisive && (!verify_scores_ || found.completed_depth > 0);
         result.terminal = found.terminal;
         return result;
     }
 
 private:
     shogi::Search search_;
+    bool verify_scores_;
     shogi::SearchOptions play_;
     shogi::SearchOptions quick_;
     std::atomic_bool stop_{false};
@@ -582,18 +606,24 @@ struct Totals {
     std::atomic<std::uint64_t> draws{0};
     std::atomic<std::uint64_t> white_wins{0};
     std::atomic<std::uint64_t> next_game_id{0};
+    std::array<std::uint64_t, shogi::kNnueV3Buckets> recorded_buckets{};
     std::chrono::steady_clock::time_point start;
 };
 
 class GameWorker {
 public:
     GameWorker(const DatagenConfig& cfg, const std::vector<std::string>& openings, Teacher& teacher,
-               Totals& totals, int tid)
+               Totals& totals, int tid, const shogi::Evaluator& evaluator)
         : cfg_(cfg), openings_(openings), teacher_(teacher), totals_(totals), tid_(tid),
           rng_(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL)) {
         rules_.max_moves_to_draw = cfg.max_plies;
         rules_.entering_king_rule = shogi::EnteringKingRule::CSARule24;
         rules_.generate_all_legal_moves = true;
+        if (cfg.max_qsearch_gap > 0) {
+            // 記録用の静止探索は、指し手を選ぶ教師の置換表や履歴を更新しない。
+            quiet_search_ = std::make_unique<shogi::Search>(evaluator);
+            quiet_search_->set_private_hash_mb(1);
+        }
         records_.reserve(256);
     }
 
@@ -708,7 +738,18 @@ private:
             pos.is_in_check(pos.side_to_move()) || tactical || std::abs(result.score_cp) > cfg_.score_limit) {
             return;
         }
-        if (cfg_.record_prob < 0.9999 && uniform_(rng_) >= cfg_.record_prob) return;
+        double probability = cfg_.record_prob;
+        if (cfg_.endgame_record_prob && shogi::nnue_features::v3_bucket_of(pos) >= 6) {
+            probability = *cfg_.endgame_record_prob;
+        }
+        if (probability < 1.0 && uniform_(rng_) >= probability) return;
+        if (quiet_search_) {
+            shogi::SearchOptions limits;
+            limits.node_limit = 512;
+            std::atomic_bool stop{false};
+            const auto quiet = quiet_search_->qsearch_leaf(pos, limits, stop);
+            if (!quiet.complete || std::abs(quiet.score_cp - result.score_cp) > cfg_.max_qsearch_gap) return;
+        }
         shogi::SdataRecord rec;
         if (shogi::encode_sdata(pos, result.score_cp, 1, static_cast<std::uint16_t>(pos.ply_count()), game_id, rec)) {
             records_.push_back(rec);
@@ -733,6 +774,7 @@ private:
             std::cerr << "[datagen] cannot write " << cfg_.output_path << "; stopping\n";
             return;
         }
+        for (std::size_t i = 0; i < take; ++i) ++totals_.recorded_buckets[records_[i].bucket];
         const std::uint64_t after = current + take;
         totals_.positions.store(after, std::memory_order_relaxed);
         if (games % 50 == 0 || after >= cfg_.target_positions) {
@@ -750,6 +792,7 @@ private:
     const DatagenConfig& cfg_;
     const std::vector<std::string>& openings_;
     Teacher& teacher_;
+    std::unique_ptr<shogi::Search> quiet_search_;
     Totals& totals_;
     int tid_;
     std::mt19937_64 rng_;
@@ -1003,7 +1046,7 @@ int main(int argc, char** argv) {
                 std::cerr << "[datagen] worker " << tid << " failed to start USI teacher\n";
                 return;
             }
-            GameWorker(cfg, openings, *teacher, totals, tid).run();
+            GameWorker(cfg, openings, *teacher, totals, tid, evaluator).run();
         });
     }
     for (auto& thread : threads) thread.join();
@@ -1014,6 +1057,9 @@ int main(int argc, char** argv) {
     std::cerr << "[datagen] DONE: " << totals.positions.load() << " positions from " << totals.games.load()
               << " games in " << std::fixed << std::setprecision(2) << elapsed << "s ("
               << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s)\n";
+    std::cerr << "[datagen] recorded positions by NNUE bucket (0..7):";
+    for (const auto count : totals.recorded_buckets) std::cerr << " " << count;
+    std::cerr << "\n";
     if (!closed || totals.write_failed.load()) return 1;
     if (const int failures = totals.teacher_failures.load(); failures > 0) {
         std::cerr << "[datagen] FAILED: " << failures << " worker(s) lost their USI teacher; "

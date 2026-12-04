@@ -1416,14 +1416,14 @@ bool SearchWorker::find_forced_mate(const Position& position, int max_ply, std::
     pv.clear();
     const int normalized_ply = std::max(1, max_ply | 1);
     Position work = position;
-    return mate_search_attack(work, normalized_ply, &pv);
+    return mate_search_attack(work, normalized_ply, 0, &pv);
 }
 
 bool SearchWorker::mate_search_attack(Position& position,
-                                int remaining_ply,
+                                int remaining_ply, int ply,
                                 std::vector<Move>* pv) {
-    seldepth_ = std::max(seldepth_, kMateSearchMaxPly - remaining_ply);
-    current_ply_ = kMateSearchMaxPly - remaining_ply;
+    seldepth_ = std::max(seldepth_, ply);
+    current_ply_ = ply;
     if (should_stop()) {
         aborted_ = true;
         return false;
@@ -1438,6 +1438,14 @@ bool SearchWorker::mate_search_attack(Position& position,
         return false;
     }
 
+    // 延長した枝の末端では、玉の退路で候補を絞る1手詰判定を再利用する。
+    if (remaining_ply == 1 && ply == kEndgameMatePly - 1) {
+        Move mate;
+        if (!mate_in_one(position, &mate)) return false;
+        if (pv) *pv = {mate};
+        return true;
+    }
+
     auto checking_moves = position.generate_checking_moves();
     if (checking_moves.empty()) {
         return false;
@@ -1447,13 +1455,13 @@ bool SearchWorker::mate_search_attack(Position& position,
     const auto ordered_moves = score_moves(position, checking_moves, 0, no_tt_move);
     for (std::size_t index = 0; index < ordered_moves.size(); ++index) {
         const Move& move = ordered_moves[index].move;
-        current_path_[kMateSearchMaxPly - remaining_ply] = move;
-        if (remaining_ply == kMateSearchMaxPly) begin_root_move(position, move, index);
+        current_path_[ply] = move;
+        if (ply == 0) begin_root_move(position, move, index);
         MoveUndo undo;
         position.make_search_move(move, undo);
         std::vector<Move> defense_line;
         std::vector<Move>* next_pv = pv != nullptr ? &defense_line : nullptr;
-        const bool mate = mate_search_defense(position, remaining_ply - 1, next_pv);
+        const bool mate = mate_search_defense(position, remaining_ply - 1, ply + 1, next_pv);
         position.unmake_search_move(move, undo);
         if (mate) {
             if (pv != nullptr) {
@@ -1472,10 +1480,10 @@ bool SearchWorker::mate_search_attack(Position& position,
 }
 
 bool SearchWorker::mate_search_defense(Position& position,
-                                 int remaining_ply,
+                                 int remaining_ply, int ply,
                                  std::vector<Move>* pv) {
-    seldepth_ = std::max(seldepth_, kMateSearchMaxPly - remaining_ply);
-    current_ply_ = kMateSearchMaxPly - remaining_ply;
+    seldepth_ = std::max(seldepth_, ply);
+    current_ply_ = ply;
     if (should_stop()) {
         aborted_ = true;
         return false;
@@ -1502,12 +1510,12 @@ bool SearchWorker::mate_search_defense(Position& position,
 
     for (const OrderedMove& ordered_move : ordered_moves) {
         const Move& move = ordered_move.move;
-        current_path_[kMateSearchMaxPly - remaining_ply] = move;
+        current_path_[ply] = move;
         MoveUndo undo;
         position.make_search_move(move, undo);
         std::vector<Move> attack_line;
         std::vector<Move>* next_pv = pv != nullptr ? &attack_line : nullptr;
-        const bool mate = mate_search_attack(position, remaining_ply - 1, next_pv);
+        const bool mate = mate_search_attack(position, remaining_ply - 1, ply + 1, next_pv);
         position.unmake_search_move(move, undo);
         if (!mate) {
             return false;

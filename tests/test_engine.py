@@ -162,6 +162,7 @@ class EngineTests(unittest.TestCase):
 
     def test_usi_and_startpos_perft(self):
         self.assertIn('option name TsumeMode type check default false', self.usi_lines)
+        self.assertIn('option name UseLearnedTsumeOrder type check default false', self.usi_lines)
         names = [line for line in self.usi_lines if line.startswith('id name ')]
         self.assertEqual(len(names), 1, self.usi_lines)
         self.assertRegex(names[0], r'^id name Shidare \d+\.\d+\.\d+$')
@@ -416,9 +417,10 @@ class EngineTests(unittest.TestCase):
 
     def test_standard_mate_uses_proof_number_search(self):
         # 59 手詰。反復深化の探索は時間内に解けないので、証明数探索が最短の手順を返す。
-        for threads in (1, 4):
+        for threads, learned in [(1, 'true'), (1, 'false'), (4, 'true')]:
             self.engine.send(f'setoption name Threads value {threads}')
-            with self.subTest(threads=threads):
+            self.engine.send(f'setoption name UseLearnedTsumeOrder value {learned}')
+            with self.subTest(threads=threads, learned=learned):
                 self.engine.send('position sfen ' + LONG_PROBLEM + '\ngo mate 30000')
                 lines = self.engine.until('checkmate ', timeout=30)
                 moves = lines[-1].split()[1:]

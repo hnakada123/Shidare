@@ -56,6 +56,8 @@ public:
 
     TsumeDfpnSearch() = default;
     explicit TsumeDfpnSearch(TableLimits limits);
+    // 王手の初期証明数と、同じ証明数の王手の順位に学習係数を使う（既定は生成順）。
+    void set_use_learned_order(bool enabled) { use_learned_order_ = enabled; }
 
     // 手数を限らない
     static constexpr int kNoPlyLimit = -1;
@@ -103,6 +105,8 @@ private:
         Site site;
         Numbers numbers;
         int length = 0;
+        std::int16_t check_priority = 0;
+        bool unvisited_check = false;  // 表に値がなく、初期証明数を付ける王手
         Hand proof_hand;
         Disproof disproof;
     };
@@ -163,8 +167,8 @@ private:
     tsume_proof::ProofTable table_;
     std::vector<std::vector<Move>> moves_;      // 深さごとの手
     std::vector<std::vector<Child>> children_;  // 深さごとの子の局面
-    std::vector<Move> replies_;
     std::uint64_t nodes_ = 0;
+    bool use_learned_order_ = false;
     bool aborted_ = false;    // 時間・表の上限・停止で打ち切った
     bool cancelled_ = false;  // 停止で打ち切った
     Move root_reply_{};

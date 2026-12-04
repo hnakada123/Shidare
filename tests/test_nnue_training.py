@@ -292,6 +292,16 @@ class TrainingTests(unittest.TestCase):
                 '--threads', '2', '--nodes', '400', '--depth', '6', '--seed', '123',
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.assertEqual(out.stat().st_size, 64 * 112)
+            early = Path(temp) / 'early.sdata'
+            filtered = subprocess.run([
+                str(datagen), '--output', str(early), '--positions', '64',
+                '--threads', '1', '--nodes', '400', '--depth', '6', '--seed', '123',
+                '--endgame-record-prob', '0', '--max-qsearch-gap', '600',
+            ], check=True, capture_output=True, **TEXT, timeout=60)
+            counts = list(map(int, filtered.stderr.split('bucket (0..7):')[1].split()))
+            self.assertEqual(sum(counts), 64)
+            self.assertEqual(counts[6:], [0, 0])
+            self.assertEqual(early.stat().st_size, 64 * 112)
             lib = sdata.load_library(sdata_so)
             with sdata.SdataReader(lib, [out], 16, False, 20, 50, 1) as train, \
                     sdata.SdataReader(lib, [out], 16, True, 20, 0, 1) as validation:
@@ -329,6 +339,51 @@ class TrainingTests(unittest.TestCase):
             ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **TEXT)
             self.assertNotEqual(appended.returncode, 0)
             self.assertIn('not a multiple of 112', appended.stderr)
+
+    def test_weighted_sampling_uses_only_training_games(self):
+        import struct
+        library = ENGINE.resolve().parent / 'libshidare_sdata.so'
+        if not library.exists():
+            self.skipTest('libshidare_sdata.so not built')
+        lib = sdata.load_library(library)
+        with tempfile.TemporaryDirectory() as temp:
+            # Each source has 20 validation and 80 training games. The CP label identifies the row.
+            paths = [Path(temp) / 'first.sdata', Path(temp) / 'second.sdata']
+            for source, path in enumerate(paths):
+                with path.open('wb') as out:
+                    for game in range(100):
+                        record = bytearray(112)
+                        struct.pack_into('<HH', record, 0, (4 << 5) | 22, (76 << 5) | 8)
+                        record[94:97] = bytes((76, 4, 2))  # king squares and on-board piece count
+                        struct.pack_into('<hHQ', record, 100, 100 * source + game, 1, game)
+                        out.write(record)
+
+            def scores(reader):
+                return np.concatenate([batch[5] for batch in reader.batches()]).tolist()
+
+            with sdata.SdataReader(lib, paths, 13, True, 20, 0, 1) as validation:
+                self.assertEqual(scores(validation), list(range(20)) + list(range(100, 120)))
+            runs = []
+            for _ in range(2):
+                with sdata.SdataReader(lib, paths, 13, False, 20, 0, 1, weights=[.5, 1.25]) as train:
+                    self.assertEqual(train.file_epoch_counts, [40, 100])
+                    self.assertEqual(train.count, 140)
+                    train.shuffle(7)
+                    first = scores(train)
+                    train.reset()
+                    self.assertEqual(first, scores(train))
+                    train.shuffle(8)
+                    second = scores(train)
+                    self.assertNotEqual(first, second)
+                    for epoch in (first, second):
+                        self.assertEqual(len(epoch), 140)
+                        old = [x for x in epoch if x < 100]
+                        self.assertEqual(len(old), len(set(old)))
+                        self.assertEqual(len(old), 40)
+                        self.assertTrue(set(old) <= set(range(20, 100)))
+                        self.assertEqual({x for x in epoch if x >= 100}, set(range(120, 200)))
+                    runs.append((first, second))
+            self.assertEqual(*runs)
 
     def test_shidare_datagen_reports_a_dead_usi_teacher(self):
         import os

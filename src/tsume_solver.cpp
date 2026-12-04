@@ -95,9 +95,10 @@ Outcome solve_iteratively(const Position& position, Color attacker, bool timed, 
 
 // 証明数探索で解く（手数は限らない）。最短の手数を確かめ、手順をたどれた詰みだけを結論にする
 Outcome solve_by_proof_numbers(const Position& position, Color attacker, int time_limit_ms,
-                               const std::atomic_bool& stop, const std::atomic_bool& also_stop) {
+                               const std::atomic_bool& stop, const std::atomic_bool& also_stop, bool use_learned_order) {
     Outcome outcome;
     TsumeDfpnSearch solver;
+    solver.set_use_learned_order(use_learned_order);
     TsumeDfpnSearch::Result result = solver.solve_line(position, attacker, TsumeDfpnSearch::kNoPlyLimit,
                                                        time_limit_ms, stop, &also_stop);
     if (result.status == TsumeDfpnSearch::Status::NoMate) {
@@ -115,7 +116,7 @@ Outcome solve_by_proof_numbers(const Position& position, Color attacker, int tim
 }  // namespace
 
 TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std::atomic_bool& stop,
-                          int threads, int grace_ms) {
+                          int threads, int grace_ms, bool use_learned_order) {
     const Clock::time_point start = Clock::now();
     const bool timed = time_limit_ms > 0;
     const Clock::time_point deadline =
@@ -131,7 +132,7 @@ TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std
     Outcome proof;
     std::thread proof_thread([&]() {
         try {
-            proof = solve_by_proof_numbers(position, attacker, time_limit_ms, stop, stop_proof);
+            proof = solve_by_proof_numbers(position, attacker, time_limit_ms, stop, stop_proof, use_learned_order);
         } catch (...) {
             // 表を確保できないときなど。結論なしにして、反復深化の探索に任せる
             proof = Outcome{};

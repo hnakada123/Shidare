@@ -23,6 +23,7 @@ public:
 private:
     Position position_;
     bool tsume_mode_ = false;
+    bool use_learned_tsume_order_ = false;
     bool position_valid_ = true;
     bool mate_position_valid_ = true;
     void start_tsume(const std::string& line);
@@ -52,6 +53,7 @@ private:
     int resign_value_ = usi::kDefaultResignValue;
     bool limit_strength_ = false;
     bool use_move_hints_ = false;
+    bool use_endgame_mate_probe_ = false;
     bool use_reverse_futility_ = true;
     bool use_null_move_ = true;
     bool use_qsearch_pruning_ = true;

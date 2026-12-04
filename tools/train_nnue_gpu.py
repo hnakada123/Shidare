@@ -33,16 +33,23 @@ from nnue_v3_model import KREL_FEATURES, KZONE_FEATURES, ShidareNnueV3, export
 from shidare_tools import sdata
 from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, frozen_manifest,
                                  write_json)
-from shidare_tools.nnue_v3 import EVAL_SCALE
+from shidare_tools.nnue_v3 import BUCKETS, EVAL_SCALE
 
 LOG = '[train_nnue_gpu]'
+
+
+def search_eval_weight(buckets, opening, endgame):
+    """Interpolate by the engine's material phase (0 at startpos, 7 at the highest phase)."""
+    if endgame is None:
+        return opening
+    return opening + buckets.float() * ((endgame - opening) / (BUCKETS - 1))
 
 
 def compute_loss(
     pred_logit: torch.Tensor,
     score_cp: torch.Tensor,
     game_wdl: torch.Tensor,
-    eval_weight: float,
+    eval_weight: float | torch.Tensor,
     cp_loss_weight: float,
     loss_type: str = "bce",
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -171,7 +178,8 @@ def train_epoch(model, reader, optimizers, stage, args, device):
         stm_i, stm_o, nstm_i, nstm_o, buckets, scores, wdls = to_device(batch, device)
         optimizers.zero_grad()
         pred = model(stm_i, stm_o, nstm_i, nstm_o, buckets, use_spec=stage.use_spec, use_bucket_deltas=True)
-        loss, mae = compute_loss(pred, scores, wdls, args.eval_weight, args.cp_loss_weight, args.loss_type)
+        weight = search_eval_weight(buckets, args.eval_weight, args.endgame_eval_weight)
+        loss, mae = compute_loss(pred, scores, wdls, weight, args.cp_loss_weight, args.loss_type)
         loss.backward()
         if (optimizers.spec is not None and stage.use_spec and args.spec_psqt_grad_scale != 1.0
                 and model.ft_spec.weight.grad is not None):
@@ -216,7 +224,8 @@ def evaluate(model, reader, use_spec, args, device):
         for batch in reader.batches(prefetch=2):
             stm_i, stm_o, nstm_i, nstm_o, buckets, scores, wdls = to_device(batch, device)
             pred = model(stm_i, stm_o, nstm_i, nstm_o, buckets, use_spec=use_spec, use_bucket_deltas=True)
-            loss, mae = compute_loss(pred, scores, wdls, args.eval_weight, args.cp_loss_weight, args.loss_type)
+            weight = search_eval_weight(buckets, args.eval_weight, args.endgame_eval_weight)
+            loss, mae = compute_loss(pred, scores, wdls, weight, args.cp_loss_weight, args.loss_type)
             n = len(batch[4])
             loss_sum += float(loss.item()) * n
             mae_sum += float(mae.item()) * n
@@ -252,6 +261,12 @@ def provenance(args, library):
 
 
 def train(args):
+    for weight in (args.eval_weight, args.endgame_eval_weight):
+        if weight is not None and not 0.0 <= weight <= 1.0:
+            raise ValueError('Search eval weights must be in [0, 1]')
+    if args.data_weights is not None and (len(args.data_weights) != len(args.data)
+            or not all(math.isfinite(w) and w >= 0.0 for w in args.data_weights) or not any(args.data_weights)):
+        raise ValueError('--data-weights needs one nonnegative finite multiplier per file and positive total weight')
     output = Path(args.output)
     library = Path(args.sdata_lib) if args.sdata_lib else sdata.default_library()
     manifest = provenance(args, library)
@@ -275,7 +290,7 @@ def train(args):
 
     lib = sdata.load_library(library)
     with sdata.SdataReader(lib, args.data, args.batch_size, False, args.val_percent, args.mirror_prob,
-                           args.seed) as train_data, \
+                           args.seed, weights=args.data_weights) as train_data, \
             sdata.SdataReader(lib, args.data, args.batch_size, True, args.val_percent, 0,
                               args.seed + 1) as val_data:
         fact_desc = "base+krel+kzone+king" if use_kzone else "base+krel+king"
@@ -398,6 +413,7 @@ def train(args):
             "output": args.output,
             "l1_half": args.l1_half,
             "train_positions": train_data.count,
+            "train_positions_per_file": train_data.file_epoch_counts,
             "val_positions": val_data.count,
             "epochs": args.epochs,
             "best_val_loss": best_val_loss,
@@ -423,6 +439,9 @@ def train(args):
 def argument_parser():
     parser = argparse.ArgumentParser(description="Train Shidare NNUE v3/v4 on CUDA GPU")
     parser.add_argument("--data", nargs="+", required=True, help="One or more .sdata files")
+    parser.add_argument("--data-weights", nargs="+", type=float,
+                        help="Per-file training draws per epoch as multiples of training positions "
+                             "(e.g. 0.5 1 2). Validation visits every held-out record once.")
     parser.add_argument("--output", required=True, help="Output .nnue (SHIDNN01 v3/v4) path")
     parser.add_argument("--checkpoint", default="", help="Optional .pt checkpoint output path")
     parser.add_argument("--resume", default="", help="Optional .pt checkpoint to resume from")
@@ -437,6 +456,8 @@ def argument_parser():
     parser.add_argument("--lr", type=float, default=8e-4, help="Stage 2 LR")
     parser.add_argument("--min-lr", type=float, default=2e-5, help="Final cosine LR")
     parser.add_argument("--eval-weight", type=float, default=0.90, help="Blend weight on search eval vs WDL (0..1)")
+    parser.add_argument("--endgame-eval-weight", type=float,
+                        help="Search eval weight at material bucket 7, interpolated from --eval-weight at bucket 0")
     parser.add_argument("--cp-loss-weight", type=float, default=0.10, help="Huber CP anchor weight")
     parser.add_argument("--loss-type", choices=["bce", "wdl_mse", "sf25"], default="bce", help="Primary WDL loss")
     parser.add_argument("--val-percent", type=int, default=5, help="Percent of games held out for validation")

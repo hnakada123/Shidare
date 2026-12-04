@@ -29,6 +29,12 @@ def load_library(path=None):
     lib.sdata_open.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                ctypes.c_uint64]
     lib.sdata_open.restype = ctypes.c_void_p
+    if hasattr(lib, 'sdata_open_weighted'):
+        lib.sdata_open_weighted.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_uint64, ctypes.POINTER(ctypes.c_double)]
+        lib.sdata_open_weighted.restype = ctypes.c_void_p
+        lib.sdata_file_epoch_count.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.sdata_file_epoch_count.restype = ctypes.c_uint64
     lib.sdata_close.argtypes = [ctypes.c_void_p]
     lib.sdata_close.restype = None
     lib.sdata_count.argtypes = [ctypes.c_void_p]
@@ -53,16 +59,26 @@ class SdataError(ValueError):
 
 
 class SdataReader:
-    """学習用または検証用の局面集合。validation=True は game_id % 100 < val_percent の対局。"""
+    """検証は game_id % 100 < val_percent の対局。weights は訓練集合のファイル別抽出倍率。"""
 
-    def __init__(self, lib, paths, batch_size, validation, val_percent, mirror_prob_pct, seed):
+    def __init__(self, lib, paths, batch_size, validation, val_percent, mirror_prob_pct, seed, weights=None):
         self.lib = lib
         encoded = [str(path).encode('utf-8') for path in paths]
-        self.handle = lib.sdata_open((ctypes.c_char_p * len(encoded))(*encoded), len(encoded),
-                                     int(validation), val_percent, seed)
+        files = (ctypes.c_char_p * len(encoded))(*encoded)
+        if weights is None:
+            self.handle = lib.sdata_open(files, len(files), int(validation), val_percent, seed)
+        else:
+            if validation or len(weights) != len(files) or not all(np.isfinite(w) and w >= 0 for w in weights):
+                raise ValueError('Expected one finite, nonnegative weight per training file')
+            if not hasattr(lib, 'sdata_open_weighted'):
+                raise SdataError('Rebuild the shidare_sdata target for weighted sampling')
+            self.handle = lib.sdata_open_weighted(files, len(files), val_percent, seed,
+                                                  (ctypes.c_double * len(files))(*weights))
         if not self.handle:
             raise SdataError(lib.sdata_last_error().decode('utf-8', 'replace'))
         self.count = int(lib.sdata_count(self.handle))
+        self.file_epoch_counts = ([int(lib.sdata_file_epoch_count(self.handle, i)) for i in range(len(files))]
+                                  if hasattr(lib, 'sdata_file_epoch_count') else None)
         self.batch_size = batch_size
         self.mirror_prob_pct = mirror_prob_pct
         self.max_indices = batch_size * MAX_FEATURES_PER_POSITION

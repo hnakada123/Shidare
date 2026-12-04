@@ -1,12 +1,13 @@
 // 通常探索の入口。Search::Run が 1 回の探索の段取りを受け持つ:
 //   1. ワーカーの準備（置換表の世代・キーの salt・共有状態）
 //   2. 反復が 1 つも終わらないときに返す手（fallback）の選択
-//   3. 5 手以内の詰みの事前確認
+//   3. 短手数の詰みの事前確認
 //   4. 反復深化（単一スレッド / 根の手の分担 / Lazy SMP）と、Lazy SMP の投票
 // ノード探索は search_worker.cpp、根の探索部品は search_root.cpp にある。
 
 #include "search.h"
 #include "search_worker.h"
+#include "nnue_features.h"
 #include "cpu_time.h"
 #include "transposition.h"
 
@@ -279,7 +280,8 @@ bool Search::Run::probe_mate() {
     const std::uint64_t max_probe_nodes = deep_search ? 1024ULL : 8192ULL;
     const std::uint64_t probe_nodes = options_.node_limit > 0
         ? std::max<std::uint64_t>(1, options_.node_limit / (deep_search ? 16 : 8)) : max_probe_nodes;
-    const std::uint64_t node_limit = main_.current_nodes() + std::min<std::uint64_t>(max_probe_nodes, probe_nodes);
+    const std::uint64_t start_nodes = main_.current_nodes();
+    const std::uint64_t node_limit = start_nodes + std::min<std::uint64_t>(max_probe_nodes, probe_nodes);
     const int time_limit_ms = (!options_.infinite && options_.time_limit_ms > 0)
         ? main_.time().elapsed_ms() + std::max(1, options_.time_limit_ms / (deep_search ? 32 : 8)) : 0;
     main_.set_mate_probe_limits(node_limit, time_limit_ms);
@@ -296,11 +298,24 @@ bool Search::Run::probe_mate() {
     const bool run_probe = allowed &&
         (options_.infinite || options_.max_depth >= 3 || options_.time_limit_ms >= 200) &&
         (!deep_search || main_.root_static_eval() == kTtNoEval || main_.root_static_eval() >= -200);
+    int probe_depth = kMateSearchMaxPly;
     if (run_probe) {
         if (worker_count_ > 1) {
             find_mate_parallel(mating_line);
         } else {
             main_.find_forced_mate(root_, kMateSearchMaxPly, mating_line);
+        }
+        // 5手の確認が終わり、王手も予算も残る終盤だけを主ワーカーで延長する。
+        // 同じ局所上限を使うため、7手に届かなくても通常探索の予算を使い切らない。
+        if (options_.use_endgame_mate_probe && mating_line.empty() &&
+            options_.max_depth >= kEndgameMatePly && multi_pv_ == 1 && !options_.show_refutations &&
+            main_.current_nodes() > start_nodes + 1 && main_.root_static_eval() != kTtNoEval &&
+            main_.root_static_eval() >= 0 && nnue_features::v3_bucket_of(root_) >= 5 &&
+            !main_.aborted() && (time_limit_ms == 0 || main_.time().elapsed_ms() < time_limit_ms) &&
+            !main_.should_stop()) {
+            probe_depth = kEndgameMatePly;
+            main_.set_iteration_depth(probe_depth);
+            main_.find_forced_mate(root_, probe_depth, mating_line);
         }
     } else if (allowed) {
         Position work = root_;
@@ -312,13 +327,13 @@ bool Search::Run::probe_mate() {
         result_.best_move = mating_line.front();
         result_.has_best_move = true;
         result_.score_cp = kMateScore - static_cast<int>(mating_line.size());
-        result_.completed_depth = kMateSearchMaxPly;
+        result_.completed_depth = probe_depth;
         result_.nodes = main_.current_nodes();
         result_.elapsed_ms = main_.time().elapsed_ms();
         result_.hashfull_permille = main_.hashfull_permille();
         SearchInfo info;
-        info.depth = kMateSearchMaxPly;
-        info.seldepth = kMateSearchMaxPly;
+        info.depth = probe_depth;
+        info.seldepth = probe_depth;
         info.hashfull_permille = result_.hashfull_permille;
         info.score_cp = result_.score_cp;
         info.nodes = result_.nodes;
@@ -356,7 +371,7 @@ bool Search::Run::find_mate_parallel(std::vector<Move>& pv) {
         w.clear_aborted();
         Position child = root_;
         child.do_move(moves[index].move);
-        if (w.mate_search_defense(child, std::max(1, kMateSearchMaxPly | 1) - 1, &lines[index]) && !w.aborted()) {
+        if (w.mate_search_defense(child, kMateSearchMaxPly - 1, 1, &lines[index]) && !w.aborted()) {
             lines[index].insert(lines[index].begin(), moves[index].move);
             std::size_t previous = cutoff.load(std::memory_order_relaxed);
             while (index < previous && !cutoff.compare_exchange_weak(previous, index, std::memory_order_relaxed)) {}

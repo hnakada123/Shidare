@@ -10,7 +10,10 @@ from unittest.mock import patch
 
 from tool_imports import ROOT
 import generate_teacher_batch as batch
-from generate_openings import candidates
+from generate_openings import candidates, generate as generate_openings
+from shidare_tools.engines import Referee
+from shidare_tools.teacher_data import position_key
+from shidare_tools.usi import position_command
 from compare_legal_moves import reference_moves
 import generate_teacher as teacher
 
@@ -19,6 +22,30 @@ REFEREE = ROOT / 'build/shidare_match_referee'
 
 
 class StrengthToolsTests(unittest.TestCase):
+    def test_training_openings_balance_prefixes_and_reserve_match_positions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefixes = [['7g7f'], ['2g2f']]
+            path = root / 'prefixes.json'
+            path.write_text(json.dumps({'openings': [
+                {'id': f'p{i}', 'moves': moves} for i, moves in enumerate(prefixes)]}))
+            args = argparse.Namespace(engine=ENGINE, referee=REFEREE, option=[], output=root / 'reserved.json',
+                                      prefixes=path, exclude_openings=[], format='json', count=4, nodes=500,
+                                      multipv=3, margin=300, max_score=500, min_plies=2, max_plies=4,
+                                      seed=19, group='training')
+            reserved = generate_openings(args)
+            with Referee([str(REFEREE.resolve())]) as ref:
+                reserved_keys = set()
+                for i, row in enumerate(reserved['openings']):
+                    self.assertEqual(row['moves'][:1], prefixes[i % 2])
+                    reserved_keys.add(position_key(ref.state(position_command(row['moves']))['sfen']))
+            args.exclude_openings = [args.output]
+            args.output, args.format = root / 'train.sfen', 'sfen'
+            generate_openings(args)
+            rows = [s for s in args.output.read_text().splitlines() if not s.startswith('#')]
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(reserved_keys.isdisjoint(map(position_key, rows)))
+
     def test_sample_phases_are_reproducible_and_cover_both_sides(self):
         for interval in (1, 2, 4, 7):
             for seed in (0, 2026, 81000):

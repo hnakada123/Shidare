@@ -165,6 +165,24 @@ void check_solves(const Problem& problem, bool unique_first_move) {
               problem.sfen + std::string(" ") + usi_line(root, result.line));
 }
 
+TEST_CASE(dfpn_learned_order_preserves_mate_proofs) {
+    const std::atomic_bool stop{false};
+    const auto root = load(kLongProblems[2].sfen);
+    const auto expected = split(kLongProblems[2].solution);
+    const auto perpetual = load(kPerpetualCheck);
+    Dfpn solver;
+    for (bool enabled : {true, false}) {
+        solver.set_use_learned_order(enabled);
+        const auto mate = solver.solve_line(root, root.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK(mate.status == Status::Mate && mate.exact);
+        CHECK_EQ(mate.plies, static_cast<int>(expected.size()));
+        CHECK_EQ(usi(root, mate.move), expected.front());
+        CHECK(valid_mate_line(root, root.side_to_move(), mate.line));
+        const auto disproof = solver.solve(perpetual, perpetual.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(disproof.status, Status::NoMate);
+    }
+}
+
 TEST_CASE(dfpn_rules) {
     struct Case {
         const char* name;

@@ -14,6 +14,7 @@ inline constexpr int kDecisiveThreshold = kTerminalWinScore - 256;
 
 inline constexpr int kNullMoveBaseReduction = 4;
 inline constexpr int kMateSearchMaxPly = 5;
+inline constexpr int kEndgameMatePly = 7;
 inline constexpr int kMaxQuiescencePly = 12;
 // この反復深さから LMR・LMP などの本格的な枝刈りに切り替える（浅い反復では順序情報が乏しい）。
 inline constexpr int kFullPruningIteration = 5;

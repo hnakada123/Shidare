@@ -223,7 +223,7 @@ public:
     bool mate_in_one(Position& position, Move* mating_move = nullptr,
                      std::vector<Move>* checks_buffer = nullptr);
     bool find_forced_mate(const Position& position, int max_ply, std::vector<Move>& pv);
-    bool mate_search_defense(Position& position, int remaining_ply, std::vector<Move>* pv);
+    bool mate_search_defense(Position& position, int remaining_ply, int ply, std::vector<Move>* pv);
     std::vector<OrderedMove> score_moves(const Position& position, const std::vector<Move>& moves,
                                          int ply, const Move& tt_move) const;
 
@@ -274,7 +274,7 @@ private:
     template <bool Trace>
     int quiescence(Position& position, int ply, int alpha, int beta, int qply = 0);
     int mate_in_three(Position& position, int ply, Move* mating_move = nullptr);
-    bool mate_search_attack(Position& position, int remaining_ply, std::vector<Move>* pv);
+    bool mate_search_attack(Position& position, int remaining_ply, int ply, std::vector<Move>* pv);
     void sample_qsearch_position(const Position& position, int score, int ply);
 
     void record_killer(int ply, const Move& move);
