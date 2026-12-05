@@ -247,6 +247,10 @@ public:
     bool mate_search_defense(Position& position, int remaining_ply, int ply, std::vector<Move>* pv);
     std::vector<OrderedMove> score_moves(const Position& position, const std::vector<Move>& moves,
                                          int ply, const Move& tt_move) const;
+    void order_mate_checks(const Position& position, const std::vector<Move>& checks,
+                           int ply, std::vector<OrderedMove>& out) const;
+    void order_mate_evasions(const Position& position, const std::vector<Move>& evasions,
+                             std::vector<OrderedMove>& out) const;
 
     // --- 読み筋 ---
     std::string format_pv(const Position& root, const std::vector<Move>& moves) const;

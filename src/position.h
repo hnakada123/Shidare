@@ -87,6 +87,7 @@ public:
     // the current search path (within search_ply moves of the root) and reports
     // whether the current position already appeared earlier in the game/search.
     TerminalStatus search_terminal_status(int search_ply, bool& repeated_in_history) const;
+    bool has_threefold_in_history() const;
     bool can_declare_win() const;
 
     // 手番側の指し手が相手玉に王手をかけるかを、手ごとに少ない計算で判定するための情報。

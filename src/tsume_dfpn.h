@@ -52,12 +52,17 @@ public:
         // 局面ごとの結論（不詰）の表の番地の数（2 のべき乗に切り下げ、64 より小さければ 64。
         // 7 割まで使い、一杯になったら半分ほど捨てる）
         std::size_t verdict_slots = std::size_t{1} << 20;
+        std::size_t initial_slots = tsume_proof::kInitialSlots;
+        std::size_t initial_estimate_buckets = tsume_proof::kInitialEstimateBuckets;
+        std::size_t initial_path_disproof_slots = tsume_proof::kInitialPathDisproofSlots;
     };
 
     TsumeDfpnSearch() = default;
     explicit TsumeDfpnSearch(TableLimits limits);
     // 王手の初期証明数と、同じ証明数の王手の順位に学習係数を使う（既定は生成順）。
     void set_use_learned_order(bool enabled) { use_learned_order_ = enabled; }
+    // 1 回の探索で調べる局面数の上限（0 は無制限）。通常対局の短予算詰み確認に使う。
+    void set_node_limit(std::uint64_t limit) { node_limit_ = limit; }
 
     // 手数を限らない
     static constexpr int kNoPlyLimit = -1;
@@ -74,6 +79,12 @@ public:
     // （攻方は最短で詰ませる手、玉方は最長抵抗の応手。time_limit_ms は solve() と合わせた全体の時間）。
     Result solve_line(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                       const std::atomic_bool& stop, const std::atomic_bool* also_stop = nullptr);
+
+    // 手数上限 max_plies で直接探索し、最短手順を求める（通常対局の短予算終盤確認向け）。
+    // known_no_mate_plies 以下に詰みが無いことが既に判明している場合、その手数以下の短縮確認を省く。
+    Result solve_bounded_line(const Position& position, Color attacker, int max_plies, int time_limit_ms,
+                              const std::atomic_bool& stop, const std::atomic_bool* also_stop = nullptr,
+                              int known_no_mate_plies = 0);
 
 private:
     using Numbers = tsume_proof::Numbers;
@@ -97,6 +108,7 @@ private:
         Numbers numbers;
         int length = 0;     // 詰み（pn == 0）: 証明した手順の長さ
         Hand proof_hand;    // 詰み（pn == 0）: その証明に要る攻方の持駒
+        Hand disproof_hand; // 不詰（dn == 0）: 不詰が保たれる攻方の持駒上限（反証駒）
         Disproof disproof;  // 不詰（dn == 0）が頼っているもの
     };
 
@@ -108,6 +120,7 @@ private:
         std::int16_t check_priority = 0;
         bool unvisited_check = false;  // 表に値がなく、初期証明数を付ける王手
         Hand proof_hand;
+        Hand disproof_hand;
         Disproof disproof;
     };
 
@@ -121,6 +134,7 @@ private:
         std::size_t shortest = 0;  // 詰みの子のうち、手数のいちばん短いもの
         std::size_t longest = 0;   // 詰みの子のうち、手数のいちばん長いもの
         std::size_t refuter = 0;   // 玉方手番: 詰みを防ぐ応手
+        Hand disproof_hand;
         Disproof disproof;
     };
 
@@ -131,16 +145,17 @@ private:
     };
 
     Result search(const Position& position, Color attacker, int max_plies, int time_limit_ms,
-                  const std::atomic_bool& stop, const std::atomic_bool* also_stop, bool want_line);
+                  const std::atomic_bool& stop, const std::atomic_bool* also_stop, bool want_line,
+                  bool direct_bounded = false, int known_no_mate_plies = 0);
     Result run(int max_plies, TimePoint deadline);
-    Settled settle(int& plies, Move& move, TimePoint deadline);
-    Settled settle_attack(int& plies, Move& move, TimePoint deadline);
+    Settled settle(int& plies, Move& move, TimePoint deadline, int known_no_mate_plies);
+    Settled settle_attack(int& plies, Move& move, TimePoint deadline, int known_no_mate_plies);
     Settled settle_defense(int& plies, Move& move, TimePoint deadline);
     bool find_mating_move(int plies, Move& move);
     void follow_line(Result& result, TimePoint deadline);
 
-    Visit visit(Numbers limit, int depth, const Site& site);
-    void prepare_children(const Site& site, int depth, bool attack, bool last_check,
+    Visit visit(Numbers limit, int depth, const Site& site, Move prev_move);
+    void prepare_children(const Site& site, int depth, bool attack, bool last_check, Move prev_move,
                           const std::vector<Move>& moves, std::vector<Child>& children);
     Tally search_children(std::uint64_t key, int depth, bool attack, Numbers limit,
                           const std::vector<Move>& moves, std::vector<Child>& children);
@@ -150,6 +165,12 @@ private:
     bool concluded(std::uint64_t key, const Site& site, int remaining, Visit& result) const;
     Visit conclude(std::uint64_t key, const Site& site, int depth, bool attack, const Tally& totals,
                    std::uint64_t work);
+    Hand compute_attack_leaf_disproof_hand(const Site& site) const;
+    Hand compute_attack_node_disproof_hand(const Site& site, int depth) const;
+    Hand compute_defense_disproof_hand(const Site& site, int depth, const Tally& totals) const;
+    std::uint32_t attack_initial_pn(const Move& move, int king_row, int king_col,
+                                    const Move& prev_move, bool prev_was_non_king) const;
+    int total_hand_count(int kind) const;
 
     Site site_of(const Position& position) const;
     Site site_after(const Site& site, const Move& move, int captured, bool attack) const;
@@ -157,9 +178,11 @@ private:
     Hand with_defender_limits(Hand proof_hand, Hand attacker_hand) const;
     void store_proof(const Site& site, Hand proof_hand, int length);
     void store_assumed_mate(std::uint64_t key, std::uint64_t work);
-    void store_refutation(std::uint64_t key, bool limited, int remaining, std::uint64_t work);
+    void store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
+                          std::uint64_t work);
     void check_limits();
     int remaining_at(int depth) const { return max_plies_ - depth; }
+    int estimate_depth(int depth) const { return max_plies_ == tsume_proof::kUnlimited ? 0 : depth; }
 
     Position position_;
     Color attacker_ = Color::Black;
@@ -168,6 +191,7 @@ private:
     std::vector<std::vector<Move>> moves_;      // 深さごとの手
     std::vector<std::vector<Child>> children_;  // 深さごとの子の局面
     std::uint64_t nodes_ = 0;
+    std::uint64_t node_limit_ = 0;
     bool use_learned_order_ = false;
     bool aborted_ = false;    // 時間・表の上限・停止で打ち切った
     bool cancelled_ = false;  // 停止で打ち切った

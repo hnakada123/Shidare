@@ -1574,6 +1574,78 @@ std::vector<OrderedMove> SearchWorker::score_moves(const Position& position,
     return ordered_moves;
 }
 
+void SearchWorker::order_mate_checks(const Position& position, const std::vector<Move>& checks,
+                                     int ply, std::vector<OrderedMove>& out) const {
+    out.clear();
+    out.reserve(checks.size());
+    const Color attacker = position.side_to_move();
+    const int def_king_sq = position.find_king(opposite(attacker));
+    const int king_row = def_king_sq >= 0 ? square_row(def_king_sq) : 0;
+    const int king_col = def_king_sq >= 0 ? square_col(def_king_sq) : 0;
+    const Move prev_move = (ply > 0 && ply <= kMaxDepth) ? current_path_[ply - 1] : Move{};
+    const bool prev_was_non_king =
+        prev_move.is_valid() && (prev_move.drop || prev_move.to != def_king_sq);
+
+    for (const Move& move : checks) {
+        int score = 0;
+        if (def_king_sq >= 0) {
+            const int cheb = std::max(std::abs(square_row(move.to) - king_row),
+                                      std::abs(square_col(move.to) - king_col));
+            if (cheb <= 1) score += 40;
+            else if (move.drop && cheb >= 2) score -= 40 + 10 * (cheb - 2);
+            else score -= 10 * cheb;
+        }
+        // 非玉因果鎖: 直前の玉方手（玉移動以外）が関与したマスを消費する王手を優先
+        if (prev_was_non_king) {
+            if (move.to == prev_move.to) score += 40;
+            else if (!prev_move.drop &&
+                     (move.to == prev_move.from || (!move.drop && move.from == prev_move.from))) {
+                score += 20;
+            }
+        }
+        if (!move.drop) {
+            if (move.promote) score += 20;
+            if (position.piece_at(move.to) != 0) score += 20;
+        }
+        out.push_back({move, score, 0, 0});
+    }
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const OrderedMove& lhs, const OrderedMove& rhs) { return lhs.score > rhs.score; });
+    }
+}
+
+void SearchWorker::order_mate_evasions(const Position& position, const std::vector<Move>& evasions,
+                                       std::vector<OrderedMove>& out) const {
+    out.clear();
+    out.reserve(evasions.size());
+    const int def_king_sq = position.find_king(position.side_to_move());
+    for (const Move& move : evasions) {
+        int score = 0;
+        if (move.drop) {
+            // 玉方の合駒: 攻方に渡して困らない安い駒（歩→香→…）から試し、早期カットオフを狙う
+            const int kind = static_cast<int>(unpromote(move.piece)) - 1;
+            score = 100 - kind * 12;
+        } else {
+            const bool is_capture = position.piece_at(move.to) != 0;
+            const bool is_king = (def_king_sq >= 0 && move.from == def_king_sq);
+            if (is_king) {
+                score = is_capture ? 400 : 300;
+            } else if (is_capture) {
+                score = 350;
+            } else {
+                // 非捕獲移動合: 玉移動・捕獲より後、高価な合駒打ちより前
+                score = 80;
+            }
+        }
+        out.push_back({move, score, 0, 0});
+    }
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const OrderedMove& lhs, const OrderedMove& rhs) { return lhs.score > rhs.score; });
+    }
+}
+
 bool SearchWorker::find_forced_mate(const Position& position, int max_ply, std::vector<Move>& pv) {
     pv.clear();
     const int normalized_ply = std::max(1, max_ply | 1);
@@ -1600,21 +1672,22 @@ bool SearchWorker::mate_search_attack(Position& position,
         return false;
     }
 
-    // 延長した枝の末端では、玉の退路で候補を絞る1手詰判定を再利用する。
-    if (remaining_ply == 1 && ply == kEndgameMatePly - 1) {
+    // 残り 1 手の末端は、すべての深さで退路フィルタ + !has_legal_move() の 1 手詰判定を使う。
+    if (remaining_ply == 1) {
         Move mate;
-        if (!mate_in_one(position, &mate)) return false;
+        if (!mate_in_one(position, &mate, &buffers_[ply].checks)) return false;
         if (pv) *pv = {mate};
         return true;
     }
 
-    auto checking_moves = position.generate_checking_moves();
+    auto& checking_moves = buffers_[ply].checks;
+    position.generate_checking_moves(checking_moves);
     if (checking_moves.empty()) {
         return false;
     }
 
-    const Move no_tt_move;
-    const auto ordered_moves = score_moves(position, checking_moves, 0, no_tt_move);
+    auto& ordered_moves = buffers_[ply].ordered;
+    order_mate_checks(position, checking_moves, ply, ordered_moves);
     for (std::size_t index = 0; index < ordered_moves.size(); ++index) {
         const Move& move = ordered_moves[index].move;
         current_path_[ply] = move;
@@ -1654,16 +1727,18 @@ bool SearchWorker::mate_search_defense(Position& position,
 
     if (position.terminal_status().is_terminal()) return false;
 
-    auto legal_moves = position.generate_search_legal_moves();
+    if (remaining_ply <= 0) {
+        return !position.has_legal_move() && position.is_in_check(position.side_to_move());
+    }
+
+    auto& legal_moves = buffers_[ply].moves;
+    position.generate_search_legal_moves(legal_moves);
     if (legal_moves.empty()) {
         return position.is_in_check(position.side_to_move());
     }
-    if (remaining_ply <= 0) {
-        return false;
-    }
 
-    const Move no_tt_move;
-    const auto ordered_moves = score_moves(position, legal_moves, 0, no_tt_move);
+    auto& ordered_moves = buffers_[ply].ordered;
+    order_mate_evasions(position, legal_moves, ordered_moves);
 
     Move selected_move;
     std::vector<Move> selected_line;

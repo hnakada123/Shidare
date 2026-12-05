@@ -491,3 +491,53 @@ TEST_CASE(search_science_options_and_percolation) {
         CHECK(root.is_legal_move(r.best_move));
     }
 }
+
+// 終盤の小型 df-pn 延長プローブ（9〜15手詰）と、手数上限・千日手履歴の規則整合を検証する。
+TEST_CASE(search_endgame_dfpn_probe_and_rule_safety) {
+    // 5手・7手では詰まないが 9 手で詰む実戦終盤局面
+    Position root;
+    CHECK(root.set_sfen("lg1s1S1gk/4p+N3/1p3pnpg/p1B3p2/1+R7/8L/P1K1PP2L/1P7/L6+b1 b R2S2N7Pgp 147"));
+    std::atomic_bool stop{false};
+    SearchOptions options;
+    options.use_endgame_mate_probe = true;
+    options.max_depth = 15;
+    options.node_limit = 16384;
+    const auto ignore_info = [](const SearchInfo&) {};
+
+    Search search;
+    search.set_private_hash_mb(2);
+    const auto res = search.find_best_move(root, options, stop, ignore_info);
+    CHECK_EQ(Search::mate_distance(res.score_cp), 9);
+    CHECK(res.nodes <= options.node_limit / 16);
+    {
+        Position replay = root;
+        std::istringstream line(res.pv);
+        int plies = 0;
+        for (std::string mv; line >> mv; ++plies) CHECK(replay.apply_usi_move(mv));
+        CHECK_EQ(plies, 9);
+        CHECK(replay.side_to_move_in_check() && !replay.has_legal_move());
+    }
+
+    // 手数制限が 8 手先なら 9 手詰は採用せず、9 手先なら採用する。
+    PositionRules rules = root.rules();
+    rules.max_moves_to_draw = root.ply_count() + 8;
+    root.set_rules(rules);
+    const auto limited = search.find_best_move(root, options, stop, ignore_info);
+    CHECK(!Search::mate_distance(limited.score_cp));
+    rules.max_moves_to_draw = root.ply_count() + 9;
+    root.set_rules(rules);
+    const auto exact_limit = search.find_best_move(root, options, stop, ignore_info);
+    CHECK_EQ(Search::mate_distance(exact_limit.score_cp), 9);
+
+    // 同一局面の履歴回数検出（2 回以下は false、3 回出現で true）。
+    Position rep;
+    CHECK(!rep.has_threefold_in_history());
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        CHECK(rep.apply_usi_move("2h3h"));
+        CHECK(rep.apply_usi_move("8b7b"));
+        CHECK(rep.apply_usi_move("3h2h"));
+        CHECK(rep.apply_usi_move("7b8b"));
+        if (cycle == 0) CHECK(!rep.has_threefold_in_history());
+    }
+    CHECK(rep.has_threefold_in_history());
+}

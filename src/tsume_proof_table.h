@@ -72,12 +72,24 @@ struct Proof {
     std::uint32_t next = 0;  // 同じ盤の次の結論（proofs_ の番号 + 1。0 は終わり）
 };
 
-// 局面の結論のうち、局面ごとに覚えるもの（どの手順から来ても成り立つ）
+// 不詰の結論（ホット部・16 バイト）。盤が同じ局面のうち、攻方の持駒が hand 以下のものは
+// valid_up_to 手以内には詰まない
+struct Refutation {
+    Hand hand;                      // 反証駒（これ以下の持駒なら不詰）
+    std::uint16_t valid_up_to = 0;  // kRefutedAlways: 何手でも詰まない。それ以外: valid_up_to 手以内不詰
+    std::uint32_t next = 0;         // 同じ盤の次の結論（refutations_ の番号 + 1。0 は終わり）
+};
+
+// 不詰の結論のコールド部（登録・満杯退避時のみ参照し、find_refutation のキャッシュ効率を保つ）
+struct RefutationMeta {
+    std::uint64_t board = 0;  // 盤（と手番）の鍵（満杯時の退避再構築用）
+    std::uint32_t work = 0;   // 結論を得るのに調べた局面の数（満杯時の退避判定用）
+};
+
+// 局面の結論のうち、局面ごとに覚えるもの（深さの上限の仮定詰み）
 struct Verdict {
     // 深さの上限で詰みと仮定した局面に頼った詰み（手数は分からない。手数を限らない探索の間だけ使う）
     bool assumed_mate = false;
-    // 0: なし。kRefutedAlways: 何手でも詰まない。それ以外: (値 - 1) 手以内には詰まない
-    std::uint16_t refuted = 0;
     // 結論を得るのに調べた局面の数（上限で止める）。表が一杯になったら、少ないもの（調べ直しやすい）から捨てる
     std::uint32_t work = 0;
 };
@@ -225,7 +237,7 @@ private:
 // 番地が埋まったら、その番地の中でいちばん手間の小さい見積もりを置き換える。
 class EstimateTable {
 public:
-    void prepare();
+    void prepare(std::size_t initial_buckets = kInitialEstimateBuckets);
     void clear();
     const Numbers* find(std::uint64_t key) const;
     void store(std::uint64_t key, Numbers numbers);
@@ -249,7 +261,7 @@ private:
 // 手順の途中の局面に頼る不詰の覚えの表（開番地法。世代を進めるだけで空にできる）
 class PathDisproofTable {
 public:
-    void prepare();
+    void prepare(std::size_t initial_slots = kInitialPathDisproofSlots);
     void clear();
     const PathDisproof* find(std::uint64_t key) const;
     void store(std::uint64_t key, const PathDisproof& entry);
@@ -272,9 +284,14 @@ private:
 // 証明数探索が使う表をまとめたもの。同じ探索のインスタンスで続けて調べるとき、確保した領域を使い回す
 class ProofTable {
 public:
-    explicit ProofTable(std::size_t verdict_slots = std::size_t{1} << 20);
+    explicit ProofTable(std::size_t verdict_slots = std::size_t{1} << 20,
+                        std::size_t initial_slots = kInitialSlots,
+                        std::size_t initial_estimate_buckets = kInitialEstimateBuckets,
+                        std::size_t initial_path_disproof_slots = kInitialPathDisproofSlots);
 
     void set_verdict_slots(std::size_t verdict_slots);
+    void set_initial_sizes(std::size_t initial_slots, std::size_t initial_estimate_buckets,
+                           std::size_t initial_path_disproof_slots);
     // 1 回の solve() の初めに、結論の表と作業用の表を空にする（確保した見積もり・覚えの表は使い回す）
     void begin_search();
     // 1 回の run()（手数の上限の切り替え・最短の手数の確かめ）の初めに、見積もり・手順・覚えの表を空にする
@@ -284,10 +301,16 @@ public:
     const Proof* find_proof(const Site& site, int remaining) const;
     bool store_proof(const Site& site, Hand proof_hand, int length);
 
-    const Verdict* find_verdict(std::uint64_t key) const { return verdicts_.find(key); }
+    // 盤が同じで、攻方の持駒が反証駒以下かつ remaining 手以内の不詰の結論
+    const Refutation* find_refutation(const Site& site, int remaining) const;
+    bool store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
+                          std::uint64_t work);
+
+    const Verdict* find_verdict(std::uint64_t key) const {
+        return verdicts_.size() == 0 ? nullptr : verdicts_.find(key);
+    }
     Verdict* obtain_verdict(std::uint64_t key);
     bool store_assumed_mate(std::uint64_t key, std::uint64_t work);
-    bool store_refutation(std::uint64_t key, bool limited, int remaining, std::uint64_t work);
 
     const Numbers* find_estimate(std::uint64_t key, int depth) const;
     void store_estimate(std::uint64_t key, int depth, Numbers numbers);
@@ -302,14 +325,21 @@ public:
 
 private:
     static std::uint64_t estimate_key(std::uint64_t key, int depth);
+    void prune_refutations();
 
     HashTable<Verdict> verdicts_;
     HashTable<std::uint32_t> proof_heads_;
     std::vector<Proof> proofs_;
+    HashTable<std::uint32_t> refutation_heads_;
+    std::vector<Refutation> refutations_;
+    std::vector<RefutationMeta> refutation_meta_;
     EstimateTable estimates_;
     PathTable on_path_;
     PathDisproofTable path_disproofs_;
     std::size_t verdict_slots_ = std::size_t{1} << 20;
+    std::size_t initial_slots_ = kInitialSlots;
+    std::size_t initial_estimate_buckets_ = kInitialEstimateBuckets;
+    std::size_t initial_path_disproof_slots_ = kInitialPathDisproofSlots;
     std::uint64_t discarded_verdicts_ = 0;
 };
 

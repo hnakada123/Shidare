@@ -7,6 +7,7 @@
 
 #include "search.h"
 #include "search_worker.h"
+#include "tsume_dfpn.h"
 #include "nnue_features.h"
 #include "cpu_time.h"
 #include "transposition.h"
@@ -76,6 +77,9 @@ private:
     void prepare_workers();
     void choose_fallback();
     bool probe_mate();
+    bool probe_endgame_dfpn(int max_plies, int known_no_mate_plies,
+                            std::uint64_t node_limit, int time_limit_ms,
+                            std::vector<Move>& pv);
     bool find_mate_parallel(std::vector<Move>& pv);
     void iterate(bool split);
     RootPass search_root_split(std::vector<RootMove>& root_moves, int depth, int alpha, int beta);
@@ -306,7 +310,7 @@ bool Search::Run::probe_mate() {
             main_.find_forced_mate(root_, kMateSearchMaxPly, mating_line);
         }
         // 5手の確認が終わり、王手も予算も残る終盤だけを主ワーカーで延長する。
-        // 同じ局所上限を使うため、7手に届かなくても通常探索の予算を使い切らない。
+        // 同じ局所上限を使うため、長手数に届かなくても通常探索の予算を使い切らない。
         if (options_.use_endgame_mate_probe && mating_line.empty() &&
             options_.max_depth >= kEndgameMatePly && multi_pv_ == 1 && !options_.show_refutations &&
             main_.current_nodes() > start_nodes + 1 && main_.root_static_eval() != kTtNoEval &&
@@ -316,6 +320,17 @@ bool Search::Run::probe_mate() {
             probe_depth = kEndgameMatePly;
             main_.set_iteration_depth(probe_depth);
             main_.find_forced_mate(root_, probe_depth, mating_line);
+            // 7手でも詰まず予算が残る場合は、小型再利用 df-pn（9→11→13→15手）で長手数詰みを確認する。
+            if (mating_line.empty() && !main_.aborted() &&
+                options_.max_depth >= kEndgameMatePly + 2 &&
+                (time_limit_ms == 0 || main_.time().elapsed_ms() < time_limit_ms) &&
+                !main_.should_stop()) {
+                const int dfpn_max_plies = std::min(options_.max_depth, 15);
+                if (probe_endgame_dfpn(dfpn_max_plies, kEndgameMatePly, node_limit, time_limit_ms,
+                                       mating_line)) {
+                    probe_depth = std::max(kEndgameMatePly, static_cast<int>(mating_line.size()));
+                }
+            }
         }
     } else if (allowed) {
         Position work = root_;
@@ -354,10 +369,90 @@ bool Search::Run::probe_mate() {
     return false;
 }
 
+bool Search::Run::probe_endgame_dfpn(int max_plies, int known_no_mate_plies,
+                                     std::uint64_t node_limit, int time_limit_ms,
+                                     std::vector<Move>& pv) {
+    pv.clear();
+    const std::uint64_t used_nodes = main_.current_nodes();
+    if (used_nodes >= node_limit) return false;
+    const std::uint64_t node_budget = node_limit - used_nodes;
+
+    // 対局規則との 100% 整合:
+    // 1) トライルールや相手玉の入玉宣言が可能な陣地では df-pn 単独証明を使わない。
+    // 2) 棋譜履歴に 3 回出現済みの局面がある場合は千日手回避のため使わない
+    //    （2 回以下なら、同一局面に戻らない df-pn 証明木の全経路で 4 回目＝千日手は発生しない）。
+    const Color attacker = root_.side_to_move();
+    const Color defender = opposite(attacker);
+    const EnteringKingRule ek_rule = root_.rules().entering_king_rule;
+    if (ek_rule == EnteringKingRule::TryRule) return false;
+    if (ek_rule != EnteringKingRule::NoEnteringKing) {
+        const int def_king = root_.find_king(defender);
+        if (def_king < 0) return false;
+        const int def_row = square_row(def_king);
+        const bool defender_in_promo_zone = (defender == Color::Black) ? (def_row <= 2) : (def_row >= 6);
+        if (defender_in_promo_zone) return false;
+    }
+    if (root_.has_threefold_in_history()) return false;
+
+    int effective_max = std::min(max_plies, options_.max_depth);
+    const int draw_limit = root_.rules().max_moves_to_draw;
+    if (draw_limit > 0) {
+        const int plies_left = draw_limit - root_.ply_count();
+        if (plies_left < kEndgameMatePly) return false;
+        effective_max = std::min(effective_max, plies_left);
+    }
+    if (effective_max < kEndgameMatePly) return false;
+
+    int millis = 0;
+    if (time_limit_ms > 0) {
+        millis = time_limit_ms - main_.time().elapsed_ms();
+        if (millis <= 0) return false;
+    }
+
+    if (!search_.endgame_dfpn_) {
+        TsumeDfpnSearch::TableLimits limits;
+        limits.verdict_slots = 4096;
+        limits.initial_slots = 512;
+        limits.initial_estimate_buckets = 256;
+        limits.initial_path_disproof_slots = 256;
+        search_.endgame_dfpn_ = std::make_unique<TsumeDfpnSearch>(limits);
+    }
+    TsumeDfpnSearch& dfpn = *search_.endgame_dfpn_;
+    dfpn.set_node_limit(node_budget);
+    const TsumeDfpnSearch::Result res =
+        dfpn.solve_bounded_line(root_, attacker, effective_max, millis, *shared_.stop, nullptr,
+                                known_no_mate_plies);
+    main_.add_local_nodes(res.nodes);
+    if (res.status != TsumeDfpnSearch::Status::Mate || !res.exact ||
+        res.line.empty() || static_cast<int>(res.line.size()) != res.plies ||
+        res.plies > effective_max) {
+        return false;
+    }
+
+    // 対局規則（千日手・手数制限・入玉・合法性・王手連続・最終詰み）をルートから厳密検証する。
+    Position verify = root_;
+    for (const Move& move : res.line) {
+        if (!move.is_valid() || !verify.is_legal_move(move)) return false;
+        const bool attack_turn = verify.side_to_move() == attacker;
+        MoveUndo undo;
+        verify.make_search_move(move, undo);
+        if (verify.terminal_status().is_terminal()) return false;
+        if (attack_turn && !verify.is_in_check(verify.side_to_move())) return false;
+    }
+    if (verify.side_to_move() != defender || !verify.is_in_check(defender) || verify.has_legal_move()) {
+        return false;
+    }
+    pv = res.line;
+    return true;
+}
+
 bool Search::Run::find_mate_parallel(std::vector<Move>& pv) {
     pv.clear();
     if (main_.should_stop()) return false;
-    const auto moves = main_.score_moves(root_, root_.generate_checking_moves(), 0, Move{});
+    std::vector<Move> checks;
+    root_.generate_checking_moves(checks);
+    std::vector<OrderedMove> moves;
+    main_.order_mate_checks(root_, checks, 0, moves);
     if (moves.size() < 2) return main_.find_forced_mate(root_, kMateSearchMaxPly, pv);
     main_.count_node();
     std::vector<std::vector<Move>> lines(moves.size());

@@ -513,4 +513,118 @@ TEST_CASE(tsume_solver_stop_and_time_limit) {
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
 }
 
+// 反証駒優越表（store_refutation / find_refutation）の包含関係・手数上限・空表ガード・打ち歩詰め整合性
+TEST_CASE(dfpn_disproof_dominance_and_uchifuzume) {
+    // 1) ProofTable の反証駒優越: hand <= disproof_hand かつ remaining <= valid_up_to のみヒットする
+    tsume_proof::ProofTable table;
+    table.begin_search();
+    tsume_proof::Hand dh;
+    dh.set(0, 1);  // 歩 1
+    dh.set(4, 2);  // 金 2
+    const tsume_proof::Site base_site{0x123456789ABCDEFULL, dh};
+    CHECK(table.find_proof(base_site, tsume_proof::kUnlimited) == nullptr);
+    CHECK(table.find_refutation(base_site, tsume_proof::kUnlimited) == nullptr);
+    CHECK(table.find_verdict(base_site.board) == nullptr);
+
+    CHECK(table.store_refutation(base_site, dh, true, 7, 10));
+
+    tsume_proof::Hand smaller = dh;
+    smaller.set(4, 1);
+    CHECK(table.find_refutation({base_site.board, smaller}, 7) != nullptr);
+    CHECK(table.find_refutation({base_site.board, smaller}, 5) != nullptr);
+    CHECK(table.find_refutation({base_site.board, smaller}, 9) == nullptr);
+    CHECK(table.find_refutation({base_site.board, smaller}, tsume_proof::kUnlimited) == nullptr);
+
+    tsume_proof::Hand larger = dh;
+    larger.set(4, 3);
+    CHECK(table.find_refutation({base_site.board, larger}, 5) == nullptr);
+
+    // 無条件不詰（limited == false）で上書きされると kUnlimited でもヒットする
+    CHECK(table.store_refutation(base_site, dh, false, tsume_proof::kUnlimited, 20));
+    const tsume_proof::Refutation* always =
+        table.find_refutation({base_site.board, smaller}, tsume_proof::kUnlimited);
+    CHECK(always != nullptr);
+    CHECK_EQ(always->valid_up_to, tsume_proof::kRefutedAlways);
+
+    // 2) 打ち歩詰め局面で攻方・玉方の持駒が変わっても不詰/詰みの結論が崩れない
+    std::atomic_bool stop{false};
+    Dfpn search;
+    const Position uchifuzume_def_hand = load("7nk/7p1/7G1/9/9/9/9/9/9 b P2s 1");
+    CHECK_EQ(search.solve(uchifuzume_def_hand, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop).status,
+             Status::NoMate);
+    const Position mate_with_lance = load("7nk/7p1/7G1/9/9/9/9/9/9 b PL2s 1");
+    const Dfpn::Result mate_res =
+        search.solve_line(mate_with_lance, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+    CHECK(mate_res.status == Status::Mate && mate_res.exact);
+    CHECK_EQ(mate_res.plies, 1);
+    CHECK(valid_mate_line(mate_with_lance, Color::Black, mate_res.line));
+
+    // 3) 攻方持駒を 1 枚減らした局面群（不詰・長手数化が混在）で反復深化探索と完全一致する
+    constexpr const char* kReduceCandidates[] = {
+        kShortProblems[0].sfen,
+        kShortProblems[1].sfen,
+        kShortProblems[2].sfen,
+        kShortProblems[3].sfen,
+        kShortProblems[4].sfen,
+        "7nl/7gk/6p2/7Pp/9/9/9/9/9 b 2G 1",
+        "6gnl/7k1/6p1p/7S1/9/9/9/9/9 b RG 1",
+        "7kl/6p2/7G1/6B2/9/9/9/9/9 b S2P 1",
+        "8k/6p2/7N1/6R2/9/9/9/9/9 b GSL 1",
+        "5k3/9/4+P4/5G3/9/9/9/9/9 b RS 1",
+    };
+    TsumeSearch iterative;
+    for (const char* sfen : kReduceCandidates) {
+        Position pos = load(sfen);
+        const Color attacker = pos.side_to_move();
+        bool removed = false;
+        for (const PieceType pt : {PieceType::Rook, PieceType::Bishop, PieceType::Gold,
+                                   PieceType::Silver, PieceType::Knight, PieceType::Lance,
+                                   PieceType::Pawn}) {
+            const int cnt = pos.hand_count(attacker, pt);
+            if (cnt > 0) {
+                pos.set_hand_count(attacker, pt, cnt - 1);
+                removed = true;
+                break;
+            }
+        }
+        if (!removed) continue;
+        const TsumeResult iter = iterative.solve(pos, attacker, 9, kAmpleMs, stop);
+        const Dfpn::Result dfpn = search.solve_line(pos, attacker, 9, kAmpleMs, stop);
+        if (iter.status == TsumeStatus::Mate) {
+            CHECK_MSG(dfpn.status == Status::Mate && dfpn.exact && dfpn.plies == iter.plies, sfen);
+            CHECK_MSG(valid_mate_line(pos, attacker, dfpn.line), sfen);
+        } else if (iter.status == TsumeStatus::NoMate) {
+            CHECK_MSG(dfpn.status == Status::NoMate || dfpn.status == Status::TooLong, sfen);
+        } else if (iter.status == TsumeStatus::Limit) {
+            CHECK_MSG(dfpn.status == Status::NoMate || dfpn.status == Status::TooLong, sfen);
+        }
+    }
+}
+
+// 小型再利用テーブル・ノード上限・手数段階探索 solve_bounded_line の契約
+TEST_CASE(dfpn_bounded_line_and_node_limit) {
+    std::atomic_bool stop{false};
+    Dfpn::TableLimits small;
+    small.verdict_slots = 4096;
+    small.initial_slots = 512;
+    small.initial_estimate_buckets = 256;
+    small.initial_path_disproof_slots = 256;
+    Dfpn solver(small);
+
+    // 厳しいノード上限で超過せずに止まる
+    const Position hard = load(kMate31Hard);
+    solver.set_node_limit(50);
+    const Dfpn::Result capped = solver.solve_bounded_line(hard, Color::Black, 31, kAmpleMs, stop);
+    CHECK(capped.nodes <= 50);
+    CHECK(capped.status == Status::Unknown);
+
+    // 同じ小型インスタンスを再利用し、known_no_mate_plies 付きで 5 手詰を最短解決できる
+    solver.set_node_limit(10000);
+    const Position root = load(kShortProblems[0].sfen);
+    const Dfpn::Result res = solver.solve_bounded_line(root, Color::Black, 7, kAmpleMs, stop, nullptr, 3);
+    CHECK(res.status == Status::Mate && res.exact);
+    CHECK_EQ(res.plies, 5);
+    CHECK(valid_mate_line(root, Color::Black, res.line));
+}
+
 }  // namespace

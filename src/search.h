@@ -20,6 +20,7 @@
 namespace shogi {
 
 class SharedTranspositionTable;
+class TsumeDfpnSearch;
 
 struct SearchOptions {
     static constexpr int kMinStrength = -15;
@@ -181,6 +182,8 @@ private:
     // 複数スレッド時のワーカー。根の手の分担（MultiPV など）では 0 番から、Lazy SMP では 1 番から使う。
     std::vector<std::unique_ptr<SearchWorker>> workers_;
     std::unique_ptr<ParallelTeam> team_;
+    // 終盤の短予算詰み確認で再利用する小型 df-pn 探索器（必要時のみ遅延確保）。
+    std::unique_ptr<TsumeDfpnSearch> endgame_dfpn_;
 };
 
 }  // namespace shogi

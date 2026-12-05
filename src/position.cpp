@@ -776,6 +776,21 @@ TerminalStatus Position::terminal_status() const {
     return rule_terminal_status(false);
 }
 
+bool Position::has_threefold_in_history() const {
+    if (null_depth_ != 0) return true;
+    for (std::size_t bucket = 0; bucket < rep_counts_.size(); ++bucket) {
+        if (rep_counts_[bucket] < 3) continue;
+        for (std::size_t i = 0; i < history_.size(); ++i) {
+            if ((history_[i].key & 255) != bucket) continue;
+            int count = 1;
+            for (std::size_t j = i + 1; j < history_.size(); ++j) {
+                if (history_[j].key == history_[i].key && ++count >= 3) return true;
+            }
+        }
+    }
+    return false;
+}
+
 TerminalStatus Position::rule_terminal_status(bool cached_check) const {
     if (rules_.entering_king_rule == EnteringKingRule::TryRule) {
         if (is_try_rule_win(Color::Black)) {
