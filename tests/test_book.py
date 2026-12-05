@@ -301,6 +301,38 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(any('book hit' in s for s in lines), lines)
         self.assertTrue(any('terminal repetition draw' in s for s in lines), lines)
 
+    def test_book_skips_move_that_repeats_history(self):
+        # 5i5h 5a5b 5h5i の後、5b5a を指すと初期局面が再出現する。
+        # 1行目が繰り返し手 5b5a、2行目が別手 3c3d なら 1行目を飛ばして 3c3d を選ぶ。
+        after_three = 'lnsg1gsnl/1r2k2b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 4'
+        Path(self.directory.name, 'shidare_book.db').write_text(
+            '#YANEURAOU-DB2016 1.00\n'
+            f'sfen {after_three}\n'
+            '5b5a none 10 5 10\n'
+            '3c3d none 5 5 10\n',
+            encoding='ascii',
+        )
+        self.engine.send(f'setoption name BookDir value {self.directory.name}')
+        self.engine.ready()
+        lines = self.search('position startpos moves 5i5h 5a5b 5h5i')
+        self.assertTrue(any('book hit 3c3d' in s for s in lines), lines)
+        self.assertEqual(lines[-1], 'bestmove 3c3d')
+
+        # 繰り返し手しかない場合は定跡をスキップして探索へフォールバックする。
+        Path(self.directory.name, 'shidare_book.db').write_text(
+            '#YANEURAOU-DB2016 1.00\n'
+            f'sfen {after_three}\n'
+            '5b5a none 10 5 10\n',
+            encoding='ascii',
+        )
+        self.engine.send('setoption name BookFile value no_book')
+        self.engine.ready()
+        self.engine.send('setoption name BookFile value shidare_book.db')
+        self.engine.ready()
+        lines = self.search('position startpos moves 5i5h 5a5b 5h5i')
+        self.assertFalse(any('book hit' in s for s in lines), lines)
+        self.assertTrue(any(s.startswith('info depth ') for s in lines), lines)
+
     def test_missing_book_falls_back_to_search(self):
         self.engine.send(f'setoption name BookDir value {self.directory.name}')
         self.engine.ready()

@@ -162,6 +162,7 @@ if(SHIDARE_BUILD_TESTS)
 
         shidare_add_python_test(shidare_book_tests test_book.py
             ${ENGINE} --validator $<TARGET_FILE:shidare_book_positions>)
+        shidare_add_python_test(shidare_generate_book_tests test_generate_book.py ${ENGINE} ${REFEREE})
         shidare_add_python_test(shidare_match_book_tests test_match_book.py ${ENGINE} ${REFEREE})
         shidare_add_python_test(shidare_diagnose_book_tests test_diagnose_book.py)
         shidare_add_python_test(shidare_nnue_training_tests test_nnue_training.py ${ENGINE})

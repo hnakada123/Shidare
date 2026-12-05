@@ -87,8 +87,14 @@ std::optional<BookMove> Book::select(const Position& position, const std::vector
         if (allowed && std::find(allowed->begin(), allowed->end(), entry.best_move) == allowed->end()) continue;
         Position after = position;
         if (!after.apply_usi_move(entry.best_move)) continue;
+        bool repeated = false;
+        const TerminalStatus after_status = after.search_terminal_status(0, repeated);
+        // 局面キーは手数を含まないため、定跡による千日手ループや望まない終局は避ける。
+        if (repeated || (after_status.is_terminal() && after_status.outcome != TerminalOutcome::Loss)) {
+            continue;
+        }
         BookMove move{entry, false};
-        move.ponder_playable = entry.ponder_move != "none" && !after.terminal_status().is_terminal() &&
+        move.ponder_playable = entry.ponder_move != "none" && !after_status.is_terminal() &&
                                after.apply_usi_move(entry.ponder_move);
         return move;
     }

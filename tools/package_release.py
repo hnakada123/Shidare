@@ -144,7 +144,15 @@ def build_package(args):
         if digest_file(args.book) != metadata['book_sha256']:
             raise ValueError('Book differs from its generation report')
         permission = read_json(args.redistribution)
-        if permission['source_archive_sha256'] != metadata['source_archive_sha256']:
+        if metadata.get('source_type') == 'self-search':
+            if permission.get('source_type') != 'self-search':
+                raise ValueError('Redistribution review source_type does not match self-search book')
+            if permission.get('book_sha256') != metadata['book_sha256']:
+                raise ValueError('Redistribution review refers to a different self-search book')
+            if (permission.get('engine_sha256') != metadata.get('engine_sha256') or
+                    permission.get('eval_sha256') != metadata.get('eval_sha256')):
+                raise ValueError('Redistribution review refers to a different generator engine or eval')
+        elif permission['source_archive_sha256'] != metadata['source_archive_sha256']:
             raise ValueError('Redistribution review refers to a different source archive')
         confirmed = (permission['status'] == 'confirmed' and permission.get('release_book_ready') is True
                      and permission.get('permission_evidence_url') and permission.get('permission_text'))

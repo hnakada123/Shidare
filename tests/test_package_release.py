@@ -78,6 +78,45 @@ class PackageTests(unittest.TestCase):
             book.with_suffix('.json').write_text(json.dumps({'book_sha256': digest_file(book), 'source_archive_sha256': 'a'}))
             with self.assertRaisesRegex(ValueError, 'different source archive'): package.build_package(args)
 
+    def test_self_search_book_release_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            book = root / 'self.db'
+            book.write_text(f'#YANEURAOU-DB2016 1.00\nsfen {START_KEY} 1\n2g2f none 10 5 1\n')
+            book_sha = digest_file(book)
+            book.with_suffix('.json').write_text(json.dumps({
+                'source_type': 'self-search', 'book_sha256': book_sha,
+                'engine_sha256': 'e' * 64, 'eval_sha256': 'v' * 64,
+            }))
+            notice = root / 'NOTICE.txt'
+            notice.write_text('self-search notice\n', encoding='utf-8')
+            rights = root / 'rights.json'
+            args = SimpleNamespace(engine=ENGINE, book=book, redistribution=rights, notice=notice,
+                                   purpose='release', output=root / 'self.zip')
+            rights.write_text(json.dumps({
+                'source_type': 'self-search', 'status': 'confirmed', 'release_book_ready': True,
+                'book_sha256': 'wrong', 'engine_sha256': 'e' * 64, 'eval_sha256': 'v' * 64,
+                'permission_evidence_url': 'LICENSE', 'permission_text': 'GPL-3.0',
+            }))
+            with self.assertRaisesRegex(ValueError, 'different self-search book'):
+                package.build_package(args)
+            rights.write_text(json.dumps({
+                'source_type': 'self-search', 'status': 'confirmed', 'release_book_ready': True,
+                'book_sha256': book_sha, 'engine_sha256': 'e' * 64, 'eval_sha256': 'other',
+                'permission_evidence_url': 'LICENSE', 'permission_text': 'GPL-3.0',
+            }))
+            with self.assertRaisesRegex(ValueError, 'different generator engine or eval'):
+                package.build_package(args)
+            rights.write_text(json.dumps({
+                'source_type': 'self-search', 'status': 'confirmed', 'release_book_ready': True,
+                'book_sha256': book_sha, 'engine_sha256': 'e' * 64, 'eval_sha256': 'v' * 64,
+                'permission_evidence_url': 'LICENSE', 'permission_text': 'GPL-3.0',
+            }))
+            with contextlib.redirect_stdout(io.StringIO()):
+                report = package.build_package(args)
+            self.assertTrue(report['book_included'])
+            self.assertTrue(report['book_redistribution_confirmed'])
+
     def test_engine_only_release(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'engine.zip'

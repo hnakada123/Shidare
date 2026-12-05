@@ -19,7 +19,69 @@ Shidare の定跡を作成・評価・配布するためのディレクトリで
 
 `book/shidare_book.db` があると、CMake はビルド時にそれを実行ファイル横の `book/` へコピーします（`-DSHIDARE_BOOK_SOURCE=` で無効化できます）。エンジンは既定の設定（`USI_OwnBook=true`、`BookDir=book`、`BookFile=shidare_book.db`）でそれを読み込みます。評価関数や探索を比較するときは、定跡を無効にしてください。
 
-## 作り直す手順
+## Shidare 自身の NNUE で探索生成する手順（外部棋譜なし・再配布可）
+
+外部棋譜および外部評価関数を使わず、Shidare 自身の NNUE 探索と Minimax 後退解析のみで先後非対称のナロー定跡を生成します。権利上の制約がないため、そのままリポジトリやリリース ZIP に同梱できます。
+
+1. 作業 DB を初期化します（先手初手は `2g2f` 固定、後手は相手の主要初手を網羅）。
+
+   ```sh
+   python3 tools/generate_book.py init \
+     --work-db work/book/self_book.sqlite \
+     --engine build-avx2/shidare \
+     --eval-file work/models/shidare_v3_gen2a_final_512.nnue \
+     --referee build-avx2/shidare_match_referee \
+     --sides both --max-ply 44 --first-moves 2g2f
+   ```
+
+2. 木拡張と Minimax 後退解析を実行します（中断・再開可能。何度でも追加実行できます）。
+
+   ```sh
+   python3 tools/generate_book.py expand \
+     --work-db work/book/self_book.sqlite \
+     --referee build-avx2/shidare_match_referee \
+     --budget-searches 500 --our-nodes 2000000 --opp-nodes 1000000 \
+     --workers 6 --threads 1 --hash 128
+   ```
+
+3. 現在の状況・主変化・Minimax の穴（弱い分岐）を確認し、`deepen` で穴を深く再探索します。
+
+   ```sh
+   python3 tools/generate_book.py status --work-db work/book/self_book.sqlite
+   python3 tools/generate_book.py deepen \
+     --work-db work/book/self_book.sqlite \
+     --referee build-avx2/shidare_match_referee \
+     --nodes 10000000 --multipv 4 --max-targets 30 --workers 2 --threads 2 --hash 256
+   ```
+
+4. 外部エンジン等との実戦テストで定跡を外れたり序盤で劣勢になった棋譜（対局 JSON または USI 手順テキスト）があれば、`inject` で局面のみを注入して Shidare 自身に再研究させます（外部エンジンの評価値は一切取り込みません）。
+
+   ```sh
+   python3 tools/generate_book.py inject \
+     --work-db work/book/self_book.sqlite \
+     --referee build-avx2/shidare_match_referee \
+     --input work/book/test_losses.txt
+   python3 tools/generate_book.py expand \
+     --work-db work/book/self_book.sqlite \
+     --referee build-avx2/shidare_match_referee \
+     --budget-searches 200 --our-nodes 4000000 --opp-nodes 1500000 \
+     --workers 6 --threads 1 --hash 128
+   ```
+
+5. DB2016 定跡・生成レポート・由来記録・配布条件ファイルを書き出し、検証します。
+
+   ```sh
+   python3 tools/generate_book.py export \
+     --work-db work/book/self_book.sqlite \
+     --referee build-avx2/shidare_match_referee \
+     --output book/shidare_book.db --write-rights
+   python3 tools/validate_generated_book.py \
+     --book book/shidare_book.db --referee build-avx2/shidare_match_referee
+   ```
+
+6. `tools/package_release.py --book book/shidare_book.db --purpose release ...` は `source_type: "self-search"` の `book_sha256`・`engine_sha256`・`eval_sha256` と `redistribution.json` の一致を検証します。Shidare 単独生成（`--write-rights` で `status: "confirmed"`）をリポジトリへコミットする際は、`.gitignore` の `/book/shidare_book.db` 等を外します。
+
+## 棋譜アーカイブから作り直す手順（従来方式）
 
 1. 棋譜を取り込みます。`--input` は展開済みの `.csa` が入ったディレクトリです。全手順の合法性を `shidare_book_positions` で検証します。
 
