@@ -13,9 +13,11 @@
 
 namespace shogi {
 
+class TsumeParallelDfpnSearch;
+
 class UsiEngine {
 public:
-    UsiEngine() = default;
+    UsiEngine();
     ~UsiEngine();
 
     void loop();
@@ -32,6 +34,7 @@ private:
     Evaluator evaluator_;
     Search search_;
     std::unique_ptr<ParallelTeam> perft_team_;
+    std::unique_ptr<TsumeParallelDfpnSearch> mate_dfpn_pool_;
     Book book_;
     mutable std::mutex mutex_;
     mutable std::mutex search_state_mutex_;

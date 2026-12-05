@@ -3,6 +3,7 @@
 // 証明数探索（df-pn）による、王手の連続で詰むか・詰まないかの判定。
 
 #include "position.h"
+#include "tsume_proof_shared.h"
 #include "tsume_proof_table.h"
 
 #include <atomic>
@@ -57,8 +58,39 @@ public:
         std::size_t initial_path_disproof_slots = tsume_proof::kInitialPathDisproofSlots;
     };
 
+    // 探索動作の拡張設定（既定値で単スレッド最良設定: 無防備合駒ペナルティ＋Settle 前世代単調 pn プライア）
+    struct SearchOptions {
+        // 複数回の solve() 間で確定済みの Proof / Refutation を保持し再利用する
+        bool keep_conclusions_across_solves = false;
+        // Settle（最短確定）の有界→有界反復で前世代見積もりの半減 pn を単調下界プライアとして引き継ぐ
+        bool use_settle_prev_pn_prior = true;
+        // 玉方の無防備合駒（玉方利き無しの無駄合候補）の反証数初期値へ加算するペナルティ
+        // （2 により「玉逃げ/紐あり歩合(1) < 移動合(2) < 紐なし歩合(3) < 香合(5)」の単調序列を保つ）
+        std::uint32_t unguarded_drop_penalty = 2;
+
+        // 並列 df-pn ワーカー向け（ポートフォリオ多様化・空間ピグー混雑課金・獲得免疫共有）
+        int margin_div = 2;
+        std::uint64_t tie_break_seed = 0;
+        int attack_pn_variant = 0;
+        tsume_proof::SharedLemmaHub* lemma_hub = nullptr;
+        std::uint16_t worker_id = 0;
+        std::uint32_t min_share_work = 16;
+        std::uint64_t sync_interval_mask = 511;
+        std::atomic<int>* shared_best_plies = nullptr;
+        tsume_proof::CongestionTable* congestion = nullptr;
+        int pigou_depth_limit = 12;
+        std::uint32_t pigou_mult = 2;
+        std::uint32_t pigou_add = 4;
+    };
+
     TsumeDfpnSearch() = default;
     explicit TsumeDfpnSearch(TableLimits limits);
+    void set_search_options(const SearchOptions& options) { options_ = options; }
+    const SearchOptions& search_options() const { return options_; }
+    // 永続結論表（Proof / Refutation）を明示的に初期化する
+    void reset_conclusions();
+    // 主手順 pv（完全詰み手順）上の全局面を (盤面, 現攻方持駒, 残手数) として証明表へ数学的健全に事前注入する
+    int seed_main_line_proofs(const Position& start_pos, Color attacker, const std::vector<Move>& pv);
     // 王手の初期証明数と、同じ証明数の王手の順位に学習係数を使う（既定は生成順）。
     void set_use_learned_order(bool enabled) { use_learned_order_ = enabled; }
     // 1 回の探索で調べる局面数の上限（0 は無制限）。通常対局の短予算詰み確認に使う。
@@ -147,7 +179,7 @@ private:
     Result search(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                   const std::atomic_bool& stop, const std::atomic_bool* also_stop, bool want_line,
                   bool direct_bounded = false, int known_no_mate_plies = 0);
-    Result run(int max_plies, TimePoint deadline);
+    Result run(int max_plies, TimePoint deadline, bool from_settle);
     Settled settle(int& plies, Move& move, TimePoint deadline, int known_no_mate_plies);
     Settled settle_attack(int& plies, Move& move, TimePoint deadline, int known_no_mate_plies);
     Settled settle_defense(int& plies, Move& move, TimePoint deadline);
@@ -160,8 +192,10 @@ private:
     Tally search_children(std::uint64_t key, int depth, bool attack, Numbers limit,
                           const std::vector<Move>& moves, std::vector<Child>& children);
     bool judge_after_last_check(Child& child);
-    Tally tally(const std::vector<Child>& children, bool attack) const;
-    bool look_up(Child& child, bool child_attacks, int child_depth) const;
+    Tally tally(const std::vector<Child>& children, bool attack, int depth, Numbers limit) const;
+    void select_pigou_best_child(const std::vector<Child>& children, bool attack, Numbers limit,
+                                 Tally& result) const;
+    bool look_up(Child& child, bool child_attacks, int child_depth, bool& prev_est_used) const;
     bool concluded(std::uint64_t key, const Site& site, int remaining, Visit& result) const;
     Visit conclude(std::uint64_t key, const Site& site, int depth, bool attack, const Tally& totals,
                    std::uint64_t work);
@@ -176,29 +210,35 @@ private:
     Site site_after(const Site& site, const Move& move, int captured, bool attack) const;
     int proven_length(const Position& position) const;
     Hand with_defender_limits(Hand proof_hand, Hand attacker_hand) const;
-    void store_proof(const Site& site, Hand proof_hand, int length);
+    void store_proof(const Site& site, Hand proof_hand, int length, std::uint64_t work);
     void store_assumed_mate(std::uint64_t key, std::uint64_t work);
     void store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
                           std::uint64_t work);
+    void publish_best_plies(int plies);
     void check_limits();
     int remaining_at(int depth) const { return max_plies_ - depth; }
     int estimate_depth(int depth) const { return max_plies_ == tsume_proof::kUnlimited ? 0 : depth; }
 
+    SearchOptions options_;
     Position position_;
     Color attacker_ = Color::Black;
     int max_plies_ = tsume_proof::kUnlimited;
+    int prev_run_max_plies_ = -1;
+    bool use_prev_est_ = false;
     tsume_proof::ProofTable table_;
     std::vector<std::vector<Move>> moves_;      // 深さごとの手
     std::vector<std::vector<Child>> children_;  // 深さごとの子の局面
     std::uint64_t nodes_ = 0;
     std::uint64_t node_limit_ = 0;
     bool use_learned_order_ = false;
-    bool aborted_ = false;    // 時間・表の上限・停止で打ち切った
-    bool cancelled_ = false;  // 停止で打ち切った
+    bool aborted_ = false;              // 時間・表の上限・停止で打ち切った
+    bool cancelled_ = false;            // 停止で打ち切った
+    bool root_bound_tightened_ = false; // 並列ワーカーによる暫定最短手数共有で Phase-1 を切り上げた
     Move root_reply_{};
     TimePoint deadline_;
     const std::atomic_bool* stop_ = nullptr;
     const std::atomic_bool* also_stop_ = nullptr;
+    tsume_proof::WorkerSyncState sync_state_;
 };
 
 }  // namespace shogi

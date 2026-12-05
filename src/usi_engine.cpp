@@ -8,6 +8,7 @@
 #include "path_text.h"
 #include "tsume.h"
 #include "tsume_dfpn.h"
+#include "tsume_parallel_dfpn.h"
 #include "tsume_solver.h"
 #include "usi_protocol.h"
 #include "version.h"
@@ -37,6 +38,8 @@ std::string extract_ponder_move(const std::string& pv) {
 }
 
 }  // namespace
+
+UsiEngine::UsiEngine() = default;
 
 UsiEngine::~UsiEngine() {
     stop_search();
@@ -497,15 +500,22 @@ void UsiEngine::start_mate(const std::string& line) {
                                   : Clock::now() + std::chrono::milliseconds(millis);
     const Position snapshot = position_;
     const int threads = std::clamp(threads_.load(), 1, kMaxThreads);
+    const int dfpn_threads = tsume_dfpn_thread_count(threads);
+    if (!mate_dfpn_pool_ || mate_dfpn_pool_->thread_count() != dfpn_threads) {
+        mate_dfpn_pool_ = std::make_unique<TsumeParallelDfpnSearch>(dfpn_threads);
+    }
+    TsumeParallelDfpnSearch* dfpn_pool = mate_dfpn_pool_.get();
     stop_requested_.store(false);
-    search_thread_ = std::thread([this, snapshot, threads, deadline, infinite, learned = use_learned_tsume_order_]() {
+    search_thread_ = std::thread([this, snapshot, threads, dfpn_pool, deadline, infinite,
+                                  learned = use_learned_tsume_order_]() {
         // 反復深化の探索と証明数探索を同時に動かし、先に出た結論を使う（tsume_solver.h）。
         // 0 ミリ秒の指定は、探索せずに時間切れにする。
         TsumeSolution solution;
         const int remaining = infinite ? 0 : static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
         if (infinite || remaining > 0) {
-            solution = solve_tsume(snapshot, remaining, stop_requested_, threads, kTsumeSolverGraceMs, learned);
+            solution = solve_tsume(snapshot, remaining, stop_requested_, threads, kTsumeSolverGraceMs,
+                                   learned, dfpn_pool);
         }
 
         std::string response = "timeout";

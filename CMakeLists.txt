@@ -43,7 +43,8 @@ endif()
 # 2 つを同時に動かす解答（tsume_solver.cpp）と、詰み探索が依存する局面実装（position.cpp）を含む。
 # 名前は組み込み側から見た役割を表す。
 add_library(shidare_tsume STATIC
-    src/position.cpp src/tsume.cpp src/tsume_dfpn.cpp src/tsume_proof_table.cpp src/tsume_solver.cpp)
+    src/position.cpp src/tsume.cpp src/tsume_dfpn.cpp src/tsume_parallel_dfpn.cpp
+    src/tsume_proof_table.cpp src/tsume_solver.cpp)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(shidare_tsume PUBLIC src)
 else()

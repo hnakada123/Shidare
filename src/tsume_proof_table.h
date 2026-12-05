@@ -238,8 +238,10 @@ private:
 class EstimateTable {
 public:
     void prepare(std::size_t initial_buckets = kInitialEstimateBuckets);
-    void clear();
+    void clear(bool keep_prev_valid = false);
     const Numbers* find(std::uint64_t key) const;
+    // 同一バケット内で現在世代を探し、無ければ直前ラン世代（Settle 単調プライア用）も参照する
+    const Numbers* find_or_prev(std::uint64_t key, bool& is_prev) const;
     void store(std::uint64_t key, Numbers numbers);
 
 private:
@@ -254,6 +256,7 @@ private:
 
     std::vector<Bucket> buckets_;
     std::uint32_t generation_ = 1;
+    std::uint32_t prev_gen_ = 0;
     std::size_t used_ = 0;
     std::uint32_t evict_cursor_ = 0;
 };
@@ -292,19 +295,20 @@ public:
     void set_verdict_slots(std::size_t verdict_slots);
     void set_initial_sizes(std::size_t initial_slots, std::size_t initial_estimate_buckets,
                            std::size_t initial_path_disproof_slots);
-    // 1 回の solve() の初めに、結論の表と作業用の表を空にする（確保した見積もり・覚えの表は使い回す）
-    void begin_search();
+    // 1 回の solve() の初めに、結論の表と作業用の表を空にする（確保した見積もり・覚えの表は使い回す）。
+    // keep_conclusions == true なら確定済みの Proof / Refutation を継承する。
+    void begin_search(bool keep_conclusions = false);
     // 1 回の run()（手数の上限の切り替え・最短の手数の確かめ）の初めに、見積もり・手順・覚えの表を空にする
-    void begin_run();
+    void begin_run(bool keep_prev_estimates_valid = false);
 
     // 盤が同じで、攻方の持駒が足り、remaining 手以内の詰みの結論のうち、いちばん短いもの
     const Proof* find_proof(const Site& site, int remaining) const;
-    bool store_proof(const Site& site, Hand proof_hand, int length);
+    bool store_proof(const Site& site, Hand proof_hand, int length, bool* stored_new = nullptr);
 
     // 盤が同じで、攻方の持駒が反証駒以下かつ remaining 手以内の不詰の結論
     const Refutation* find_refutation(const Site& site, int remaining) const;
     bool store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
-                          std::uint64_t work);
+                          std::uint64_t work, bool* stored_new = nullptr);
 
     const Verdict* find_verdict(std::uint64_t key) const {
         return verdicts_.size() == 0 ? nullptr : verdicts_.find(key);
@@ -313,6 +317,7 @@ public:
     bool store_assumed_mate(std::uint64_t key, std::uint64_t work);
 
     const Numbers* find_estimate(std::uint64_t key, int depth) const;
+    const Numbers* find_estimate_or_prev(std::uint64_t key, int depth, bool& is_prev) const;
     void store_estimate(std::uint64_t key, int depth, Numbers numbers);
 
     PathTable& on_path() { return on_path_; }
@@ -322,6 +327,7 @@ public:
     void remember_path_disproof(std::uint64_t key, const Dependencies& dependencies, int valid_up_to);
 
     std::uint64_t discarded_verdicts() const { return discarded_verdicts_; }
+    bool is_initialized() const { return initialized_; }
 
 private:
     static std::uint64_t estimate_key(std::uint64_t key, int depth);
@@ -341,6 +347,7 @@ private:
     std::size_t initial_estimate_buckets_ = kInitialEstimateBuckets;
     std::size_t initial_path_disproof_slots_ = kInitialPathDisproofSlots;
     std::uint64_t discarded_verdicts_ = 0;
+    bool initialized_ = false;
 };
 
 }  // namespace shogi::tsume_proof

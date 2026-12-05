@@ -93,7 +93,7 @@ go btime 60000 wtime 60000 binc 1000 winc 1000
 
 固定予算は `go nodes 50000`、`go movetime 1000`、`go depth 5` で指定できます。時間の単位はミリ秒です。探索中断は `stop`、終了は `quit`、詰み探索は `go mate 1000` です。`USI_LimitStrength=true` のときだけ `USI_Strength` による探索量制限が有効になります。段級位表記は目安です。
 
-`go mate <ミリ秒|infinite>` は、現在の手番を攻方として王手の連続による詰みを調べ、`checkmate` に続けて詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）を返します。詰まないと確かめたときは `checkmate nomate`、時間内に分からなかったときは `checkmate timeout` です。反復深化の探索と証明数探索（df-pn）を同時に動かすので、`Threads=1` でも 2 本のスレッドを使います（証明数探索が 1 本、反復深化の探索が残り）。証明数探索の表は `USI_Hash` とは別に確保し、最大で約 110MB です。
+`go mate <ミリ秒|infinite>` は、現在の手番を攻方として王手の連続による詰みを調べ、`checkmate` に続けて詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）を返します。詰まないと確かめたときは `checkmate nomate`、時間内に分からなかったときは `checkmate timeout` です。反復深化の探索と証明数探索（df-pn）を同時に動かすので、`Threads=1` でも 2 本のスレッドを使います（`Threads >= 2` では証明数探索が空間ピグー混雑課金＋獲得免疫結論共有＋ポートフォリオを用いた常駐並列 df-pn として最大 8 本を使い、反復深化の探索が残りまたは 1 本を使います）。証明数探索の表は `USI_Hash` とは別にワーカーごとに確保します（1 スレッドあたり最大で約 110MB）。
 
 `setoption name UseLearnedTsumeOrder value true` を送ると、次の `go mate` から証明数探索が学習済みの重みで王手の優先順位を決めます。既定は `false` です。
 
@@ -416,7 +416,7 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 | `src/search_params.h` | 評価関数の種類ごとの探索定数と、評価値の値域 |
 | `src/position.cpp` | 局面、指し手生成、千日手・終局判定。千日手判定用の履歴は局面ごとに 1 本の配列で持つ |
 | `src/tsume.cpp` | 詰み探索のうち、反復深化の探索 `TsumeSearch`（置換表、根の近くでの並列化） |
-| `src/tsume_dfpn.cpp`、`src/tsume_proof_table.cpp` | 詰み探索のうち、証明数探索 `TsumeDfpnSearch` と、その表（詰みの結論と証明駒、不詰の結論、証明数・反証数の見積もり） |
+| `src/tsume_dfpn.cpp`、`src/tsume_proof_table.cpp`、`src/tsume_proof_shared.h`、`src/tsume_parallel_dfpn.cpp` | 詰み探索のうち、証明数探索 `TsumeDfpnSearch` と常駐並列探索 `TsumeParallelDfpnSearch`、およびその表・ワーカー間共有機構（詰み/不詰の優越結論、見積もり表、空間ピグー混雑課金、結論共有ハブ） |
 | `src/tsume_solver.cpp` | 2 つの詰み探索を同時に動かして結論を 1 つにする `solve_tsume`（`go mate` が使う） |
 
 単一スレッドの `bench` はノード数まで決定的です。ただし、同じ点数の手の並び順は C++ 標準ライブラリの `std::sort` の実装で変わるので、ノード数や評価値まで一致するのは、同じ標準ライブラリ（Linux の GCC の libstdc++、macOS の Apple clang の libc++、Windows の MSVC など）でビルドした実行ファイルどうしです（avx2 版と portable 版は一致します）。探索の構造を変えるときは、`bench depth 10` などのノード数が変わらないことを確かめると、意図しない挙動の変化を検出できます。

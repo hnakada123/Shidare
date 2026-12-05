@@ -5,6 +5,7 @@
 #include "test_support.h"
 #include "tsume.h"
 #include "tsume_dfpn.h"
+#include "tsume_parallel_dfpn.h"
 #include "tsume_solver.h"
 
 #include <atomic>
@@ -625,6 +626,233 @@ TEST_CASE(dfpn_bounded_line_and_node_limit) {
     CHECK(res.status == Status::Mate && res.exact);
     CHECK_EQ(res.plies, 5);
     CHECK(valid_mate_line(root, Color::Black, res.line));
+}
+
+// 優先度 1: EstimateTable の前世代参照と、無防備合駒ペナルティ＋Settle 前世代単調 pn プライアの整合性
+TEST_CASE(dfpn_single_thread_enhancements_match_legacy_defaults) {
+    // 1) EstimateTable::find_or_prev の世代遷移契約
+    tsume_proof::EstimateTable est;
+    est.prepare(64);
+    est.store(0x12345ULL, tsume_proof::Numbers{7, 11});
+    bool is_prev = true;
+    const tsume_proof::Numbers* cur = est.find_or_prev(0x12345ULL, is_prev);
+    CHECK(cur != nullptr && !is_prev && cur->pn == 7 && cur->dn == 11);
+
+    est.clear(true);
+    CHECK(est.find(0x12345ULL) == nullptr);
+    const tsume_proof::Numbers* prev = est.find_or_prev(0x12345ULL, is_prev);
+    CHECK(prev != nullptr && is_prev && prev->pn == 7 && prev->dn == 11);
+
+    est.clear(false);
+    CHECK(est.find_or_prev(0x12345ULL, is_prev) == nullptr);
+
+    // 2) 新既定（無防備合駒罰則 + Settle 単調プライア）と旧既定の完全一致
+    Dfpn modern;
+    Dfpn legacy;
+    Dfpn::SearchOptions legacy_opts;
+    legacy_opts.use_settle_prev_pn_prior = false;
+    legacy_opts.unguarded_drop_penalty = 0;
+    legacy.set_search_options(legacy_opts);
+
+    constexpr const char* kCases[] = {
+        kMate31.sfen,
+        kMate31Interposing.sfen,
+        kLongProblems[0].sfen,
+        kLongProblems[3].sfen,
+        kRealGameMate11,
+        kPawnDrop,
+        kPerpetualCheck,
+    };
+    std::atomic_bool stop{false};
+    for (const char* sfen : kCases) {
+        const Position pos = load(sfen);
+        const Dfpn::Result a = modern.solve_line(pos, pos.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        const Dfpn::Result b = legacy.solve_line(pos, pos.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_MSG(a.status == b.status, sfen);
+        CHECK_MSG(a.plies == b.plies, sfen);
+        CHECK_MSG(a.exact == b.exact, sfen);
+        if (a.status == Status::Mate) {
+            CHECK_MSG(static_cast<int>(a.line.size()) == a.plies, sfen);
+            CHECK_MSG(valid_mate_line(pos, pos.side_to_move(), a.line), sfen);
+        }
+    }
+}
+
+// 優先度 2: 主手順 ProofTable 事前注入＋探索間結論継承の正確性とノード削減
+TEST_CASE(dfpn_main_line_seeding_and_conclusion_reuse) {
+    std::atomic_bool stop{false};
+    const auto run_cook_scan = [&stop](const Position& start_pos, const std::vector<Move>& pv,
+                                       bool use_seed_and_reuse, std::uint64_t& total_nodes) -> bool {
+        total_nodes = 0;
+        const Color atk = start_pos.side_to_move();
+        Dfpn solver;
+        if (use_seed_and_reuse) {
+            Dfpn::SearchOptions opts = solver.search_options();
+            opts.keep_conclusions_across_solves = true;
+            solver.set_search_options(opts);
+            solver.reset_conclusions();
+            const int seeded = solver.seed_main_line_proofs(start_pos, atk, pv);
+            CHECK(seeded > 0);
+        }
+        Position cur = start_pos;
+        const int n = static_cast<int>(pv.size());
+        for (int i = 0; i < n - 1; ++i) {
+            if (i % 2 == 0) {
+                const auto checks = cur.generate_checking_moves();
+                for (const Move& mv : checks) {
+                    const Move& main_mv = pv[static_cast<std::size_t>(i)];
+                    if (mv.from == main_mv.from && mv.to == main_mv.to && mv.piece == main_mv.piece &&
+                        mv.promote == main_mv.promote && mv.drop == main_mv.drop) {
+                        continue;
+                    }
+                    Position child = cur;
+                    child.do_move(mv);
+                    const Dfpn::Result res = solver.solve(child, atk, n - i - 1, 500, stop);
+                    total_nodes += res.nodes;
+                    if (res.status == Status::Mate) return true;
+                }
+            }
+            cur.do_move(pv[static_cast<std::size_t>(i)]);
+        }
+        return false;
+    };
+
+    const Position strict_pos = load(kLongProblems[0].sfen);
+    Dfpn line_finder;
+    const Dfpn::Result strict_res =
+        line_finder.solve_line(strict_pos, strict_pos.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+    CHECK(strict_res.status == Status::Mate && strict_res.exact);
+
+    std::uint64_t base_nodes = 0;
+    std::uint64_t reused_nodes = 0;
+    const bool cook_base = run_cook_scan(strict_pos, strict_res.line, false, base_nodes);
+    const bool cook_reused = run_cook_scan(strict_pos, strict_res.line, true, reused_nodes);
+    CHECK_EQ(cook_reused, cook_base);
+    CHECK_MSG(reused_nodes <= base_nodes,
+              std::to_string(reused_nodes) + " vs " + std::to_string(base_nodes));
+
+    // 攻方持駒に金を加えた余詰あり局面でも独立探索と判定完全一致
+    Position cooked_pos = strict_pos;
+    const Color atk = cooked_pos.side_to_move();
+    const Color def = opposite(atk);
+    if (cooked_pos.hand_count(def, PieceType::Gold) > 0) {
+        cooked_pos.set_hand_count(atk, PieceType::Gold, cooked_pos.hand_count(atk, PieceType::Gold) + 1);
+        cooked_pos.set_hand_count(def, PieceType::Gold, cooked_pos.hand_count(def, PieceType::Gold) - 1);
+        const Dfpn::Result cooked_res =
+            line_finder.solve_line(cooked_pos, atk, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK(cooked_res.status == Status::Mate && cooked_res.exact);
+        std::uint64_t c_base = 0;
+        std::uint64_t c_reused = 0;
+        CHECK_EQ(run_cook_scan(cooked_pos, cooked_res.line, true, c_reused),
+                 run_cook_scan(cooked_pos, cooked_res.line, false, c_base));
+    }
+}
+
+// 優先度 3: 常駐並列 df-pn（空間ピグー混雑課金＋獲得免疫結論共有＋ポートフォリオ）の正確性
+TEST_CASE(dfpn_parallel_matches_single_thread) {
+    TsumeParallelDfpnSearch parallel(4);
+    CHECK_EQ(parallel.thread_count(), 4);
+    TsumeParallelDfpnSearch single_pool(1);
+    CHECK_EQ(single_pool.thread_count(), 1);
+    std::atomic_bool stop{false};
+
+    struct Case {
+        const char* sfen;
+        int max_plies;
+        Status status;
+        int plies;
+        bool want_line;
+    };
+    const Case cases[] = {
+        {kMate31.sfen, Dfpn::kNoPlyLimit, Status::Mate, 31, true},
+        {kMate31.sfen, 29, Status::TooLong, 0, false},
+        {kMate31Interposing.sfen, Dfpn::kNoPlyLimit, Status::Mate, 31, true},
+        {kLongProblems[3].sfen, Dfpn::kNoPlyLimit, Status::Mate, 59, true},
+        {kRealGameMate11, Dfpn::kNoPlyLimit, Status::Mate, 11, true},
+        {kPawnDrop, Dfpn::kNoPlyLimit, Status::NoMate, 0, false},
+        {kPerpetualCheck, Dfpn::kNoPlyLimit, Status::NoMate, 0, false},
+    };
+
+    for (const Case& c : cases) {
+        const Position pos = load(c.sfen);
+        for (const bool learned : {false, true}) {
+            const Dfpn::Result res =
+                c.want_line
+                    ? parallel.solve_line(pos, pos.side_to_move(), c.max_plies, kAmpleMs, stop, nullptr, learned)
+                    : parallel.solve(pos, pos.side_to_move(), c.max_plies, kAmpleMs, stop, nullptr, learned);
+            CHECK_MSG(res.status == c.status, c.sfen);
+            if (c.status == Status::Mate) {
+                CHECK_MSG(res.exact, c.sfen);
+                CHECK_MSG(res.plies == c.plies, c.sfen);
+                if (c.want_line) {
+                    CHECK_MSG(static_cast<int>(res.line.size()) == c.plies, c.sfen);
+                    CHECK_MSG(valid_mate_line(pos, pos.side_to_move(), res.line), c.sfen);
+                }
+            }
+        }
+    }
+
+    // 1 スレッドプール再利用および solve_tsume のプール渡し
+    const Position pos59 = load(kLongProblems[3].sfen);
+    const Dfpn::Result single_res =
+        single_pool.solve_line(pos59, pos59.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+    CHECK(single_res.status == Status::Mate && single_res.exact && single_res.plies == 59);
+    CHECK(valid_mate_line(pos59, pos59.side_to_move(), single_res.line));
+
+    const TsumeSolution pooled = solve_tsume(pos59, 20000, stop, 4, kTsumeSolverGraceMs, false, &parallel);
+    CHECK_EQ(pooled.status, TsumeSolution::Status::Mate);
+    CHECK(pooled.by_proof_number);
+    CHECK_EQ(pooled.line.size(), std::size_t{59});
+    CHECK(valid_mate_line(pos59, pos59.side_to_move(), pooled.line));
+}
+
+// 優先度 3: 並列 df-pn の即時キャンセル応答と、同時競合時の単スレッドフォールバック安全性
+TEST_CASE(dfpn_parallel_cancel_and_contention) {
+    TsumeParallelDfpnSearch parallel(4);
+    const Position hard = load(kMate31Hard);
+
+    // 1) 難問実行中の stop へ即座に応答して Cancelled を返すこと
+    std::atomic_bool stop{false};
+    const auto start = std::chrono::steady_clock::now();
+    std::thread canceller([&stop]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stop.store(true, std::memory_order_relaxed);
+    });
+    const Dfpn::Result cancelled =
+        parallel.solve(hard, hard.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, stop);
+    canceller.join();
+    CHECK_EQ(cancelled.status, Status::Cancelled);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+
+    // 2) also_stop へも即座に応答して Cancelled を返すこと
+    std::atomic_bool no_stop{false};
+    std::atomic_bool also_stop{false};
+    const auto start2 = std::chrono::steady_clock::now();
+    std::thread canceller2([&also_stop]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        also_stop.store(true, std::memory_order_relaxed);
+    });
+    const Dfpn::Result cancelled2 =
+        parallel.solve(hard, hard.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, no_stop, &also_stop);
+    canceller2.join();
+    CHECK_EQ(cancelled2.status, Status::Cancelled);
+    CHECK(std::chrono::steady_clock::now() - start2 < std::chrono::seconds(2));
+
+    // 3) 2 スレッドから同時呼び出ししてもデッドロックせず両方正答を返すこと
+    const Position pos_a = load(kMate31Interposing.sfen);
+    const Position pos_b = load(kLongProblems[0].sfen);
+    Dfpn::Result res_a;
+    Dfpn::Result res_b;
+    std::thread t_a([&]() {
+        res_a = parallel.solve(pos_a, pos_a.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, no_stop);
+    });
+    std::thread t_b([&]() {
+        res_b = parallel.solve(pos_b, pos_b.side_to_move(), Dfpn::kNoPlyLimit, kAmpleMs, no_stop);
+    });
+    t_a.join();
+    t_b.join();
+    CHECK(res_a.status == Status::Mate && res_a.exact && res_a.plies == 31);
+    CHECK(res_b.status == Status::Mate && res_b.exact && res_b.plies == 33);
 }
 
 }  // namespace

@@ -55,24 +55,28 @@ void EstimateTable::prepare(std::size_t initial_buckets) {
         const std::size_t size = floor_power_of_two(initial_buckets, kMinSlots);
         buckets_.assign(size, Bucket{});
         generation_ = 1;
+        prev_gen_ = 0;
         used_ = 0;
         evict_cursor_ = 0;
         return;
     }
-    clear();
+    clear(false);
 }
 
-void EstimateTable::clear() {
+void EstimateTable::clear(bool keep_prev_valid) {
     if (buckets_.empty()) {
         prepare();
         return;
     }
+    const std::uint32_t old_gen = generation_;
     used_ = 0;
     if (generation_ == std::numeric_limits<std::uint32_t>::max()) {
         for (Bucket& bucket : buckets_) bucket.gens.fill(0);
         generation_ = 1;
+        prev_gen_ = 0;
     } else {
         ++generation_;
+        prev_gen_ = keep_prev_valid ? old_gen : 0;
     }
 }
 
@@ -85,12 +89,28 @@ const Numbers* EstimateTable::find(std::uint64_t key) const {
     return nullptr;
 }
 
+const Numbers* EstimateTable::find_or_prev(std::uint64_t key, bool& is_prev) const {
+    is_prev = false;
+    if (buckets_.empty() || (used_ == 0 && prev_gen_ == 0)) return nullptr;
+    const Bucket& bucket = buckets_[static_cast<std::size_t>(key) & (buckets_.size() - 1)];
+    const Numbers* prev_hit = nullptr;
+    for (std::size_t w = 0; w < kWays; ++w) {
+        if (bucket.keys[w] == key) {
+            if (bucket.gens[w] == generation_) return &bucket.values[w];
+            if (prev_gen_ != 0 && bucket.gens[w] == prev_gen_) prev_hit = &bucket.values[w];
+        }
+    }
+    if (prev_hit) is_prev = true;
+    return prev_hit;
+}
+
 void EstimateTable::grow() {
     std::vector<Bucket> old = std::move(buckets_);
     buckets_.assign(old.size() * 2, Bucket{});
     const std::size_t mask = buckets_.size() - 1;
     const std::uint32_t gen = generation_;
     used_ = 0;
+    prev_gen_ = 0;
     for (const Bucket& src : old) {
         for (std::size_t w = 0; w < kWays; ++w) {
             if (src.gens[w] != gen) continue;
@@ -241,6 +261,7 @@ ProofTable::ProofTable(std::size_t verdict_slots, std::size_t initial_slots,
 
 void ProofTable::set_verdict_slots(std::size_t verdict_slots) {
     verdict_slots_ = floor_power_of_two(verdict_slots, kMinSlots);
+    initialized_ = false;
 }
 
 void ProofTable::set_initial_sizes(std::size_t initial_slots, std::size_t initial_estimate_buckets,
@@ -248,23 +269,30 @@ void ProofTable::set_initial_sizes(std::size_t initial_slots, std::size_t initia
     initial_slots_ = floor_power_of_two(initial_slots, kMinSlots);
     initial_estimate_buckets_ = floor_power_of_two(initial_estimate_buckets, kMinSlots);
     initial_path_disproof_slots_ = floor_power_of_two(initial_path_disproof_slots, kMinSlots);
+    initialized_ = false;
 }
 
-void ProofTable::begin_search() {
+void ProofTable::begin_search(bool keep_conclusions) {
     const std::size_t init_verdicts = std::min(initial_slots_, verdict_slots_);
-    verdicts_.reset(init_verdicts);
-    discarded_verdicts_ = 0;
-    proof_heads_.reset(std::min(initial_slots_, kMaxProofSlots));
-    proofs_.clear();
-    refutation_heads_.reset(init_verdicts);
-    refutations_.clear();
-    refutation_meta_.clear();
+    if (!initialized_ || !keep_conclusions) {
+        verdicts_.reset(init_verdicts);
+        discarded_verdicts_ = 0;
+        proof_heads_.reset(std::min(initial_slots_, kMaxProofSlots));
+        proofs_.clear();
+        refutation_heads_.reset(init_verdicts);
+        refutations_.clear();
+        refutation_meta_.clear();
+        initialized_ = true;
+    } else {
+        // 仮定詰み（assumed_mate）は手数不定のため毎回消去し、確定済みの Proof / Refutation のみ継承する
+        verdicts_.reset(init_verdicts);
+    }
     estimates_.prepare(initial_estimate_buckets_);
     path_disproofs_.prepare(initial_path_disproof_slots_);
 }
 
-void ProofTable::begin_run() {
-    estimates_.clear();
+void ProofTable::begin_run(bool keep_prev_estimates_valid) {
+    estimates_.clear(keep_prev_estimates_valid);
     on_path_.clear();
     path_disproofs_.clear();
 }
@@ -290,7 +318,8 @@ const Proof* ProofTable::find_proof(const Site& site, int remaining) const {
     return best;
 }
 
-bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length) {
+bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length, bool* stored_new) {
+    if (stored_new) *stored_new = false;
     std::uint32_t* head = proof_heads_.obtain(site.board, kMaxProofSlots);
     if (!head) return false;
     const auto value = static_cast<std::uint16_t>(length);
@@ -302,6 +331,7 @@ bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length) {
         if (proof.hand.covers(proof_hand) && value <= proof.length) {
             proof.hand = proof_hand;
             proof.length = value;
+            if (stored_new) *stored_new = true;
             return true;
         }
         index = proof.next;
@@ -309,6 +339,7 @@ bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length) {
     if (proofs_.size() >= kMaxProofs) return false;
     proofs_.push_back(Proof{proof_hand, value, *head});
     *head = static_cast<std::uint32_t>(proofs_.size());
+    if (stored_new) *stored_new = true;
     return true;
 }
 
@@ -382,7 +413,8 @@ void ProofTable::prune_refutations() {
 }
 
 bool ProofTable::store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
-                                  std::uint64_t work) {
+                                  std::uint64_t work, bool* stored_new) {
+    if (stored_new) *stored_new = false;
     const std::uint16_t valid =
         limited ? static_cast<std::uint16_t>(std::clamp(remaining, 0, static_cast<int>(kRefutedAlways) - 1))
                 : kRefutedAlways;
@@ -405,6 +437,7 @@ bool ProofTable::store_refutation(const Site& site, Hand disproof_hand, bool lim
             entry.hand = disproof_hand;
             entry.valid_up_to = valid;
             meta.work = std::max(meta.work, work_sat);
+            if (stored_new) *stored_new = true;
             return true;
         }
         index = entry.next;
@@ -418,6 +451,7 @@ bool ProofTable::store_refutation(const Site& site, Hand disproof_hand, bool lim
     refutations_.push_back(Refutation{disproof_hand, valid, *head});
     refutation_meta_.push_back(RefutationMeta{site.board, work_sat});
     *head = static_cast<std::uint32_t>(refutations_.size());
+    if (stored_new) *stored_new = true;
     return true;
 }
 
@@ -446,6 +480,10 @@ bool ProofTable::store_assumed_mate(std::uint64_t key, std::uint64_t work) {
 
 const Numbers* ProofTable::find_estimate(std::uint64_t key, int depth) const {
     return estimates_.find(estimate_key(key, depth));
+}
+
+const Numbers* ProofTable::find_estimate_or_prev(std::uint64_t key, int depth, bool& is_prev) const {
+    return estimates_.find_or_prev(estimate_key(key, depth), is_prev);
 }
 
 void ProofTable::store_estimate(std::uint64_t key, int depth, Numbers numbers) {

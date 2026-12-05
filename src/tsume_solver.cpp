@@ -10,6 +10,7 @@
 
 #include "tsume.h"
 #include "tsume_dfpn.h"
+#include "tsume_parallel_dfpn.h"
 
 #include <algorithm>
 #include <chrono>
@@ -95,12 +96,24 @@ Outcome solve_iteratively(const Position& position, Color attacker, bool timed, 
 
 // 証明数探索で解く（手数は限らない）。最短の手数を確かめ、手順をたどれた詰みだけを結論にする
 Outcome solve_by_proof_numbers(const Position& position, Color attacker, int time_limit_ms,
-                               const std::atomic_bool& stop, const std::atomic_bool& also_stop, bool use_learned_order) {
+                               const std::atomic_bool& stop, const std::atomic_bool& also_stop,
+                               int dfpn_threads, bool use_learned_order,
+                               TsumeParallelDfpnSearch* dfpn_pool) {
     Outcome outcome;
-    TsumeDfpnSearch solver;
-    solver.set_use_learned_order(use_learned_order);
-    TsumeDfpnSearch::Result result = solver.solve_line(position, attacker, TsumeDfpnSearch::kNoPlyLimit,
-                                                       time_limit_ms, stop, &also_stop);
+    TsumeDfpnSearch::Result result;
+    if (dfpn_pool != nullptr) {
+        result = dfpn_pool->solve_line(position, attacker, TsumeDfpnSearch::kNoPlyLimit,
+                                       time_limit_ms, stop, &also_stop, use_learned_order);
+    } else if (dfpn_threads > 1) {
+        TsumeParallelDfpnSearch parallel(dfpn_threads);
+        result = parallel.solve_line(position, attacker, TsumeDfpnSearch::kNoPlyLimit,
+                                     time_limit_ms, stop, &also_stop, use_learned_order);
+    } else {
+        TsumeDfpnSearch solver;
+        solver.set_use_learned_order(use_learned_order);
+        result = solver.solve_line(position, attacker, TsumeDfpnSearch::kNoPlyLimit,
+                                   time_limit_ms, stop, &also_stop);
+    }
     if (result.status == TsumeDfpnSearch::Status::NoMate) {
         outcome.concluded = true;
         outcome.status = TsumeSolution::Status::NoMate;
@@ -115,13 +128,21 @@ Outcome solve_by_proof_numbers(const Position& position, Color attacker, int tim
 
 }  // namespace
 
+int tsume_dfpn_thread_count(int threads) {
+    return std::clamp(threads, 1, TsumeParallelDfpnSearch::kMaxThreads);
+}
+
 TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std::atomic_bool& stop,
-                          int threads, int grace_ms, bool use_learned_order) {
+                          int threads, int grace_ms, bool use_learned_order,
+                          TsumeParallelDfpnSearch* dfpn_pool) {
     const Clock::time_point start = Clock::now();
     const bool timed = time_limit_ms > 0;
     const Clock::time_point deadline =
         timed ? start + std::chrono::milliseconds(time_limit_ms) : Clock::time_point::max();
     const Color attacker = position.side_to_move();
+    const int dfpn_threads =
+        dfpn_pool != nullptr ? dfpn_pool->thread_count() : tsume_dfpn_thread_count(threads);
+    const int iter_threads = std::max(1, threads - dfpn_threads);
 
     std::atomic_bool stop_iterative{false};  // 証明数探索の結論を使うと決めた
     std::atomic_bool stop_proof{false};      // 反復深化の探索が終わり、証明数探索の結論が要らなくなった
@@ -132,7 +153,8 @@ TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std
     Outcome proof;
     std::thread proof_thread([&]() {
         try {
-            proof = solve_by_proof_numbers(position, attacker, time_limit_ms, stop, stop_proof, use_learned_order);
+            proof = solve_by_proof_numbers(position, attacker, time_limit_ms, stop, stop_proof,
+                                           dfpn_threads, use_learned_order, dfpn_pool);
         } catch (...) {
             // 表を確保できないときなど。結論なしにして、反復深化の探索に任せる
             proof = Outcome{};
@@ -174,7 +196,7 @@ TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std
         {
             Notifier notifier{mutex, iterative_finished_cv, iterative_finished};
             iterative = solve_iteratively(position, attacker, timed, deadline, stop, stop_iterative,
-                                          std::max(1, threads - 1), reached_limit);
+                                          iter_threads, reached_limit);
         }
         // 反復深化の探索が結論を出せなかったら、証明数探索の結論（か、時間切れ・停止）を待つ
         if (!iterative.concluded) {
