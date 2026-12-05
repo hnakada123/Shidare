@@ -20,12 +20,13 @@ public:
 
     const Evaluator& evaluator() const { return evaluator_; }
     bool uses_nnue() const { return nnue_.active(); }
+    bool has_rg_head() const { return nnue_.has_rg_head(); }
     const SearchParams& params() const { return uses_nnue() ? kNnueSearchParams : kHceSearchParams; }
 
     // 差分更新を使わない局面単独の評価（手番側から見た値）。確定スコアの値域には入れない。
     int evaluate_position(const Position& position) const;
     // 探索木の ply にある局面の評価。push_move などで ply まで進めてあること。
-    int evaluate(const Position& position, int ply);
+    int evaluate(const Position& position, int ply, int* out_rg_beta = nullptr);
 
     void refresh(const Position& position, int ply);
     void enter_root_child(const Position& root, const Position& child, const Move& move, int captured);

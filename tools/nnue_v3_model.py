@@ -68,6 +68,8 @@ class ShidareNnueV3(nn.Module):
         use_kzone: bool = True,
         l2: int = nnue_v3.L2,
         activation: str = "pairwise",
+        rg_head: bool = False,
+        pinn_head: bool = False,
     ):
         super().__init__()
         if not (nnue_v3.L1_MIN <= l1_half <= nnue_v3.L1_MAX and l1_half % nnue_v3.L1_STEP == 0):
@@ -79,6 +81,8 @@ class ShidareNnueV3(nn.Module):
         self.l1_half = l1_half
         self.l2 = l2
         self.activation = activation
+        self.rg_head = rg_head
+        self.pinn_head = pinn_head
         self.fc1_in = nnue_v3.fc1_inputs(l1_half, activation)
         self.use_factorizer = use_factorizer
         self.use_kzone = use_kzone and use_factorizer
@@ -121,6 +125,18 @@ class ShidareNnueV3(nn.Module):
         self.fc2_b_delta = nn.Parameter(torch.zeros(BUCKETS, L3))
         self.fc3_w_delta = nn.Parameter(torch.zeros(BUCKETS, L3))
         self.fc3_b_delta = nn.Parameter(torch.zeros(BUCKETS))
+        if self.rg_head:
+            self.rg_w_shared = nn.Parameter(torch.zeros(L3))
+            self.rg_b_shared = nn.Parameter(torch.zeros(1))
+            self.rg_w_delta = nn.Parameter(torch.zeros(BUCKETS, L3))
+            self.rg_b_delta = nn.Parameter(torch.zeros(BUCKETS))
+        else:
+            self.rg_w_shared = self.rg_b_shared = self.rg_w_delta = self.rg_b_delta = None
+        if self.pinn_head:
+            # 浸透理論（有効コンダクタンス）PINN 補助ヘッド: 学習時のみ使用し、推論時は切り離す（コスト0）。
+            self.pinn_linear = nn.Linear(L3, 2)
+        else:
+            self.pinn_linear = None
 
         self._init_weights()
 
@@ -133,12 +149,20 @@ class ShidareNnueV3(nn.Module):
         return params
 
     def shared_mlp_parameters(self) -> list:
-        return [self.fc1_w_shared, self.fc1_b_shared, self.fc2_w_shared, self.fc2_b_shared,
-                self.fc3_w_shared, self.fc3_b_shared]
+        params = [self.fc1_w_shared, self.fc1_b_shared, self.fc2_w_shared, self.fc2_b_shared,
+                  self.fc3_w_shared, self.fc3_b_shared]
+        if self.rg_head:
+            params += [self.rg_w_shared, self.rg_b_shared]
+        if self.pinn_head:
+            params += list(self.pinn_linear.parameters())
+        return params
 
     def delta_mlp_parameters(self) -> list:
-        return [self.fc1_w_delta, self.fc1_b_delta, self.fc2_w_delta, self.fc2_b_delta,
-                self.fc3_w_delta, self.fc3_b_delta]
+        params = [self.fc1_w_delta, self.fc1_b_delta, self.fc2_w_delta, self.fc2_b_delta,
+                  self.fc3_w_delta, self.fc3_b_delta]
+        if self.rg_head:
+            params += [self.rg_w_delta, self.rg_b_delta]
+        return params
 
     def _init_weights(self):
         with torch.no_grad():
@@ -216,6 +240,9 @@ class ShidareNnueV3(nn.Module):
             self.fc2_w_delta.clamp_(-FC_WEIGHT_MAX * 0.25, FC_WEIGHT_MAX * 0.25)
             self.fc3_w_shared.clamp_(-FC3_WEIGHT_MAX * 0.75, FC3_WEIGHT_MAX * 0.75)
             self.fc3_w_delta.clamp_(-FC3_WEIGHT_MAX * 0.25, FC3_WEIGHT_MAX * 0.25)
+            if self.rg_head:
+                self.rg_w_shared.clamp_(-FC3_WEIGHT_MAX * 0.75, FC3_WEIGHT_MAX * 0.75)
+                self.rg_w_delta.clamp_(-FC3_WEIGHT_MAX * 0.25, FC3_WEIGHT_MAX * 0.25)
 
     def _lookup_perspective(
         self, idx: torch.Tensor, off: torch.Tensor, use_spec: bool, use_bucket_deltas: bool
@@ -250,7 +277,8 @@ class ShidareNnueV3(nn.Module):
         buckets: torch.Tensor,
         use_spec: bool = True,
         use_bucket_deltas: bool = True,
-    ) -> torch.Tensor:
+        return_aux: bool = False,
+    ):
         bsz = buckets.shape[0]
         half = self.l1_half // 2
 
@@ -287,7 +315,17 @@ class ShidareNnueV3(nn.Module):
 
         nn_out = (h2 * fc3_w[buckets]).sum(dim=1) + fc3_b[buckets]
         psqt_out = (stm_psqt - nstm_psqt)[row_idx, buckets]
-        return psqt_out + nn_out
+        main_out = psqt_out + nn_out
+        if not return_aux:
+            return main_out
+        aux = {}
+        if self.rg_head:
+            rg_w = self.rg_w_shared.unsqueeze(0) + self.rg_w_delta
+            rg_b = self.rg_b_shared + self.rg_b_delta
+            aux["rg_beta"] = (h2 * rg_w[buckets]).sum(dim=1) + rg_b[buckets]
+        if self.pinn_head:
+            aux["pinn"] = self.pinn_linear(h2)
+        return main_out, aux
 
     def folded_weights(self, use_spec: bool = True, use_bucket_deltas: bool = True) -> dict:
         """Fold the virtual factorizers and shared heads into float64 SHIDNN01 weights (nnue_v3.quantize)."""
@@ -315,8 +353,13 @@ class ShidareNnueV3(nn.Module):
                     wkz[KZONE_FEATURES] = 0.0
                     folded += wkz[self.kzone_map.cpu().numpy()]
             heads = [array(t) for t in self.effective_heads(use_bucket_deltas)]
+            extra = {}
+            if self.rg_head:
+                rg_w = (self.rg_w_shared.unsqueeze(0) + self.rg_w_delta) if use_bucket_deltas else self.rg_w_shared.unsqueeze(0).expand(BUCKETS, -1)
+                rg_b = (self.rg_b_shared + self.rg_b_delta) if use_bucket_deltas else self.rg_b_shared.expand(BUCKETS)
+                extra = dict(rg_w=array(rg_w), rg_b=array(rg_b))
         return dict(ft_bias=array(self.ft_bias), ft_weights=folded[:, :l1], psqt=folded[:, l1:],
-                    **dict(zip(('fc1_w', 'fc1_b', 'fc2_w', 'fc2_b', 'fc3_w', 'fc3_b'), heads)))
+                    **dict(zip(('fc1_w', 'fc1_b', 'fc2_w', 'fc2_b', 'fc3_w', 'fc3_b'), heads)), **extra)
 
 
 def export(model: ShidareNnueV3, output_path, use_spec: bool = True, use_bucket_deltas: bool = True) -> dict:

@@ -1,6 +1,7 @@
 // 探索窓の境界値、再探索、初手制限による置換表への影響を検証する。
 #include "search.h"
 #include "evaluation.h"
+#include "percolation.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -441,5 +442,52 @@ TEST_CASE(search_qsearch_drop_mate_in_one) {
         const auto res = s.find_best_move(drop_mate, opts, stop_flag, [](const SearchInfo&) {});
         CHECK(res.has_best_move && drop_mate.move_to_usi(res.best_move) == "8i8h");
         CHECK_EQ(Search::mate_distance(res.score_cp), -2);
+    }
+}
+
+TEST_CASE(search_science_options_and_percolation) {
+    // 浸透理論: 鉄壁の初期局面より敵駒が肉薄した危険局面の方が有効コンダクタンス・浸透圧ともに大きい。
+    Position safe;
+    Position danger;
+    CHECK(danger.set_sfen("4k4/9/9/9/9/9/4g4/4r4/4K4 b G2S 1"));
+    const float g_safe = percolation::compute_effective_conductance(safe, Color::Black);
+    const float g_danger = percolation::compute_effective_conductance(danger, Color::Black);
+    CHECK(g_danger > g_safe);
+    CHECK(percolation::king_percolation_pressure(danger, Color::Black) >
+          percolation::king_percolation_pressure(safe, Color::Black));
+
+    // 各科学探索オプションが単一スレッドで決定的に完走し、4T レプリカ交換も合法手を返す。
+    Position root;
+    CHECK(root.apply_usi_move("7g7f"));
+    CHECK(root.apply_usi_move("3c3d"));
+    for (int mode = 0; mode < 4; ++mode) {
+        Search s1;
+        Search s2;
+        s1.set_private_hash_mb(2);
+        s2.set_private_hash_mb(2);
+        SearchOptions opts;
+        opts.node_limit = 4000;
+        opts.use_precision_correction = (mode == 0);
+        opts.use_eligibility_history = (mode == 1);
+        opts.use_free_energy_root = (mode == 2);
+        opts.use_percolation_pruning = (mode == 3);
+        std::atomic_bool stop{false};
+        const auto r1 = s1.find_best_move(root, opts, stop, [](const SearchInfo&) {});
+        const auto r2 = s2.find_best_move(root, opts, stop, [](const SearchInfo&) {});
+        CHECK(r1.has_best_move && r2.has_best_move);
+        CHECK_EQ(root.move_to_usi(r1.best_move), root.move_to_usi(r2.best_move));
+        CHECK_EQ(r1.score_cp, r2.score_cp);
+    }
+    {
+        Search smp;
+        smp.set_private_hash_mb(2);
+        SearchOptions opts;
+        opts.threads = 4;
+        opts.node_limit = 8000;
+        opts.use_replica_tempering = true;
+        std::atomic_bool stop{false};
+        const auto r = smp.find_best_move(root, opts, stop, [](const SearchInfo&) {});
+        CHECK(r.has_best_move);
+        CHECK(root.is_legal_move(r.best_move));
     }
 }

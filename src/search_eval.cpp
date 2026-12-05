@@ -35,8 +35,9 @@ int SearchEvaluator::evaluate_position(const Position& position) const {
     return clamp_static(evaluator_.evaluate(position));
 }
 
-int SearchEvaluator::evaluate(const Position& position, int ply) {
-    if (nnue_.active()) return clamp_static(nnue_.evaluate(position, ply));
+int SearchEvaluator::evaluate(const Position& position, int ply, int* out_rg_beta) {
+    if (out_rg_beta) *out_rg_beta = 0;
+    if (nnue_.active()) return clamp_static(nnue_.evaluate(position, ply, out_rg_beta));
     const std::uint64_t key = position.position_key();
     auto& entry = cache_[key & (kCacheSize - 1)];
     if (entry.generation == cache_generation_ && entry.key == key) return entry.score;

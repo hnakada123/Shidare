@@ -5,9 +5,11 @@
 
 #include "evaluation.h"
 #include "nnue.h"
+#include "percolation.h"
 #include "position.h"
 #include "sdata_encode.h"
 #include "search.h"
+#include "search_params.h"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +47,9 @@ namespace {
 struct DatagenConfig {
     std::string output_path;
     std::string eval_file;
+    std::string opponent_eval_file;
+    std::string rg_sidecar_path;
+    std::string pinn_sidecar_path;
     std::string opening_sfens_path;
     std::string convert_jsonl_path;
     std::string usi_teacher_path;
@@ -72,6 +77,10 @@ struct DatagenConfig {
     std::optional<double> endgame_record_prob;
     int max_qsearch_gap = 0;
     bool endgame_mate_probe = false;
+    // 科学理論 datagen オプション（既定はすべて無効で既存動作と完全一致）
+    double free_energy_temp = 0.0;     // #5: >0 なら MultiPV=4 から自由エネルギー F=U+λT ln Σ exp((v-vmax)/T)
+    int immune_clone_gap = 0;          // #6: >0 なら |score - static_eval| >= gap の抗原局面でクローン超変異
+    int immune_clones = 2;             // #6: 1抗原あたりのクローン分岐数
     std::uint64_t seed = 20260101ULL;
 };
 
@@ -115,6 +124,18 @@ const std::vector<OptionSpec>& option_table() {
          set_value(&DatagenConfig::hash_mb,
                    [](const std::string& t) { return std::max<std::size_t>(1, std::stoull(t)); })},
         {"--eval-file", "PATH", "NNUE file for native mode; HCE if omitted", set_string(&DatagenConfig::eval_file)},
+        {"--opponent-eval-file", "PATH", "Second NNUE for cross-species coevolution self-play (native mode)",
+         set_string(&DatagenConfig::opponent_eval_file)},
+        {"--rg-sidecar", "PATH", "Write int16 shallow/static eval sidecar aligned with .sdata (for RG beta head)",
+         set_string(&DatagenConfig::rg_sidecar_path)},
+        {"--pinn-sidecar", "PATH", "Write float[2] king percolation conductance sidecar aligned with .sdata",
+         set_string(&DatagenConfig::pinn_sidecar_path)},
+        {"--free-energy-temp", "T", "Helmholtz free-energy teacher temperature in cp via MultiPV=4 (0 disables)",
+         set_value(&DatagenConfig::free_energy_temp, [](const std::string& t) { return std::max(0.0, std::stod(t)); })},
+        {"--immune-clone-gap", "CP", "Trigger clonal somatic-hypermutation branches when |score-static|>=CP (0 disables)",
+         set_int_at_least(&DatagenConfig::immune_clone_gap, 0)},
+        {"--immune-clones", "K", "Clonal mutation branches per detected antigen position (default 2)",
+         set_int_at_least(&DatagenConfig::immune_clones, 1)},
         {"--usi-teacher", "PATH", "External USI engine as teacher (POSIX only)",
          set_string(&DatagenConfig::usi_teacher_path)},
         {"--usi-option", "NAME=VALUE", "Extra USI option for --usi-teacher (repeatable)",
@@ -224,8 +245,9 @@ int parse_args(int argc, char** argv, DatagenConfig& cfg) {
         }
     }
     if (cfg.output_path.empty()) return 2;
-    if ((cfg.max_qsearch_gap > 0 || cfg.endgame_mate_probe) && !cfg.usi_teacher_path.empty()) {
-        std::cerr << "--max-qsearch-gap and --endgame-mate-probe require the native teacher\n";
+    if ((cfg.max_qsearch_gap > 0 || cfg.endgame_mate_probe || !cfg.opponent_eval_file.empty() ||
+         cfg.free_energy_temp > 0.0 || cfg.immune_clone_gap > 0) && !cfg.usi_teacher_path.empty()) {
+        std::cerr << "Native-only options cannot be combined with --usi-teacher\n";
         return 2;
     }
     cfg.max_random_plies = std::max(cfg.max_random_plies, cfg.min_random_plies);
@@ -240,6 +262,8 @@ struct TeacherResult {
     bool has_move = false;
     shogi::Move move;
     int score_cp = 0;          // 手番側から見た値
+    int label_score_cp = 0;    // 記録用スコア（自由エネルギー有効時は F = U + λTS、通常は score_cp と同じ）
+    bool has_label_score = false;
     bool exact = false;        // 局面の評価としての値
     bool decisive = false;     // 詰み・宣言勝ちなど勝敗が決まった値
     shogi::TerminalStatus terminal;
@@ -272,12 +296,13 @@ std::optional<int> parse_score_cp(const char* text) {
 class NativeTeacher final : public Teacher {
 public:
     NativeTeacher(const shogi::Evaluator& evaluator, const DatagenConfig& cfg)
-        : search_(evaluator), verify_scores_(cfg.max_qsearch_gap > 0) {
+        : search_(evaluator), verify_scores_(cfg.max_qsearch_gap > 0), fe_temp_(cfg.free_energy_temp) {
         search_.set_private_hash_mb(cfg.hash_mb);
         play_.threads = 1;
         play_.node_limit = cfg.nodes;
         play_.max_depth = cfg.max_depth;
         play_.use_endgame_mate_probe = cfg.endgame_mate_probe;
+        if (fe_temp_ > 0.0) play_.multi_pv = 4;
         quick_.threads = 1;
         quick_.node_limit = std::min<std::uint64_t>(cfg.nodes, 1500);
         quick_.max_depth = 5;
@@ -287,22 +312,59 @@ public:
 
     TeacherResult analyze(const shogi::Position& position, const std::string&, bool quick) override {
         stop_.store(false, std::memory_order_relaxed);
+        std::array<int, 4> mpv_scores{};
+        int mpv_depth = -1;
+        int mpv_count = 0;
+        const bool collect_fe = (!quick && fe_temp_ > 0.0);
         const auto found = search_.find_best_move(position, quick ? quick_ : play_, stop_,
-                                                  [](const shogi::SearchInfo&) {});
+                                                  [&](const shogi::SearchInfo& info) {
+            if (!collect_fe || !info.has_score || info.multipv < 1 || info.multipv > 4) return;
+            if (info.depth > mpv_depth) {
+                mpv_depth = info.depth;
+                mpv_count = 0;
+            }
+            if (info.depth == mpv_depth) {
+                mpv_scores[static_cast<std::size_t>(info.multipv - 1)] = info.score_cp;
+                mpv_count = std::max(mpv_count, info.multipv);
+            }
+        });
         TeacherResult result;
         result.has_move = found.has_best_move;
         result.move = found.best_move;
         result.score_cp = found.score_cp;
+        result.label_score_cp = found.score_cp;
         result.decisive = shogi::Search::is_decisive_score(found.score_cp);
         // 予算切れで最初の深さも完了しなかった場合の仮の値は静止探索との比較に使えない。
         result.exact = result.has_move && !result.decisive && (!verify_scores_ || found.completed_depth > 0);
         result.terminal = found.terminal;
+        if (collect_fe && result.exact && mpv_count >= 2) {
+            int vmax = mpv_scores[0];
+            for (int i = 1; i < mpv_count; ++i) vmax = std::max(vmax, mpv_scores[i]);
+            if (std::abs(vmax) < shogi::kDecisiveThreshold) {
+                double z = 0.0;
+                for (int i = 0; i < mpv_count; ++i) {
+                    if (std::abs(mpv_scores[i]) >= shogi::kDecisiveThreshold) continue;
+                    const double diff = static_cast<double>(mpv_scores[i] - vmax) / fe_temp_;
+                    if (diff > -12.0) z += std::exp(diff);
+                }
+                if (z > 0.0) {
+                    // 統計力学のヘルムホルツ自由エネルギー F = U + λ * T * ln(Z/K):
+                    // 手広い局面（複数候補が僅差）を高く、孤立した1本道（評価ノイズの恐れ）を割り引く。
+                    const double entropy_shift = 0.35 * fe_temp_ * std::log(z / static_cast<double>(mpv_count));
+                    result.label_score_cp = std::clamp(
+                        static_cast<int>(std::lround(static_cast<double>(vmax) + entropy_shift)),
+                        -shogi::kDecisiveThreshold + 1, shogi::kDecisiveThreshold - 1);
+                    result.has_label_score = true;
+                }
+            }
+        }
         return result;
     }
 
 private:
     shogi::Search search_;
     bool verify_scores_;
+    double fe_temp_ = 0.0;
     shogi::SearchOptions play_;
     shogi::SearchOptions quick_;
     std::atomic_bool stop_{false};
@@ -598,10 +660,14 @@ bool write_records(std::FILE* out, const shogi::SdataRecord* records, std::size_
 struct Totals {
     std::mutex out_mutex;
     std::FILE* out = nullptr;
+    std::FILE* rg_out = nullptr;
+    std::FILE* pinn_out = nullptr;
     std::atomic_bool write_failed{false};
     std::atomic<int> teacher_failures{0};
     std::atomic<std::uint64_t> positions{0};
     std::atomic<std::uint64_t> games{0};
+    std::atomic<std::uint64_t> immune_antigens{0};
+    std::atomic<std::uint64_t> immune_clones_recorded{0};
     std::atomic<std::uint64_t> black_wins{0};
     std::atomic<std::uint64_t> draws{0};
     std::atomic<std::uint64_t> white_wins{0};
@@ -613,8 +679,9 @@ struct Totals {
 class GameWorker {
 public:
     GameWorker(const DatagenConfig& cfg, const std::vector<std::string>& openings, Teacher& teacher,
-               Totals& totals, int tid, const shogi::Evaluator& evaluator)
-        : cfg_(cfg), openings_(openings), teacher_(teacher), totals_(totals), tid_(tid),
+               Teacher* opp_teacher, Totals& totals, int tid, const shogi::Evaluator& evaluator)
+        : cfg_(cfg), openings_(openings), teacher_(teacher), opp_teacher_(opp_teacher),
+          evaluator_(evaluator), totals_(totals), tid_(tid),
           rng_(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL)) {
         rules_.max_moves_to_draw = cfg.max_plies;
         rules_.entering_king_rule = shogi::EnteringKingRule::CSARule24;
@@ -625,20 +692,24 @@ public:
             quiet_search_->set_private_hash_mb(1);
         }
         records_.reserve(256);
+        rg_records_.reserve(256);
+        pinn_records_.reserve(256);
     }
 
     void run() {
         while (totals_.positions.load(std::memory_order_relaxed) < cfg_.target_positions &&
-               !totals_.write_failed.load(std::memory_order_relaxed) && !teacher_.failed()) {
+               !totals_.write_failed.load(std::memory_order_relaxed) && !teacher_.failed() &&
+               (!opp_teacher_ || !opp_teacher_->failed())) {
             const std::uint64_t game_id = totals_.next_game_id.fetch_add(1, std::memory_order_relaxed);
             shogi::Position pos;
             pos.set_rules(rules_);
             GameLine line;
             if (!choose_opening(pos, line)) continue;
             teacher_.new_game();
+            if (opp_teacher_) opp_teacher_->new_game();
             const int black_wdl = play(pos, line, game_id);
             // 教師が途中で使えなくなった対局は、勝敗も局面も信用できないので記録しない。
-            if (teacher_.failed()) break;
+            if (teacher_.failed() || (opp_teacher_ && opp_teacher_->failed())) break;
             finish_game(black_wdl);
         }
         if (teacher_.failed()) {
@@ -689,13 +760,20 @@ private:
     // 終局・判定まで指し、先手から見た勝敗を返す。記録する局面は records_ に集める。
     int play(shogi::Position& pos, GameLine& line, std::uint64_t game_id) {
         records_.clear();
+        rg_records_.clear();
+        pinn_records_.clear();
+        antigens_in_game_ = 0;
+        const bool swap_species = (opp_teacher_ != nullptr) && ((game_id & 1ULL) != 0ULL);
         Adjudicator adjudicator(cfg_);
         for (int ply = 0; ply < cfg_.max_plies; ++ply) {
             const auto terminal = pos.terminal_status();
             if (terminal.is_terminal()) return black_wdl_of(terminal, pos.side_to_move());
 
-            const auto result = teacher_.analyze(pos, line.command(), false);
-            if (teacher_.failed()) return 1;  // run() が対局ごと捨てる
+            const bool use_opp = (opp_teacher_ != nullptr) &&
+                                 ((pos.side_to_move() == shogi::Color::White) != swap_species);
+            Teacher& active_teacher = use_opp ? *opp_teacher_ : teacher_;
+            const auto result = active_teacher.analyze(pos, line.command(), false);
+            if (active_teacher.failed()) return 1;  // run() が対局ごと捨てる
             if (!result.has_move) {
                 // 手がなく終局の理由も分からなければ、手番側の負けとする。
                 return result.terminal.is_terminal()
@@ -714,7 +792,7 @@ private:
                     random_move = true;
                 }
             }
-            if (!random_move) record(pos, result, game_id);
+            if (!random_move) record(pos, result, game_id, /*allow_clone=*/true);
 
             if (result.exact || result.decisive) {
                 const int black_score = pos.side_to_move() == shogi::Color::Black ? result.score_cp : -result.score_cp;
@@ -731,18 +809,25 @@ private:
     }
 
     // 王手がかかっていない、静かな手（駒取り・成り・王手以外）が最善の局面だけを記録する。
-    void record(const shogi::Position& pos, const TeacherResult& result, std::uint64_t game_id) {
+    void record(const shogi::Position& pos, const TeacherResult& result, std::uint64_t game_id, bool allow_clone) {
         const shogi::Move& best = result.move;
         const bool tactical = (!best.drop && pos.piece_at(best.to) != 0) || best.promote || pos.gives_check(best);
+        const int label_cp = result.has_label_score ? result.label_score_cp : result.score_cp;
         if (!result.exact || result.decisive || pos.ply_count() < cfg_.min_record_ply ||
-            pos.is_in_check(pos.side_to_move()) || tactical || std::abs(result.score_cp) > cfg_.score_limit) {
+            pos.is_in_check(pos.side_to_move()) || tactical || std::abs(label_cp) > cfg_.score_limit) {
             return;
         }
+        const int static_cp = (totals_.rg_out != nullptr || cfg_.immune_clone_gap > 0)
+            ? evaluator_.evaluate(pos) : 0;
+        const bool is_antigen = allow_clone && cfg_.immune_clone_gap > 0 && antigens_in_game_ < 6 &&
+                                std::abs(result.score_cp - static_cp) >= cfg_.immune_clone_gap;
+
         double probability = cfg_.record_prob;
         if (cfg_.endgame_record_prob && shogi::nnue_features::v3_bucket_of(pos) >= 6) {
             probability = *cfg_.endgame_record_prob;
         }
-        if (probability < 1.0 && uniform_(rng_) >= probability) return;
+        // 適応免疫: 抗原（NNUE盲点）と判定した局面はサンプリング間引きせず確実に捕捉する。
+        if (!is_antigen && probability < 1.0 && uniform_(rng_) >= probability) return;
         if (quiet_search_) {
             shogi::SearchOptions limits;
             limits.node_limit = 512;
@@ -751,8 +836,41 @@ private:
             if (!quiet.complete || std::abs(quiet.score_cp - result.score_cp) > cfg_.max_qsearch_gap) return;
         }
         shogi::SdataRecord rec;
-        if (shogi::encode_sdata(pos, result.score_cp, 1, static_cast<std::uint16_t>(pos.ply_count()), game_id, rec)) {
+        if (shogi::encode_sdata(pos, label_cp, 1, static_cast<std::uint16_t>(pos.ply_count()), game_id, rec)) {
             records_.push_back(rec);
+            if (totals_.rg_out != nullptr) {
+                rg_records_.push_back(static_cast<std::int16_t>(std::clamp(static_cp, -32000, 32000)));
+            }
+            if (totals_.pinn_out != nullptr) {
+                const shogi::Color stm = pos.side_to_move();
+                const float g_atk = shogi::percolation::compute_effective_conductance(pos, shogi::opposite(stm));
+                const float g_def = shogi::percolation::compute_effective_conductance(pos, stm);
+                pinn_records_.push_back({g_atk, g_def});
+            }
+        }
+
+        // 適応免疫クローン増殖・体細胞超変異: 盲点抗原の近傍局面を強制分岐・深掘りして面で潰す。
+        if (is_antigen) {
+            ++antigens_in_game_;
+            totals_.immune_antigens.fetch_add(1, std::memory_order_relaxed);
+            auto legal = pos.generate_search_legal_moves();
+            std::shuffle(legal.begin(), legal.end(), rng_);
+            int spawned = 0;
+            for (const shogi::Move& mut : legal) {
+                if (spawned >= cfg_.immune_clones) break;
+                if (mut == best) continue;
+                shogi::Position child = pos;
+                if (!child.do_move(mut) || child.terminal_status().is_terminal()) continue;
+                if (child.is_in_check(child.side_to_move())) continue;
+                const auto mut_res = teacher_.analyze(child, "", false);
+                if (teacher_.failed()) break;
+                const std::size_t before = records_.size();
+                record(child, mut_res, game_id, /*allow_clone=*/false);
+                if (records_.size() > before) {
+                    totals_.immune_clones_recorded.fetch_add(1, std::memory_order_relaxed);
+                }
+                ++spawned;
+            }
         }
     }
 
@@ -769,9 +887,18 @@ private:
         if (current >= cfg_.target_positions) return;
         const std::uint64_t take = std::min<std::uint64_t>(records_.size(), cfg_.target_positions - current);
         if (totals_.write_failed.load(std::memory_order_relaxed)) return;
-        if (!write_records(totals_.out, records_.data(), static_cast<std::size_t>(take))) {
+        bool ok = write_records(totals_.out, records_.data(), static_cast<std::size_t>(take));
+        if (ok && totals_.rg_out != nullptr) {
+            ok = std::fwrite(rg_records_.data(), sizeof(std::int16_t), static_cast<std::size_t>(take), totals_.rg_out) ==
+                 static_cast<std::size_t>(take);
+        }
+        if (ok && totals_.pinn_out != nullptr) {
+            ok = std::fwrite(pinn_records_.data(), sizeof(std::array<float, 2>), static_cast<std::size_t>(take),
+                             totals_.pinn_out) == static_cast<std::size_t>(take);
+        }
+        if (!ok) {
             totals_.write_failed.store(true, std::memory_order_relaxed);
-            std::cerr << "[datagen] cannot write " << cfg_.output_path << "; stopping\n";
+            std::cerr << "[datagen] cannot write " << cfg_.output_path << " (or sidecar); stopping\n";
             return;
         }
         for (std::size_t i = 0; i < take; ++i) ++totals_.recorded_buckets[records_[i].bucket];
@@ -792,6 +919,8 @@ private:
     const DatagenConfig& cfg_;
     const std::vector<std::string>& openings_;
     Teacher& teacher_;
+    Teacher* opp_teacher_ = nullptr;
+    const shogi::Evaluator& evaluator_;
     std::unique_ptr<shogi::Search> quiet_search_;
     Totals& totals_;
     int tid_;
@@ -799,6 +928,9 @@ private:
     std::uniform_real_distribution<double> uniform_{0.0, 1.0};
     shogi::PositionRules rules_;
     std::vector<shogi::SdataRecord> records_;
+    std::vector<std::int16_t> rg_records_;
+    std::vector<std::array<float, 2>> pinn_records_;
+    int antigens_in_game_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1024,14 +1156,46 @@ int main(int argc, char** argv) {
         std::cerr << "[datagen] native mode using default HCE\n";
     }
 
+    shogi::Evaluator opp_evaluator;
+    bool has_opp_evaluator = false;
+    if (!cfg.opponent_eval_file.empty()) {
+        std::string error;
+        auto model = shogi::NnueModel::load(cfg.opponent_eval_file, error);
+        if (!model) {
+            std::cerr << "Failed to load opponent eval file '" << cfg.opponent_eval_file << "': " << error << "\n";
+            return 1;
+        }
+        opp_evaluator.set_nnue_model(std::move(model));
+        has_opp_evaluator = true;
+        std::cerr << "[datagen] cross-species opponent NNUE: " << cfg.opponent_eval_file << "\n";
+    }
+
     std::vector<std::string> openings;
     if (!load_openings(cfg.opening_sfens_path, openings)) return 1;
 
     OutputFile out = open_output(cfg);
     if (!out) return 1;
+    OutputFile rg_out;
+    if (!cfg.rg_sidecar_path.empty()) {
+        rg_out.reset(std::fopen(cfg.rg_sidecar_path.c_str(), cfg.append ? "ab" : "wb"));
+        if (!rg_out) {
+            std::cerr << "Cannot open RG sidecar: " << cfg.rg_sidecar_path << "\n";
+            return 1;
+        }
+    }
+    OutputFile pinn_out;
+    if (!cfg.pinn_sidecar_path.empty()) {
+        pinn_out.reset(std::fopen(cfg.pinn_sidecar_path.c_str(), cfg.append ? "ab" : "wb"));
+        if (!pinn_out) {
+            std::cerr << "Cannot open PINN sidecar: " << cfg.pinn_sidecar_path << "\n";
+            return 1;
+        }
+    }
 
     Totals totals;
     totals.out = out.get();
+    totals.rg_out = rg_out.get();
+    totals.pinn_out = pinn_out.get();
     totals.next_game_id.store(cfg.seed * 1000003ULL + 1ULL);
     totals.start = std::chrono::steady_clock::now();
 
@@ -1040,17 +1204,24 @@ int main(int argc, char** argv) {
     for (int tid = 0; tid < cfg.threads; ++tid) {
         threads.emplace_back([&, tid] {
             const auto teacher = make_teacher(cfg, evaluator);
-            if (!teacher) {
+            std::unique_ptr<Teacher> opp_teacher = has_opp_evaluator ? make_teacher(cfg, opp_evaluator) : nullptr;
+            if (!teacher || (has_opp_evaluator && !opp_teacher)) {
                 totals.teacher_failures.fetch_add(1, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(totals.out_mutex);
                 std::cerr << "[datagen] worker " << tid << " failed to start USI teacher\n";
                 return;
             }
-            GameWorker(cfg, openings, *teacher, totals, tid, evaluator).run();
+            GameWorker(cfg, openings, *teacher, opp_teacher.get(), totals, tid, evaluator).run();
         });
     }
     for (auto& thread : threads) thread.join();
-    const bool closed = close_output(std::move(out), cfg.output_path);
+    bool closed = close_output(std::move(out), cfg.output_path);
+    if (rg_out) closed = close_output(std::move(rg_out), cfg.rg_sidecar_path) && closed;
+    if (pinn_out) closed = close_output(std::move(pinn_out), cfg.pinn_sidecar_path) && closed;
+    if (cfg.immune_clone_gap > 0) {
+        std::cerr << "[datagen] immune antigens=" << totals.immune_antigens.load()
+                  << " clones_recorded=" << totals.immune_clones_recorded.load() << "\n";
+    }
 
     const double elapsed =
         std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals.start).count());

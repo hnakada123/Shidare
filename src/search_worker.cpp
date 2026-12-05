@@ -2,6 +2,7 @@
 
 #include "search_worker.h"
 #include "cpu_time.h"
+#include "percolation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,6 +82,9 @@ void SearchWorker::start(const StartParams& params) {
     worker_index_ = params.worker_index;
     count_shared_nodes_ = params.count_shared_nodes;
     lazy_helper_ = false;
+    replica_temp_ = {};
+    seen_replica_seq_ = 0;
+    replica_hint_move_ = Move{};
 
     nodes_ = 0;
     pending_nodes_ = 0;
@@ -125,7 +129,9 @@ void SearchWorker::finish() {
 std::uint64_t SearchWorker::base_key_salt(const Evaluator& evaluator, const SearchOptions& options) {
     std::uint64_t salt = mix_search_salt(evaluator.id() + 0x94d049bb133111ebULL);
     const unsigned pruning_variant = (!options.use_reverse_futility) |
-        ((!options.use_null_move) << 1) | ((!options.use_qsearch_pruning) << 2);
+        ((!options.use_null_move) << 1) | ((!options.use_qsearch_pruning) << 2) |
+        (options.use_precision_correction << 3) | (options.use_eligibility_history << 4) |
+        (options.use_rg_pruning << 5) | (options.use_percolation_pruning << 6);
     if (pruning_variant) salt ^= mix_search_salt(0x184ecab739ULL + pruning_variant);
     return salt;
 }
@@ -134,6 +140,104 @@ void SearchWorker::set_count_shared_nodes(bool shared) {
     if (!shared) flush_nodes();
     count_shared_nodes_ = shared;
     pending_nodes_ = 0;
+}
+
+void SearchWorker::configure_replica_temp(std::size_t worker_count) {
+    replica_temp_ = {};
+    if (!options_.use_replica_tempering || worker_count < 2 || worker_index_ == 0) return;
+    if (worker_count == 2) {
+        // 2T: 主ワーカー(Baseline) + 補助ワーカー(穏やかな Warm 障壁緩和)
+        replica_temp_ = {/*lmr_delta=*/-160, /*rfp_scale=*/270, /*lmp_scale=*/288,
+                         /*see_scale=*/288, /*null_red_adj=*/0, /*asp_extra=*/15, /*temp_band=*/1};
+        return;
+    }
+    const std::size_t slot = worker_index_ % 4;
+    if (slot == 1) {
+        // Cold+: わずかにシャープな深掘り担当（TT の深い境界強化）
+        replica_temp_ = {/*lmr_delta=*/96, /*rfp_scale=*/244, /*lmp_scale=*/240,
+                         /*see_scale=*/256, /*null_red_adj=*/0, /*asp_extra=*/0, /*temp_band=*/-1};
+    } else if (slot == 2) {
+        // Baseline 補助: 標準温度で探索速度・深さスケーリングを維持
+        replica_temp_ = {/*lmr_delta=*/0, /*rfp_scale=*/256, /*lmp_scale=*/256,
+                         /*see_scale=*/256, /*null_red_adj=*/0, /*asp_extra=*/10, /*temp_band=*/0};
+    } else {
+        // Warm/Hot (4本中1本だけ): 探索深さを壊さない穏やかな障壁緩和で別谷を探索
+        replica_temp_ = {/*lmr_delta=*/-192, /*rfp_scale=*/274, /*lmp_scale=*/296,
+                         /*see_scale=*/296, /*null_red_adj=*/0, /*asp_extra=*/25, /*temp_band=*/1};
+    }
+}
+
+void SearchWorker::publish_replica_discovery(const Position& root, const Move& move, int score, int depth) {
+    if (!options_.use_replica_tempering || !shared_ || replica_temp_.temp_band <= 0 || !move.is_valid()) return;
+    const int main_score = shared_->main_best_score.load(std::memory_order_relaxed);
+    const int main_depth = shared_->main_completed_depth.load(std::memory_order_relaxed);
+    const std::uint32_t main_bits = shared_->main_best_move_bits.load(std::memory_order_relaxed);
+    const std::uint32_t my_bits = encode_move(move);
+    // 浅い深さの水平線ノイズで主ワーカーを汚染しないよう、主ワーカーと同等以上の深さ（main_depth - 1 以上）を要求する。
+    const bool depth_ok = (depth >= 6 && depth >= main_depth - 1);
+    const bool better_valley = (score >= kMateThreshold) ||
+                               (depth_ok && main_score > -kInfinity && my_bits != main_bits &&
+                                score >= main_score + 25);
+    if (!better_valley) return;
+
+    // 発見した谷の PV 鎖（最大 6 手）を抽出して共有チャネルへ公開する。
+    std::array<Move, 6> pv_moves{};
+    std::array<Color, 6> pv_colors{};
+    int pv_len = 0;
+    Position pos = root;
+    Move cur = move;
+    for (int i = 0; i < 6; ++i) {
+        if (!cur.is_valid() || !pos.is_legal_move(cur)) break;
+        pv_moves[i] = cur;
+        pv_colors[i] = pos.side_to_move();
+        ++pv_len;
+        pos.do_move(cur);
+        TTEntry entry;
+        if (!tt_->probe(tt_key(pos), entry)) break;
+        cur = entry.best_move;
+    }
+
+    auto& disc = shared_->replica_discovery;
+    std::lock_guard<std::mutex> lock(disc.mutex);
+    if (score > disc.score || (score == disc.score && depth > disc.depth)) {
+        disc.root_move = move;
+        disc.score = score;
+        disc.depth = depth;
+        disc.pv_moves = pv_moves;
+        disc.pv_colors = pv_colors;
+        disc.pv_len = pv_len;
+        disc.seq.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void SearchWorker::consume_replica_discovery(const Position& root) {
+    if (!options_.use_replica_tempering || !shared_ || replica_temp_.temp_band > 0) return;
+    auto& disc = shared_->replica_discovery;
+    const std::uint64_t seq = disc.seq.load(std::memory_order_acquire);
+    if (seq == seen_replica_seq_) return;
+
+    Move hint;
+    std::array<Move, 6> pv_moves{};
+    std::array<Color, 6> pv_colors{};
+    int pv_len = 0;
+    {
+        std::lock_guard<std::mutex> lock(disc.mutex);
+        seen_replica_seq_ = disc.seq.load(std::memory_order_relaxed);
+        hint = disc.root_move;
+        pv_moves = disc.pv_moves;
+        pv_colors = disc.pv_colors;
+        pv_len = disc.pv_len;
+    }
+    if (!hint.is_valid()) return;
+    replica_hint_move_ = hint;
+    // レプリカ交換: 同等深さで優位と確認された谷の PV 鎖を低温側の履歴へ穏やかに注入する。
+    const std::uint64_t pkey = root.pawn_key();
+    for (int i = 0; i < pv_len; ++i) {
+        const Move& m = pv_moves[i];
+        if (!m.is_valid()) break;
+        const int bonus = std::max(200, 700 - i * 100);
+        record_history(pv_colors[i], pkey, m, bonus, std::min(i, 3));
+    }
 }
 
 void SearchWorker::set_mate_probe_limits(std::uint64_t node_limit, int time_limit_ms) {
@@ -526,14 +630,28 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
         --depth;
     }
 
+    int rg_beta = 0;
+    const bool use_rg_node = options_.use_rg_pruning && eval_.has_rg_head() && !in_check;
     const int raw_static_eval = in_check
         ? kTtNoEval
-        : ((tt_hit && tt.static_eval != kTtNoEval && !policy_.exact_static_eval && ply > 0)
+        : ((!use_rg_node && tt_hit && tt.static_eval != kTtNoEval && !policy_.exact_static_eval && ply > 0)
                ? tt.static_eval
-               : eval_.evaluate(position, ply));
+               : eval_.evaluate(position, ply, use_rg_node ? &rg_beta : nullptr));
+    const int abs_rg_beta = std::abs(rg_beta);
+    const bool rg_fixed_point = use_rg_node && abs_rg_beta <= 35;
+    const bool rg_strong_flow = use_rg_node && abs_rg_beta >= 110;
+    int max_percolation = -1;
+    if (options_.use_percolation_pruning && !pv_node && !in_check && depth >= 2 && depth <= 8) {
+        const int p_stm = percolation::king_percolation_pressure(position, position.side_to_move());
+        const int p_opp = percolation::king_percolation_pressure(position, opposite(position.side_to_move()));
+        max_percolation = std::max(p_stm, p_opp);
+    }
+    const bool perc_critical = max_percolation >= 8;
+    const bool perc_insulated = (max_percolation >= 0 && max_percolation <= 1);
+    int precision_rfp_scale = 256;
     const int corrected_eval = (in_check || !policy_.apply_eval_correction)
         ? raw_static_eval
-        : std::clamp(raw_static_eval + eval_correction(position, ply),
+        : std::clamp(raw_static_eval + eval_correction(position, ply, &precision_rfp_scale),
                      -kDecisiveThreshold + 1, kDecisiveThreshold - 1);
     static_evals_[ply] = corrected_eval;
     int eval = corrected_eval;
@@ -554,8 +672,24 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
     // Reverse futility pruning at shallow/medium non-PV nodes (calibrated to Shogi's 600-cp scale).
     if (!has_excluded && options_.use_reverse_futility && !pv_node && !in_check && depth <= 8 &&
         std::abs(beta) < kDecisiveThreshold && std::abs(eval) < kDecisiveThreshold) {
-        const int rfp_margin = params.rfp_per_depth * depth + params.rfp_base -
-                               (improving ? params.rfp_improving : 0) + (tt_pv ? params.rfp_tt_pv : 0);
+        int rfp_margin = params.rfp_per_depth * depth + params.rfp_base -
+                         (improving ? params.rfp_improving : 0) + (tt_pv ? params.rfp_tt_pv : 0);
+        if (options_.use_precision_correction && precision_rfp_scale != 256) {
+            rfp_margin = (rfp_margin * precision_rfp_scale) / 256;
+        }
+        if (replica_temp_.rfp_scale != 256) {
+            rfp_margin = (rfp_margin * replica_temp_.rfp_scale) / 256;
+        }
+        if (rg_fixed_point) {
+            rfp_margin = (rfp_margin * 224) / 256;  // RG固定点: スケール不変なので -12.5% 締めて深く潜る
+        } else if (rg_strong_flow) {
+            rfp_margin = (rfp_margin * 300) / 256;  // 強RGフロー: 浅深乖離が大きいので +17% 保護
+        }
+        if (perc_critical) {
+            rfp_margin = (rfp_margin * 296) / 256;  // 浸透臨界（囲い決壊接近）: +15.6% 保護
+        } else if (perc_insulated) {
+            rfp_margin = (rfp_margin * 232) / 256;  // 完全断熱相（安全駒組み）: -9.4% 締めて深く潜る
+        }
         if (eval - rfp_margin >= beta) {
             return (eval + beta) / 2;
         }
@@ -594,8 +728,9 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
         current_quiet_[ply] = false;
         position.make_search_null_move();
         eval_.push_null(ply);
-        const int reduction = kNullMoveBaseReduction + depth / 3 +
-                              std::min(3, (eval - beta) / params.null_reduction_divisor);
+        const int reduction = std::max(1, kNullMoveBaseReduction + depth / 3 +
+                                          std::min(3, (eval - beta) / params.null_reduction_divisor) +
+                                          replica_temp_.null_red_adj - (perc_critical ? 1 : 0));
         int score = -negamax(position, depth - 1 - reduction, ply + 1, -beta, -beta + 1, false, !cut_node);
         position.unmake_search_null_move();
         if (aborted_) return 0;
@@ -703,6 +838,9 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
             if (is_special_quiet) full_lmr_r -= 1024;
             if (move.drop && (move.piece == PieceType::Bishop || move.piece == PieceType::Rook)) full_lmr_r -= 512;
             full_lmr_r -= std::clamp(history >= 0 ? (history / 8) : (history / 4), -2560, 2560);
+            if (replica_temp_.lmr_delta != 0) full_lmr_r += replica_temp_.lmr_delta;
+            if (rg_fixed_point) full_lmr_r += 256;
+            else if (rg_strong_flow) full_lmr_r -= 256;
         }
         const int est_r = std::clamp(full_lmr_r / 1024, 0, std::max(0, depth - 2));
         const int lmr_depth = std::max(0, depth - 1 - est_r);
@@ -723,9 +861,12 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
 
         if (!pv_node && !in_check && best_score > -kDecisiveThreshold && index > 0 && move != tt_move) {
             if (quiet_candidate) {
-                const int lmp_limit = (iteration_depth_ < kFullPruningIteration)
+                int lmp_limit = (iteration_depth_ < kFullPruningIteration)
                     ? ((worsening ? 5 : 8) + depth * depth * (worsening ? 2 : 3))
                     : ((3 + depth * depth) / ((improving || mate_threat) ? 1 : 2));
+                if (replica_temp_.lmp_scale != 256) {
+                    lmp_limit = std::max(2, (lmp_limit * replica_temp_.lmp_scale) / 256);
+                }
                 const bool lmp_prune = quiet_count >= lmp_limit;
                 const bool futility_prune = !mate_threat && options_.use_reverse_futility &&
                     std::abs(alpha) < kDecisiveThreshold &&
@@ -745,9 +886,11 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
                     ++quiet_count;
                     continue;
                 }
+                const int quiet_see_margin =
+                    ((params.quiet_see_base + params.quiet_see_per_depth2 * lmr_depth * lmr_depth) *
+                     replica_temp_.see_scale) / 256;
                 if (lmr_depth <= 7 && !check_gives_check() &&
-                    position.static_exchange_eval(move) <
-                        -(params.quiet_see_base + params.quiet_see_per_depth2 * lmr_depth * lmr_depth)) {
+                    position.static_exchange_eval(move) < -quiet_see_margin) {
                     ++quiet_count;
                     continue;
                 }
@@ -763,7 +906,8 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
                         continue;
                     }
                 }
-                if (depth <= 7 && move_see < -params.capture_see_per_depth * depth && !check_gives_check()) {
+                const int cap_see_margin = (params.capture_see_per_depth * depth * replica_temp_.see_scale) / 256;
+                if (depth <= 7 && move_see < -cap_see_margin && !check_gives_check()) {
                     continue;
                 }
             }
@@ -901,6 +1045,18 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
                 for (const auto& failed : tried_captures)
                     record_capture_history(mover, failed.first, failed.second, -bonus / 2);
             }
+            if (options_.use_eligibility_history) {
+                // 三因子シナプス可塑性（適格度トレース）: 予想外の優位獲得・詰みを導いた 2/4 手前の自分の静かな布石手を遡及強化。
+                const int td_err = (in_check || corrected_eval == kTtNoEval) ? 160 : (best_score - corrected_eval);
+                if (td_err >= 80 || best_score >= kDecisiveThreshold) {
+                    if (ply >= 2 && current_path_[ply - 2].is_valid() && current_quiet_[ply - 2]) {
+                        record_history(mover, pawn_keys_[ply - 2], current_path_[ply - 2], bonus / 3, ply - 2);
+                    }
+                    if (ply >= 4 && td_err >= 160 && current_path_[ply - 4].is_valid() && current_quiet_[ply - 4]) {
+                        record_history(mover, pawn_keys_[ply - 4], current_path_[ply - 4], bonus / 6, ply - 4);
+                    }
+                }
+            }
             break;
         }
         if (quiet) {
@@ -916,6 +1072,12 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
         current_path_[ply - 1].is_valid() && current_quiet_[ply - 1]) {
         const int fail_low_bonus = std::min(1000, depth * depth * 12 + depth * 16);
         record_history(opposite(mover), pawn_keys_[ply - 1], current_path_[ply - 1], fail_low_bonus, ply - 1);
+    }
+    if (!has_excluded && options_.use_eligibility_history && best_score <= original_alpha && depth >= 3 &&
+        ply >= 2 && !in_check && corrected_eval != kTtNoEval && corrected_eval - best_score >= 160 &&
+        current_path_[ply - 2].is_valid() && current_quiet_[ply - 2]) {
+        const int fail_low_pen = std::min(600, depth * depth * 8 + depth * 12);
+        record_history(mover, pawn_keys_[ply - 2], current_path_[ply - 2], -fail_low_pen, ply - 2);
     }
     const bool history_dependent_score = child_saw_repetition &&
         (best_score == 0 || (std::abs(best_score) >= kDecisiveThreshold && std::abs(best_score) < kMateThreshold));
@@ -1601,21 +1763,59 @@ std::size_t SearchWorker::cont_corr_index(int ply) const {
     return ((a * 0x9e3779b9U) ^ (b * 0x85ebca6bU)) & (SearchHistories::kCorrSize - 1);
 }
 
-int SearchWorker::eval_correction(const Position& position, int ply) const {
+int SearchWorker::eval_correction(const Position& position, int ply, int* precision_rfp_scale) const {
     const int stm = static_cast<int>(position.side_to_move());
-    int corr = hist_.pawn_corr[stm][position.pawn_key() & (SearchHistories::kCorrSize - 1)] * 6 +
-               hist_.non_pawn_corr[stm][0][position.non_pawn_key(Color::Black) & (SearchHistories::kCorrSize - 1)] * 5 +
-               hist_.non_pawn_corr[stm][1][position.non_pawn_key(Color::White) & (SearchHistories::kCorrSize - 1)] * 5;
+    const std::size_t p_idx = position.pawn_key() & (SearchHistories::kCorrSize - 1);
+    const std::size_t nb_idx = position.non_pawn_key(Color::Black) & (SearchHistories::kCorrSize - 1);
+    const std::size_t nw_idx = position.non_pawn_key(Color::White) & (SearchHistories::kCorrSize - 1);
     const int bk = position.find_king(Color::Black);
     const int wk = position.find_king(Color::White);
-    if (bk >= 0 && wk >= 0) {
-        corr += hist_.king_corr[stm][static_cast<std::size_t>(bk * kSquareCount + wk)] * 6;
-    }
-    if (ply >= 2 && current_path_[ply - 1].is_valid() && current_path_[ply - 2].is_valid()) {
-        corr += hist_.cont_corr[stm][cont_corr_index(ply)] * 4;
-    }
+    const bool has_kings = bk >= 0 && wk >= 0;
+    const std::size_t k_idx = has_kings ? static_cast<std::size_t>(bk * kSquareCount + wk) : 0;
+    const bool has_cont = ply >= 2 && current_path_[ply - 1].is_valid() && current_path_[ply - 2].is_valid();
+    const std::size_t c_idx = has_cont ? cont_corr_index(ply) : 0;
     const int max_corr = eval_.params().max_eval_correction;
-    return std::clamp(corr / 256, -max_corr, max_corr);
+
+    if (!options_.use_precision_correction) {
+        int corr = hist_.pawn_corr[stm][p_idx] * 6 +
+                   hist_.non_pawn_corr[stm][0][nb_idx] * 5 +
+                   hist_.non_pawn_corr[stm][1][nw_idx] * 5;
+        if (has_kings) corr += hist_.king_corr[stm][k_idx] * 6;
+        if (has_cont) corr += hist_.cont_corr[stm][c_idx] * 4;
+        return std::clamp(corr / 256, -max_corr, max_corr);
+    }
+
+    // 予測符号化（独立 SNR 信頼度ゲーティング）:
+    // 各補正表が独立して「系統バイアス |μ| が残差ノイズ MAD を上回っているか（SNR）」に応じて
+    // ゲインを [0.55, 1.25] の範囲で連続変調する（テーブル間の勝者総取りによる逆選択を防ぐ）。
+    std::int64_t corr_scaled = 0;
+    std::int64_t mad_sum = 0;
+    int count = 0;
+    auto add_gated = [&](std::int16_t mean16, std::uint16_t mad16, int struct_weight) {
+        const std::int64_t abs_mean = std::abs(static_cast<std::int64_t>(mean16));
+        const std::int64_t mad = std::max<std::int64_t>(64 * 16, static_cast<std::int64_t>(mad16));
+        // snr_256 = 256 * |mean| / (|mean| + mad): ノイズ優勢なら ~0、系統バイアス明確なら ~200。
+        const std::int64_t snr_256 = (abs_mean * 256) / (abs_mean + mad);
+        // 未観測・中庸(snr≈64)でほぼ1.0(256)、高ノイズ低SNRで0.60(154)、高SNR系統バイアスで1.25(320)。
+        const std::int64_t gain_256 = std::clamp<std::int64_t>(160 + (snr_256 * 3) / 2, 154, 320);
+        corr_scaled += (static_cast<std::int64_t>(mean16) * struct_weight * gain_256) / 256;
+        mad_sum += mad;
+        ++count;
+    };
+    add_gated(hist_.pawn_corr[stm][p_idx], hist_.pawn_corr_mad[stm][p_idx], 6);
+    add_gated(hist_.non_pawn_corr[stm][0][nb_idx], hist_.non_pawn_corr_mad[stm][0][nb_idx], 5);
+    add_gated(hist_.non_pawn_corr[stm][1][nw_idx], hist_.non_pawn_corr_mad[stm][1][nw_idx], 5);
+    if (has_kings) add_gated(hist_.king_corr[stm][k_idx], hist_.king_corr_mad[stm][k_idx], 6);
+    if (has_cont) add_gated(hist_.cont_corr[stm][c_idx], hist_.cont_corr_mad[stm][c_idx], 4);
+
+    if (precision_rfp_scale != nullptr && count > 0) {
+        // 平均残差 MAD が基準(220*16)より低ければわずかに締め、高ければわずかに緩める（中立中心、穏やかな幅）。
+        const std::int64_t avg_mad = mad_sum / count;
+        constexpr std::int64_t kRefMad = SearchHistories::kInitCorrMad;
+        const int adj = static_cast<int>(((avg_mad - kRefMad) * 24) / kRefMad);
+        *precision_rfp_scale = std::clamp(256 + adj, 240, 276);
+    }
+    return std::clamp(static_cast<int>(corr_scaled / 256), -max_corr, max_corr);
 }
 
 void SearchWorker::update_correction(const Position& position, int ply, int depth, int diff) {
@@ -1625,20 +1825,32 @@ void SearchWorker::update_correction(const Position& position, int ply, int dept
     const int target = clamped_diff * 16;
     const int max_entry = max_diff * 16;
     const int weight = std::min(depth + 1, 16);
-    auto update_entry = [&](std::int16_t& entry) {
+    const bool use_precision = options_.use_precision_correction;
+    const int mad_weight = std::min(depth + 2, 20);
+    auto update_entry = [&](std::int16_t& entry, std::uint16_t& mad) {
+        if (use_precision) {
+            const int surprise = std::min(std::abs(target - static_cast<int>(entry)), 600 * 16);
+            const int next_mad = (static_cast<int>(mad) * (256 - mad_weight) + surprise * mad_weight) / 256;
+            mad = static_cast<std::uint16_t>(std::clamp(next_mad, 48 * 16, 600 * 16));
+        }
         const int next = (entry * (256 - weight) + target * weight) / 256;
         entry = static_cast<std::int16_t>(std::clamp(next, -max_entry, max_entry));
     };
-    update_entry(hist_.pawn_corr[stm][position.pawn_key() & (SearchHistories::kCorrSize - 1)]);
-    update_entry(hist_.non_pawn_corr[stm][0][position.non_pawn_key(Color::Black) & (SearchHistories::kCorrSize - 1)]);
-    update_entry(hist_.non_pawn_corr[stm][1][position.non_pawn_key(Color::White) & (SearchHistories::kCorrSize - 1)]);
+    const std::size_t p_idx = position.pawn_key() & (SearchHistories::kCorrSize - 1);
+    const std::size_t nb_idx = position.non_pawn_key(Color::Black) & (SearchHistories::kCorrSize - 1);
+    const std::size_t nw_idx = position.non_pawn_key(Color::White) & (SearchHistories::kCorrSize - 1);
+    update_entry(hist_.pawn_corr[stm][p_idx], hist_.pawn_corr_mad[stm][p_idx]);
+    update_entry(hist_.non_pawn_corr[stm][0][nb_idx], hist_.non_pawn_corr_mad[stm][0][nb_idx]);
+    update_entry(hist_.non_pawn_corr[stm][1][nw_idx], hist_.non_pawn_corr_mad[stm][1][nw_idx]);
     const int bk = position.find_king(Color::Black);
     const int wk = position.find_king(Color::White);
     if (bk >= 0 && wk >= 0) {
-        update_entry(hist_.king_corr[stm][static_cast<std::size_t>(bk * kSquareCount + wk)]);
+        const std::size_t k_idx = static_cast<std::size_t>(bk * kSquareCount + wk);
+        update_entry(hist_.king_corr[stm][k_idx], hist_.king_corr_mad[stm][k_idx]);
     }
     if (ply >= 2 && current_path_[ply - 1].is_valid() && current_path_[ply - 2].is_valid()) {
-        update_entry(hist_.cont_corr[stm][cont_corr_index(ply)]);
+        const std::size_t c_idx = cont_corr_index(ply);
+        update_entry(hist_.cont_corr[stm][c_idx], hist_.cont_corr_mad[stm][c_idx]);
     }
 }
 
@@ -1697,6 +1909,9 @@ int SearchWorker::history_score(Color color, std::uint64_t pawn_key, const Move&
     const int pt = static_cast<int>(move.piece);
     int total = hist_.history[c][from_bucket(move)][move.to] +
                 hist_.piece_to_history[c][pt][move.to] / 2;
+    if (options_.use_eligibility_history) {
+        total += hist_.long_term_history[c][pt][move.to] / 2;
+    }
     if (!hist_.pawn_history.empty()) {
         const std::size_t pb = static_cast<std::size_t>(pawn_key & (SearchHistories::kPawnHistBuckets - 1));
         total += hist_.pawn_history[((pb * 2 + static_cast<std::size_t>(c)) * 15 +
@@ -1717,6 +1932,7 @@ std::vector<OrderedMove>& SearchWorker::fill_scored_moves(const Position& positi
     const bool in_check = position.side_to_move_in_check();
     const auto& hist_c = hist_.history[c];
     const auto& p2_c = hist_.piece_to_history[c];
+    const auto* lt_c = options_.use_eligibility_history ? &hist_.long_term_history[c] : nullptr;
     const std::int16_t* ph_row = !hist_.pawn_history.empty()
         ? (hist_.pawn_history.data() + ((static_cast<std::size_t>(pkey & (SearchHistories::kPawnHistBuckets - 1)) * 2 +
                                     static_cast<std::size_t>(c)) * 15 * kSquareCount))
@@ -1737,6 +1953,7 @@ std::vector<OrderedMove>& SearchWorker::fill_scored_moves(const Position& positi
         const std::size_t col = static_cast<std::size_t>(pt) * kSquareCount +
                                 static_cast<std::size_t>(move.to);
         int h = hist_c[fb][move.to] + p2_c[pt][move.to] / 2;
+        if (lt_c) h += (*lt_c)[pt][move.to] / 2;
         if (ph_row) h += ph_row[col] / 2;
         if (c1_row) h += c1_row[col];
         if (c2_row) h += c2_row[col];

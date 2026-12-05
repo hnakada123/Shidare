@@ -131,4 +131,37 @@ TEST_CASE(time_manager_allocation) {
         CHECK(!manager.should_stop_after_iteration(iteration));
         CHECK(!manager.hard_limit_reached());
     }
+    // 状態空間フィルタ: 偶奇振動には過剰反応せず、連続した負のドリフトで延長する。
+    {
+        TimeAllocation allocation;
+        allocation.soft_ms = 1000;
+        allocation.hard_ms = 3000;
+        allocation.adaptive = true;
+        SearchOptions options = with_allocation(allocation);
+        options.use_state_space_time = true;
+
+        // 偶奇振動 (+100, +30, +100, +30, +100, +30): 安定とみなして延長しすぎない。
+        TimeManager osc = started(options, 850);
+        const int osc_scores[] = {100, 30, 100, 30, 100, 30};
+        IterationSummary it;
+        it.stable_iterations = 4;
+        for (int d = 1; d <= 6; ++d) {
+            it.depth = d;
+            it.score_cp = osc_scores[d - 1];
+            it.score_drop = d > 1 ? osc_scores[d - 2] - osc_scores[d - 1] : 0;
+            osc.observe_iteration(it);
+        }
+        CHECK(osc.should_stop_after_iteration(it));
+
+        // 連続した負のドリフト (+100 -> +65 -> +30 -> -5 -> -40 -> -75): 1回のdropは35だが延長する。
+        TimeManager drift = started(options, 850);
+        const int drift_scores[] = {100, 65, 30, -5, -40, -75};
+        for (int d = 1; d <= 6; ++d) {
+            it.depth = d;
+            it.score_cp = drift_scores[d - 1];
+            it.score_drop = d > 1 ? drift_scores[d - 2] - drift_scores[d - 1] : 0;
+            drift.observe_iteration(it);
+        }
+        CHECK(!drift.should_stop_after_iteration(it));
+    }
 }

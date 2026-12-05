@@ -40,7 +40,8 @@ int v3_fc1_input_dim(int l1_half, NnueV3Activation activation) {
 }
 
 std::uint32_t v3_payload_size(int l1_half, int l2 = kNnueV3L2,
-                              NnueV3Activation activation = NnueV3Activation::PairwiseCReLU) {
+                              NnueV3Activation activation = NnueV3Activation::PairwiseCReLU,
+                              bool has_rg_head = false) {
     const std::uint64_t fc1_in = static_cast<std::uint64_t>(v3_fc1_input_dim(l1_half, activation));
     const std::uint64_t l2_u = static_cast<std::uint64_t>(l2);
     const std::uint64_t ft_bias_bytes = static_cast<std::uint64_t>(l1_half) * 2ULL;
@@ -55,8 +56,11 @@ std::uint32_t v3_payload_size(int l1_half, int l2 = kNnueV3L2,
         static_cast<std::uint64_t>(kNnueV3L3) * l2_u +
         4ULL +
         static_cast<std::uint64_t>(kNnueV3L3) * 2ULL;
+    const std::uint64_t rg_bytes = has_rg_head
+        ? static_cast<std::uint64_t>(kNnueV3Buckets) * (4ULL + static_cast<std::uint64_t>(kNnueV3L3) * 2ULL)
+        : 0ULL;
     const std::uint64_t total =
-        ft_bias_bytes + ft_weight_bytes + psqt_bytes + per_bucket_bytes * kNnueV3Buckets + 4ULL;
+        ft_bias_bytes + ft_weight_bytes + psqt_bytes + per_bucket_bytes * kNnueV3Buckets + 4ULL + rg_bytes;
     return static_cast<std::uint32_t>(total);
 }
 
@@ -284,7 +288,10 @@ std::shared_ptr<const NnueModel> NnueModel::create_v3(NnueV3Parameters parameter
             std::any_of(bk.fc2_bias.begin(), bk.fc2_bias.end(), [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2000000; }) ||
             std::any_of(bk.fc2_weights.begin(), bk.fc2_weights.end(), [](std::int8_t x) { return std::abs(int(x)) > 127; }) ||
             std::abs(static_cast<long long>(bk.fc3_bias)) > 100000000 ||
-            std::any_of(bk.fc3_weights.begin(), bk.fc3_weights.end(), [](std::int16_t x) { return std::abs(int(x)) > 16384; })) {
+            std::any_of(bk.fc3_weights.begin(), bk.fc3_weights.end(), [](std::int16_t x) { return std::abs(int(x)) > 16384; }) ||
+            (parameters.has_rg_head &&
+             (std::abs(static_cast<long long>(bk.rg_bias)) > 100000000 ||
+              std::any_of(bk.rg_weights.begin(), bk.rg_weights.end(), [](std::int16_t x) { return std::abs(int(x)) > 16384; })))) {
             error = "NNUE v3 bucket parameter outside supported range";
             return {};
         }
@@ -305,7 +312,7 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         return {};
     }
     const auto version = read32(header.data() + 8);
-    if (version == 3 || version == 4) {
+    if (version == 3 || version == 4 || version == 5) {
         const auto feature_count = read32(header.data() + 12);
         const auto l1_half = read32(header.data() + 16);
         const auto dims = read32(header.data() + 20);
@@ -315,18 +322,19 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         const int l3 = static_cast<int>((dims >> 8) & 0xFFU);
         const int buckets = static_cast<int>((dims >> 16) & 0xFFU);
         const int act_code = static_cast<int>((dims >> 24) & 0xFFU);
+        const bool has_rg = (version == 5);
         const bool dims_ok = (version == 3)
             ? (dims == kV3HeaderDims)
             : (valid_v3_l2(l2) && l3 == kNnueV3L3 && buckets == kNnueV3Buckets &&
                (act_code == 0 || act_code == 1));
-        const NnueV3Activation act = (version == 4 && act_code == 1)
+        const NnueV3Activation act = ((version == 4 || version == 5) && act_code == 1)
             ? NnueV3Activation::SCReLU : NnueV3Activation::PairwiseCReLU;
         const int use_l2 = (version == 3) ? kNnueV3L2 : l2;
         if (feature_count != static_cast<std::uint32_t>(kNnueV3FeatureCount) ||
             l1_half > static_cast<std::uint32_t>(kNnueV3MaxL1) ||
             !valid_v3_l1(static_cast<int>(l1_half)) ||
             !dims_ok || scales != kV3HeaderScales ||
-            expected_size != v3_payload_size(static_cast<int>(l1_half), use_l2, act)) {
+            expected_size != v3_payload_size(static_cast<int>(l1_half), use_l2, act, has_rg)) {
             error = "Unsupported NNUE format, dimensions or quantization";
             return {};
         }
@@ -344,6 +352,7 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         p.l1_half = static_cast<int>(l1_half);
         p.l2 = use_l2;
         p.activation = act;
+        p.has_rg_head = has_rg;
         const std::size_t l1 = static_cast<std::size_t>(p.l1_half);
         const std::size_t l2_sz = static_cast<std::size_t>(p.l2);
         const std::size_t fc1_in = static_cast<std::size_t>(v3_fc1_input_dim(p.l1_half, p.activation));
@@ -366,7 +375,14 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
             bk.fc3_bias = signed32(read32(payload.data() + offset)); offset += 4;
             for (auto& v : bk.fc3_weights) { v = read16(payload.data() + offset); offset += 2; }
         }
-        p.tempo = signed32(read32(payload.data() + offset));
+        p.tempo = signed32(read32(payload.data() + offset)); offset += 4;
+        if (has_rg) {
+            for (int b = 0; b < kNnueV3Buckets; ++b) {
+                auto& bk = p.buckets[b];
+                bk.rg_bias = signed32(read32(payload.data() + offset)); offset += 4;
+                for (auto& v : bk.rg_weights) { v = read16(payload.data() + offset); offset += 2; }
+            }
+        }
         return create_v3(std::move(p), error);
     }
 
@@ -401,7 +417,7 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
 bool NnueModel::save(const std::string& path, std::string& error) const {
     error.clear();
     if (v3_) {
-        const auto expected = v3_payload_size(v3_->l1_half, v3_->l2, v3_->activation);
+        const auto expected = v3_payload_size(v3_->l1_half, v3_->l2, v3_->activation, v3_->has_rg_head);
         std::vector<std::uint8_t> payload;
         payload.reserve(expected);
         for (const auto v : v3_->ft_bias) append16(payload, v);
@@ -417,8 +433,15 @@ bool NnueModel::save(const std::string& path, std::string& error) const {
             for (const auto v : bk.fc3_weights) append16(payload, v);
         }
         append32(payload, static_cast<std::uint32_t>(v3_->tempo));
+        if (v3_->has_rg_head) {
+            for (int b = 0; b < kNnueV3Buckets; ++b) {
+                const auto& bk = v3_->buckets[b];
+                append32(payload, static_cast<std::uint32_t>(bk.rg_bias));
+                for (const auto v : bk.rg_weights) append16(payload, v);
+            }
+        }
         const bool is_v4 = (v3_->activation != NnueV3Activation::PairwiseCReLU) || (v3_->l2 != kNnueV3L2);
-        const std::uint32_t ver = is_v4 ? 4U : 3U;
+        const std::uint32_t ver = v3_->has_rg_head ? 5U : (is_v4 ? 4U : 3U);
         const std::uint32_t dims =
             static_cast<std::uint32_t>(v3_->l2) |
             (static_cast<std::uint32_t>(kNnueV3L3) << 8) |
@@ -952,7 +975,8 @@ void NnueModel::copy_accumulator(const NnueAccumulator& parent, NnueAccumulator&
     child.position_key = parent.position_key;
 }
 
-int NnueModel::evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator) const {
+int NnueModel::evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator,
+                                  int* out_rg_beta) const {
     const int l1 = v3_->l1_half;
     const int l2 = v3_->l2;
     const bool use_screlu = (v3_->activation == NnueV3Activation::SCReLU);
@@ -1005,12 +1029,24 @@ int NnueModel::evaluate_v3_scalar(const Position& position, const NnueAccumulato
     for (int i = 0; i < kNnueV3L3; ++i) {
         nn_sum += static_cast<std::int32_t>(fc2_out[i]) * static_cast<std::int32_t>(bk.fc3_weights[i]);
     }
+    if (out_rg_beta != nullptr) {
+        if (v3_->has_rg_head) {
+            std::int32_t rg_sum = bk.rg_bias;
+            for (int i = 0; i < kNnueV3L3; ++i) {
+                rg_sum += static_cast<std::int32_t>(fc2_out[i]) * static_cast<std::int32_t>(bk.rg_weights[i]);
+            }
+            *out_rg_beta = rg_sum / kNnueV3Fc3Divisor;
+        } else {
+            *out_rg_beta = 0;
+        }
+    }
     const int nn_cp = nn_sum / kNnueV3Fc3Divisor;
     const int psqt_cp = (accumulator.v3_psqt[stm][bucket] - accumulator.v3_psqt[nstm][bucket]) / kNnueV3PsqtScale;
     return psqt_cp + nn_cp + v3_->tempo;
 }
 
-int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumulator) const {
+int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumulator, int* out_rg_beta) const {
+    if (out_rg_beta != nullptr) *out_rg_beta = 0;
     if (v3_) {
 #if defined(__AVX2__)
         const int l1 = v3_->l1_half;
@@ -1225,11 +1261,20 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
         s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
         s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
         const std::int32_t nn_sum = bk.fc3_bias + _mm_cvtsi128_si32(s128);
+        if (out_rg_beta != nullptr && v3_->has_rg_head) {
+            const __m256i rw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bk.rg_weights.data()));
+            const __m256i rw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bk.rg_weights.data() + 16));
+            __m256i rsum32 = _mm256_add_epi32(_mm256_madd_epi16(x0, rw0), _mm256_madd_epi16(x1, rw1));
+            __m128i r128 = _mm_add_epi32(_mm256_castsi256_si128(rsum32), _mm256_extracti128_si256(rsum32, 1));
+            r128 = _mm_add_epi32(r128, _mm_shuffle_epi32(r128, 0x4E));
+            r128 = _mm_add_epi32(r128, _mm_shuffle_epi32(r128, 0xB1));
+            *out_rg_beta = (bk.rg_bias + _mm_cvtsi128_si32(r128)) / kNnueV3Fc3Divisor;
+        }
         const int nn_cp = nn_sum / kNnueV3Fc3Divisor;
         const int psqt_cp = (accumulator.v3_psqt[stm][bucket] - accumulator.v3_psqt[nstm][bucket]) / kNnueV3PsqtScale;
         return psqt_cp + nn_cp + v3_->tempo;
 #else
-        return evaluate_v3_scalar(position, accumulator);
+        return evaluate_v3_scalar(position, accumulator, out_rg_beta);
 #endif
     }
 
@@ -1281,9 +1326,9 @@ void NnueStack::push_null(int ply) {
     }
 }
 
-int NnueStack::evaluate(const Position& position, int ply) {
+int NnueStack::evaluate(const Position& position, int ply, int* out_rg_beta) {
     if (model_->is_v3()) model_->ensure_v3(position, stack_.data(), ply, finny_.get());
-    return model_->evaluate(position, stack_[ply]);
+    return model_->evaluate(position, stack_[ply], out_rg_beta);
 }
 
 }  // namespace shogi

@@ -86,12 +86,16 @@ struct NnueV3BucketParameters {
     std::vector<std::int8_t> fc2_weights = std::vector<std::int8_t>(kNnueV3L3 * kNnueV3L2, 0);  // [32 * l2], clamped [-127, 127]
     std::int32_t fc3_bias = 0;
     std::array<std::int16_t, kNnueV3L3> fc3_weights{};
+    // SHIDNN01 v5: くりこみ群（RG）ベータ関数マルチヘッド（FC2出力32次元を完全共有）。
+    std::int32_t rg_bias = 0;
+    std::array<std::int16_t, kNnueV3L3> rg_weights{};
 };
 
 struct NnueV3Parameters {
     int l1_half = kNnueV3DefaultL1;
     int l2 = kNnueV3L2;
     NnueV3Activation activation = NnueV3Activation::PairwiseCReLU;
+    bool has_rg_head = false;
     std::vector<std::int16_t> ft_bias;       // [l1_half]
     std::vector<std::int16_t> ft_weights;    // [kNnueV3FeatureCount * l1_half]
     std::vector<std::int32_t> psqt_weights;  // [kNnueV3FeatureCount * kNnueV3Buckets]
@@ -107,6 +111,7 @@ public:
     bool save(const std::string& path, std::string& error) const;
 
     bool is_v3() const { return v3_ != nullptr; }
+    bool has_rg_head() const { return v3_ != nullptr && v3_->has_rg_head; }
     int hidden_size() const { return v3_ ? v3_->l1_half : parameters_.hidden; }
 
     void copy_accumulator(const NnueAccumulator& parent, NnueAccumulator& child) const;
@@ -126,9 +131,11 @@ public:
     void ensure_v3(const Position& position, NnueAccumulator* stack, int ply,
                    NnueFinnyCache* finny = nullptr) const;
 
-    int evaluate(const Position& position, const NnueAccumulator& accumulator) const;
-    // Reference scalar evaluator for NNUE v3 (used to assert bit-exact parity with AVX2).
-    int evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator) const;
+    int evaluate(const Position& position, const NnueAccumulator& accumulator,
+                 int* out_rg_beta = nullptr) const;
+    // Reference scalar evaluator for NNUE v3/v4/v5 (used to assert bit-exact parity with AVX2).
+    int evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator,
+                           int* out_rg_beta = nullptr) const;
 
     static std::vector<int> active_features(const Position& position, Color perspective);
     static std::vector<int> active_features_v3(const Position& position, Color perspective);
@@ -167,6 +174,7 @@ public:
     // 次の探索で使うモデル。作業領域は初回だけ確保し、モデルを外しても容量は保つ。
     void reset(std::shared_ptr<const NnueModel> model);
     bool active() const { return model_ != nullptr; }
+    bool has_rg_head() const { return model_ != nullptr && model_->has_rg_head(); }
 
     // ply の accumulator を局面から作り直す。
     void refresh(const Position& position, int ply);
@@ -176,8 +184,8 @@ public:
     void push_move(const Position& child, const Move& move, int captured, int ply);
     // ply の局面から null move で ply + 1 へ進む。
     void push_null(int ply);
-    // ply の局面の評価（手番側から見た値）。
-    int evaluate(const Position& position, int ply);
+    // ply の局面の評価（手番側から見た値）。v5 RG ヘッドがあれば out_rg_beta へスケール間ドリフトを返す。
+    int evaluate(const Position& position, int ply, int* out_rg_beta = nullptr);
 
 private:
     std::shared_ptr<const NnueModel> model_;

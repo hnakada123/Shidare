@@ -42,6 +42,7 @@ struct IterationSummary {
     int depth = 0;
     int stable_iterations = 0;              // 最善手が連続して変わらなかった反復数
     int score_drop = 0;                     // 前の反復からの評価値の下落（正なら悪化）
+    int score_cp = 0;                       // この反復の評価値（状態空間フィルタ用）
     int iteration_ms = 0;                   // この反復にかかった時間
     bool mate_found = false;                // 詰みの評価値が出ているか
     bool single_legal_move = false;
@@ -62,6 +63,8 @@ public:
     // 探索中でも止める上限時間（0 なら制限なし）。
     int hard_limit_ms() const;
     bool hard_limit_reached() const;
+    // 反復の評価値を状態空間フィルタ（真値・ドリフト速度・偶奇振動）へ取り込む。
+    void observe_iteration(const IterationSummary& iteration);
     // 反復を終えた時点で、次の反復に進まず探索を終えるべきか。
     bool should_stop_after_iteration(const IterationSummary& iteration) const;
 
@@ -73,6 +76,13 @@ private:
     bool byoyomi_only_ = false;
     bool infinite_ = false;
     bool ponder_ = false;
+    bool use_state_space_ = false;
+    // 状態空間カルマンフィルタ（レベル・深さ方向ドリフト速度・偶奇振動・イノベーション分散）。
+    bool kf_initialized_ = false;
+    double kf_level_ = 0.0;
+    double kf_velocity_ = 0.0;
+    double kf_odd_even_ = 0.0;
+    double kf_innovation_var_ = 900.0;
     // 0 は ponderhit 前。以降は steady_clock の ns。
     std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time_;
 };

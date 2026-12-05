@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # 1 局面・1 視点あたりの特徴量数の上限（盤上 40 枚 + 持ち駒で 64 未満）。
 MAX_FEATURES_PER_POSITION = 64
 
-_i32p, _i64p, _f32p = (ctypes.POINTER(t) for t in (ctypes.c_int32, ctypes.c_int64, ctypes.c_float))
+_i32p, _i64p, _u64p, _f32p = (ctypes.POINTER(t) for t in (ctypes.c_int32, ctypes.c_int64, ctypes.c_uint64, ctypes.c_float))
 
 
 def default_library():
@@ -51,6 +51,12 @@ def load_library(path=None):
                                      _i32p, _i64p, _i32p, _i64p, ctypes.c_int32, _i32p, _i32p,
                                      _i64p, _f32p, _f32p]
     lib.sdata_next_batch.restype = ctypes.c_int
+    if hasattr(lib, 'sdata_next_batch_with_refs'):
+        lib.sdata_next_batch_with_refs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            _i32p, _i64p, _i32p, _i64p, ctypes.c_int32, _i32p, _i32p,
+            _i64p, _f32p, _f32p, _u64p]
+        lib.sdata_next_batch_with_refs.restype = ctypes.c_int
     return lib
 
 
@@ -61,8 +67,10 @@ class SdataError(ValueError):
 class SdataReader:
     """検証は game_id % 100 < val_percent の対局。weights は訓練集合のファイル別抽出倍率。"""
 
-    def __init__(self, lib, paths, batch_size, validation, val_percent, mirror_prob_pct, seed, weights=None):
+    def __init__(self, lib, paths, batch_size, validation, val_percent, mirror_prob_pct, seed, weights=None,
+                 return_refs=False):
         self.lib = lib
+        self.return_refs = return_refs
         encoded = [str(path).encode('utf-8') for path in paths]
         files = (ctypes.c_char_p * len(encoded))(*encoded)
         if weights is None:
@@ -110,6 +118,19 @@ class SdataReader:
         scores = np.empty(self.batch_size, dtype=np.float32)
         wdls = np.empty(self.batch_size, dtype=np.float32)
         stm_len, nstm_len = ctypes.c_int32(0), ctypes.c_int32(0)
+        if self.return_refs:
+            refs = np.empty(self.batch_size, dtype=np.uint64)
+            n = self.lib.sdata_next_batch_with_refs(
+                self.handle, self.batch_size, self.mirror_prob_pct,
+                stm_idx.ctypes.data_as(_i32p), stm_off.ctypes.data_as(_i64p),
+                nstm_idx.ctypes.data_as(_i32p), nstm_off.ctypes.data_as(_i64p), self.max_indices,
+                ctypes.byref(stm_len), ctypes.byref(nstm_len),
+                buckets.ctypes.data_as(_i64p), scores.ctypes.data_as(_f32p), wdls.ctypes.data_as(_f32p),
+                refs.ctypes.data_as(_u64p))
+            if n <= 0:
+                return None
+            return (stm_idx[:stm_len.value], stm_off[:n], nstm_idx[:nstm_len.value], nstm_off[:n],
+                    buckets[:n], scores[:n], wdls[:n], refs[:n])
         n = self.lib.sdata_next_batch(
             self.handle, self.batch_size, self.mirror_prob_pct,
             stm_idx.ctypes.data_as(_i32p), stm_off.ctypes.data_as(_i64p),

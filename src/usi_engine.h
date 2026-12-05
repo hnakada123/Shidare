@@ -54,6 +54,13 @@ private:
     bool limit_strength_ = false;
     bool use_move_hints_ = false;
     bool use_endgame_mate_probe_ = false;
+    bool use_precision_correction_ = false;
+    bool use_state_space_time_ = true;
+    bool use_replica_tempering_ = false;
+    bool use_eligibility_history_ = false;
+    bool use_free_energy_root_ = false;
+    bool use_rg_pruning_ = false;
+    bool use_percolation_pruning_ = false;
     bool use_reverse_futility_ = true;
     bool use_null_move_ = true;
     bool use_qsearch_pruning_ = true;

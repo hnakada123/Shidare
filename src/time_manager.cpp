@@ -3,6 +3,7 @@
 #include "search.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace shogi {
@@ -48,7 +49,33 @@ void TimeManager::start(const SearchOptions& options, std::chrono::steady_clock:
     byoyomi_only_ = options.byoyomi_only;
     infinite_ = options.infinite;
     ponder_ = options.ponder;
+    use_state_space_ = options.use_state_space_time;
+    kf_initialized_ = false;
+    kf_level_ = 0.0;
+    kf_velocity_ = 0.0;
+    kf_odd_even_ = 0.0;
+    kf_innovation_var_ = 900.0;
     ponder_hit_time_ = options.ponder_hit_time;
+}
+
+void TimeManager::observe_iteration(const IterationSummary& it) {
+    if (!use_state_space_ || it.mate_found || Search::is_decisive_score(it.score_cp)) return;
+    const double y = static_cast<double>(it.score_cp);
+    const double parity = (it.depth % 2 == 0) ? 1.0 : -1.0;
+    if (!kf_initialized_) {
+        kf_initialized_ = true;
+        kf_level_ = y;
+        kf_velocity_ = 0.0;
+        kf_odd_even_ = 0.0;
+        kf_innovation_var_ = 900.0;
+        return;
+    }
+    const double pred = kf_level_ + kf_velocity_ + parity * kf_odd_even_;
+    const double innovation = std::clamp(y - pred, -600.0, 600.0);
+    kf_level_ += 0.45 * innovation;
+    kf_velocity_ = 0.70 * kf_velocity_ + 0.18 * innovation;
+    kf_odd_even_ = std::clamp(0.80 * kf_odd_even_ + 0.25 * parity * innovation, -150.0, 150.0);
+    kf_innovation_var_ = 0.65 * kf_innovation_var_ + 0.35 * (innovation * innovation);
 }
 
 int TimeManager::elapsed_ms() const {
@@ -94,13 +121,30 @@ bool TimeManager::should_stop_after_iteration(const IterationSummary& it) const 
     else if (it.stable_iterations == 2) factor = 0.90;
     else if (it.stable_iterations == 3) factor = 0.75;
     else factor = 0.62;
-    if (it.score_drop > 50) {
+    if (use_state_space_ && kf_initialized_) {
+        // 予測符号化・状態空間フィルタ: 偶奇振動を分離したドリフト速度と認識的不確実性で伸縮する。
+        if (kf_velocity_ < -8.0) {
+            factor += std::min(1.4, (-kf_velocity_ - 8.0) / 35.0);
+        }
+        const double sigma_e = std::sqrt(std::max(1.0, kf_innovation_var_));
+        if (sigma_e > 45.0) {
+            const double epistemic_scale = std::clamp(1.0 + (sigma_e - 45.0) / 140.0, 1.0, 1.55);
+            factor *= epistemic_scale;
+        } else if (sigma_e < 20.0 && std::abs(kf_velocity_) < 8.0 && it.stable_iterations >= 2) {
+            factor *= 0.80;
+        }
+        // 大差で安定していれば残り時間を温存する。
+        if (std::abs(kf_level_) > 900.0 && it.stable_iterations >= 2 && sigma_e < 40.0) {
+            factor *= 0.72;
+        }
+        factor = std::clamp(factor, 0.35, 2.8);
+    } else if (it.score_drop > 50) {
         factor = std::min(2.6, factor + static_cast<double>(it.score_drop) / 180.0);
     }
     // 最善手にノードが集中していれば（他の手が早く否定されていれば）さらに縮める。
     if (it.best_move_node_fraction >= 0) {
         const double node_scale = std::clamp(1.45 - 0.85 * it.best_move_node_fraction, 0.60, 1.35);
-        factor = std::clamp(factor * node_scale, 0.45, 2.6);
+        factor = std::clamp(factor * node_scale, use_state_space_ ? 0.32 : 0.45, use_state_space_ ? 2.8 : 2.6);
     }
     const int target = static_cast<int>(std::min<double>(hard_limit_ms(), soft_ms_ * factor));
     return thinking >= target || (it.stable_iterations >= 1 && thinking + it.iteration_ms * 1.35 >= target);

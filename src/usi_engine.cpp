@@ -225,6 +225,37 @@ std::vector<Option> UsiEngine::options() {
     table.push_back(check_option("UseEndgameMateProbe", false, [this](bool value) {
         use_endgame_mate_probe_ = value;
     }));
+    table.push_back(check_option("UsePrecisionCorrection", false, [this, reset_search](bool value) {
+        stop_search();
+        use_precision_correction_ = value;
+        reset_search();
+    }));
+    table.push_back(check_option("UseStateSpaceTime", true, [this](bool value) {
+        use_state_space_time_ = value;
+    }));
+    table.push_back(check_option("UseReplicaTempering", false, [this, reset_search](bool value) {
+        stop_search();
+        use_replica_tempering_ = value;
+        reset_search();
+    }));
+    table.push_back(check_option("UseEligibilityHistory", false, [this, reset_search](bool value) {
+        stop_search();
+        use_eligibility_history_ = value;
+        reset_search();
+    }));
+    table.push_back(check_option("UseFreeEnergyRoot", false, [this](bool value) {
+        use_free_energy_root_ = value;
+    }));
+    table.push_back(check_option("UseRgPruning", false, [this, reset_search](bool value) {
+        stop_search();
+        use_rg_pruning_ = value;
+        reset_search();
+    }));
+    table.push_back(check_option("UsePercolationPruning", false, [this, reset_search](bool value) {
+        stop_search();
+        use_percolation_pruning_ = value;
+        reset_search();
+    }));
     const auto pruning_option = [this, reset_search](const char* name, bool UsiEngine::*flag) {
         return check_option(name, true, [this, reset_search, flag](bool value) {
             stop_search();
@@ -599,6 +630,13 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
     options.limit_strength = limit_strength_ && !analyse_mode_;
     options.use_move_hints = use_move_hints_;
     options.use_endgame_mate_probe = use_endgame_mate_probe_;
+    options.use_precision_correction = use_precision_correction_;
+    options.use_state_space_time = use_state_space_time_;
+    options.use_replica_tempering = use_replica_tempering_;
+    options.use_eligibility_history = use_eligibility_history_;
+    options.use_free_energy_root = use_free_energy_root_;
+    options.use_rg_pruning = use_rg_pruning_;
+    options.use_percolation_pruning = use_percolation_pruning_;
     options.use_reverse_futility = use_reverse_futility_;
     options.use_null_move = use_null_move_;
     options.use_qsearch_pruning = use_qsearch_pruning_;

@@ -47,6 +47,13 @@ struct SearchOptions {
     int aspiration_window_cp = 30;
     bool use_move_hints = false;
     bool use_endgame_mate_probe = false;
+    bool use_precision_correction = false;
+    bool use_state_space_time = true;
+    bool use_replica_tempering = false;
+    bool use_eligibility_history = false;
+    bool use_free_energy_root = false;
+    bool use_rg_pruning = false;
+    bool use_percolation_pruning = false;
     bool use_reverse_futility = true;
     bool use_null_move = true;
     bool use_qsearch_pruning = true;

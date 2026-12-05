@@ -79,6 +79,20 @@ struct SearchShared {
     bool lazy_smp = false;
     std::array<std::atomic_int, kMaxDepth + 1> completed_depths;
     std::size_t worker_count = 1;
+    // レプリカ交換法（Parallel Tempering）: 主ワーカーの最新状態と高温レプリカからの発見チャネル。
+    std::atomic_int main_best_score{-kInfinity};
+    std::atomic_int main_completed_depth{0};
+    std::atomic<std::uint32_t> main_best_move_bits{0};
+    struct ReplicaDiscovery {
+        std::mutex mutex;
+        std::atomic<std::uint64_t> seq{0};
+        Move root_move{};
+        int score = -kInfinity;
+        int depth = 0;
+        std::array<Move, 6> pv_moves{};
+        std::array<Color, 6> pv_colors{};
+        int pv_len = 0;
+    } replica_discovery;
     // 診断（qsearch_leaf）では通知しないので null。
     SearchProgress* progress = nullptr;
 };
@@ -160,6 +174,10 @@ public:
     std::uint64_t pending_nodes() const { return pending_nodes_; }
     void set_count_shared_nodes(bool shared);
     void set_lazy_helper(bool helper) { lazy_helper_ = helper; }
+    void configure_replica_temp(std::size_t worker_count);
+    void publish_replica_discovery(const Position& root, const Move& move, int score, int depth);
+    void consume_replica_discovery(const Position& root);
+    TimeManager& time_mut() { return time_; }
     const TimeManager& time() const { return time_; }
     const SearchEvaluator& eval() const { return eval_; }
 
@@ -175,6 +193,7 @@ public:
         int depth = 0;
         Move best_move;
         int score = -kInfinity;
+        int temp_band = 0;
     };
     const CompletedIteration& lazy_result() const { return lazy_result_; }
 
@@ -209,6 +228,8 @@ public:
     AspirationWindow aspiration_window(int depth, int completed_depth, int previous_score,
                                        int extra_width) const;
     int search_root_move(const Position& root, const Move& root_move, int depth, int alpha, int beta);
+    // 根の手のヘルムホルツ自由エネルギー（F = U - TS）のエントロピー項 TS を cp 単位で見積もる。
+    int root_move_entropy_bonus(const Position& root, const Move& move);
     // 1 手目を全窓、残りを null window で探索する（初手以外は根でも LMR をかける）。
     RootPass search_root_pvs(const Position& root, std::vector<RootMove>& root_moves, int depth,
                              int alpha, int beta);
@@ -287,7 +308,7 @@ private:
     int continuation_score(Color color, const Move& move, int ply) const;
     std::size_t continuation_bucket(Color color, int ply, int back) const;
     std::size_t cont_corr_index(int ply) const;
-    int eval_correction(const Position& position, int ply) const;
+    int eval_correction(const Position& position, int ply, int* precision_rfp_scale = nullptr) const;
     void update_correction(const Position& position, int ply, int depth, int diff);
     std::vector<OrderedMove>& fill_scored_moves(const Position& position, const std::vector<Move>& moves,
                                                 int ply, const Move& tt_move);
@@ -312,6 +333,17 @@ private:
     std::size_t worker_index_ = 0;
     bool count_shared_nodes_ = false;
     bool lazy_helper_ = false;
+    struct ReplicaTemp {
+        int lmr_delta = 0;
+        int rfp_scale = 256;
+        int lmp_scale = 256;
+        int see_scale = 256;
+        int null_red_adj = 0;
+        int asp_extra = 0;
+        int temp_band = 0;  // -1=cold+, 0=baseline, 1=warm, 2=hot
+    } replica_temp_{};
+    std::uint64_t seen_replica_seq_ = 0;
+    Move replica_hint_move_{};
 
     // ノード数と停止判定
     std::uint64_t nodes_ = 0;

@@ -66,6 +66,9 @@ std::vector<RootMove> SearchWorker::order_root_moves(const Position& root, const
         int score = move_order_score(root, move, 0, tt_move);
         if (move == previous_best) {
             score += kPreviousBestBonus;
+        } else if (options_.use_replica_tempering && replica_hint_move_.is_valid() && move == replica_hint_move_) {
+            // 同等深さで高温レプリカが発見した有望手を2番手クラスで優先検証する。
+            score += 400000;
         } else if (previous_nodes[i] > 0) {
             score += static_cast<int>(std::min(previous_nodes[i], kMaxRootNodeBonus));
         }
@@ -102,6 +105,66 @@ AspirationWindow SearchWorker::aspiration_window(int depth, int completed_depth,
         window.delta = std::max(width * 2, 45);
     }
     return window;
+}
+
+int SearchWorker::root_move_entropy_bonus(const Position& root, const Move& move) {
+    // 統計力学のヘルムホルツ自由エネルギー F = U + T * ln(sum exp((u_i - u_max)/T)):
+    // 候補手 move の後、相手の最善応手（TT または 1 手先最善）を経たこちらの手番局面における
+    // 選択肢の厚み（エントロピー項 TS）を cp 単位で算出する。
+    Position after_own = root;
+    if (!after_own.do_move(move) || after_own.terminal_status().is_terminal()) return 0;
+
+    // 相手の最善応手を選ぶ（TT ヒット優先、無ければ静的評価最小＝相手最善の 1 手）。
+    Move opp_best;
+    TTEntry entry;
+    if (tt_->probe(tt_key(after_own), entry) && entry.best_move.is_valid() && after_own.is_legal_move(entry.best_move)) {
+        opp_best = entry.best_move;
+    } else {
+        const auto opp_moves = after_own.generate_search_legal_moves();
+        if (opp_moves.empty()) return 0;
+        int best_opp_score = -kInfinity;
+        for (const Move& om : opp_moves) {
+            Position tmp = after_own;
+            MoveUndo u;
+            tmp.make_move(om, u);
+            const int sc = -evaluate_position(tmp);
+            tmp.unmake_move(om, u);
+            if (sc > best_opp_score) {
+                best_opp_score = sc;
+                opp_best = om;
+            }
+        }
+    }
+    if (!opp_best.is_valid()) return 0;
+
+    Position after_opp = after_own;
+    if (!after_opp.do_move(opp_best) || after_opp.terminal_status().is_terminal()) return 0;
+    const auto replies = after_opp.generate_search_legal_moves();
+    if (replies.size() <= 1) return 0;
+
+    // 自分の応手群の 1-ply 評価分布から、温度 T = 60 cp のエントロピー項 T * ln(sum exp((u - u_max)/T)) を計算。
+    constexpr double kTemp = 60.0;
+    std::vector<int> scores;
+    scores.reserve(replies.size());
+    int u_max = -kInfinity;
+    for (const Move& rm : replies) {
+        Position tmp = after_opp;
+        MoveUndo u;
+        tmp.make_move(rm, u);
+        const int sc = -evaluate_position(tmp);
+        tmp.unmake_move(rm, u);
+        scores.push_back(sc);
+        if (sc > u_max) u_max = sc;
+    }
+    double z = 0.0;
+    for (const int sc : scores) {
+        const double diff = static_cast<double>(sc - u_max) / kTemp;
+        if (diff > -12.0) z += std::exp(diff);
+    }
+    if (z <= 1.0) return 0;
+    const double ts = kTemp * std::log(z);
+    // 穏やかな重み λ = 0.25、上限 +45 cp で接戦時のタイブレークに使う。
+    return std::clamp(static_cast<int>(std::lround(ts * 0.25)), 0, 45);
 }
 
 int SearchWorker::search_root_move(const Position& root, const Move& root_move, int depth, int alpha, int beta) {
@@ -221,10 +284,12 @@ void SearchWorker::run_lazy_helper(const Position& root, const std::vector<Move>
             }
         }
         iteration_depth_ = depth;
+        if (options_.use_replica_tempering) consume_replica_discovery(root);
 
         auto root_moves = order_root_moves(root, legal_moves, previous_best, previous_nodes, true);
-        AspirationWindow window = aspiration_window(depth, completed, last_score,
-                                                    static_cast<int>((worker_index_ % 3) * 15));
+        AspirationWindow window = aspiration_window(
+            depth, completed, last_score,
+            static_cast<int>((worker_index_ % 3) * 15) + replica_temp_.asp_extra);
         RootPass pass;
         for (;;) {
             pass = search_root_pvs(root, root_moves, depth, window.alpha, window.beta);
@@ -236,7 +301,10 @@ void SearchWorker::run_lazy_helper(const Position& root, const std::vector<Move>
         previous_best = pass.best_move;
         last_score = pass.best_score;
         completed = depth;
-        lazy_result_ = {depth, pass.best_move, pass.best_score};
+        lazy_result_ = {depth, pass.best_move, pass.best_score, replica_temp_.temp_band};
+        if (options_.use_replica_tempering) {
+            publish_replica_discovery(root, pass.best_move, pass.best_score, depth);
+        }
         if (depth <= kMaxDepth) {
             shared_->completed_depths[static_cast<std::size_t>(depth)].fetch_add(1, std::memory_order_relaxed);
         }

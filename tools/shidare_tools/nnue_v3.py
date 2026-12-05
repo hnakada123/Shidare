@@ -51,9 +51,10 @@ def fc1_inputs(l1, activation):
     return 2 * l1 if activation == 'screlu' else l1
 
 
-def payload_size(l1, l2, activation):
+def payload_size(l1, l2, activation, has_rg=False):
     per_bucket = 4 * l2 + l2 * fc1_inputs(l1, activation) + 4 * L3 + L3 * l2 + 4 + 2 * L3
-    return 2 * l1 + 2 * FEATURES * l1 + 4 * FEATURES * BUCKETS + BUCKETS * per_bucket + 4
+    rg_bytes = BUCKETS * (4 + 2 * L3) if has_rg else 0
+    return 2 * l1 + 2 * FEATURES * l1 + 4 * FEATURES * BUCKETS + BUCKETS * per_bucket + 4 + rg_bytes
 
 
 @dataclass
@@ -70,6 +71,12 @@ class Network:
     fc3_bias: np.ndarray     # int32 [BUCKETS]
     fc3_weights: np.ndarray  # int16 [BUCKETS, L3]
     tempo: int = 0
+    rg_bias: np.ndarray | None = None      # int32 [BUCKETS] (SHIDNN01 v5)
+    rg_weights: np.ndarray | None = None   # int16 [BUCKETS, L3] (SHIDNN01 v5)
+
+    @property
+    def has_rg(self):
+        return self.rg_bias is not None and self.rg_weights is not None
 
     @property
     def l1(self):
@@ -81,6 +88,8 @@ class Network:
 
     @property
     def version(self):
+        if self.has_rg:
+            return 5
         return 4 if self.activation != 'pairwise' or self.l2 != L2 else 3
 
     def check(self):
@@ -100,6 +109,14 @@ class Network:
         for name, limit in limits.items():
             if np.abs(getattr(self, name).astype(np.int64)).max(initial=0) > limit:
                 raise ValueError(f'NNUE {name} outside the engine range +-{limit}')
+        if (self.rg_bias is None) != (self.rg_weights is None):
+            raise ValueError('NNUE RG head requires both rg_bias and rg_weights')
+        if self.has_rg:
+            if self.rg_bias.shape != (BUCKETS,) or self.rg_weights.shape != (BUCKETS, L3):
+                raise ValueError('NNUE RG head shape mismatch')
+            if (np.abs(self.rg_bias.astype(np.int64)).max(initial=0) > FC3_BIAS_LIMIT or
+                    np.abs(self.rg_weights.astype(np.int64)).max(initial=0) > FC3_WEIGHT_LIMIT):
+                raise ValueError('NNUE RG head outside engine range')
         if abs(self.tempo) > TEMPO_LIMIT:
             raise ValueError('NNUE tempo outside the engine range')
 
@@ -126,9 +143,14 @@ def quantize(weights, activation):
     fc2_weights, clipped2 = _quantize(weights['fc2_w'], WEIGHT_SCALE, FC_WEIGHT_LIMIT, '<i1')
     fc3_bias, _ = _quantize(weights['fc3_b'], EVAL_SCALE * FT_SCALE * WEIGHT_SCALE, FC3_BIAS_LIMIT, '<i4')
     fc3_weights, clipped3 = _quantize(weights['fc3_w'], EVAL_SCALE * WEIGHT_SCALE, FC3_WEIGHT_LIMIT, '<i2')
+    rg_bias = rg_weights = None
+    clipped_rg = 0
+    if 'rg_b' in weights and 'rg_w' in weights and weights['rg_b'] is not None and weights['rg_w'] is not None:
+        rg_bias, _ = _quantize(weights['rg_b'], EVAL_SCALE * FT_SCALE * WEIGHT_SCALE, FC3_BIAS_LIMIT, '<i4')
+        rg_weights, clipped_rg = _quantize(weights['rg_w'], EVAL_SCALE * WEIGHT_SCALE, FC3_WEIGHT_LIMIT, '<i2')
     network = Network(activation, ft_bias, ft_weights, psqt, fc1_bias, fc1_weights, fc2_bias, fc2_weights,
-                      fc3_bias, fc3_weights)
-    return network, clipped_ft, clipped1 + clipped2 + clipped3
+                      fc3_bias, fc3_weights, rg_bias=rg_bias, rg_weights=rg_weights)
+    return network, clipped_ft, clipped1 + clipped2 + clipped3 + clipped_rg
 
 
 def encode(network):
@@ -140,6 +162,9 @@ def encode(network):
                   network.fc2_bias[b].astype('<i4').tobytes(), network.fc2_weights[b].astype('<i1').tobytes(),
                   struct.pack('<i', int(network.fc3_bias[b])), network.fc3_weights[b].astype('<i2').tobytes()]
     parts.append(struct.pack('<i', network.tempo))
+    if network.has_rg:
+        for b in range(BUCKETS):
+            parts += [struct.pack('<i', int(network.rg_bias[b])), network.rg_weights[b].astype('<i2').tobytes()]
     payload = b''.join(parts)
     dims = network.l2 | (L3 << 8) | (BUCKETS << 16) | (ACTIVATIONS[network.activation] << 24)
     crc = zlib.crc32(payload) & 0xFFFFFFFF
@@ -164,10 +189,11 @@ def read(path):
     l2, l3, buckets, act = dims & 0xFF, (dims >> 8) & 0xFF, (dims >> 16) & 0xFF, dims >> 24
     activation = {code: name for name, code in ACTIVATIONS.items()}.get(act)
     payload = data[len(MAGIC) + HEADER.size:]
-    if (version not in (3, 4) or features != FEATURES or (l3, buckets) != (L3, BUCKETS) or activation is None or
+    has_rg = (version == 5)
+    if (version not in (3, 4, 5) or features != FEATURES or (l3, buckets) != (L3, BUCKETS) or activation is None or
             scales != FT_SCALE | (WEIGHT_SCALE << 16) or l2 not in L2_SIZES or
-            size != payload_size(l1, l2, activation) or len(payload) != size):
-        raise ValueError('Unsupported SHIDNN01 v3/v4 header')
+            size != payload_size(l1, l2, activation, has_rg) or len(payload) != size):
+        raise ValueError('Unsupported SHIDNN01 v3/v4/v5 header')
     if zlib.crc32(payload) & 0xFFFFFFFF != crc:
         raise ValueError('NNUE checksum mismatch')
     offset = 0
@@ -182,8 +208,13 @@ def read(path):
     fc = [(take('<i4', l2), take('<i1', l2, fc1_inputs(l1, activation)), take('<i4', L3), take('<i1', L3, l2),
            take('<i4', 1)[0], take('<i2', L3)) for _ in range(BUCKETS)]
     tempo = int(take('<i4', 1)[0])
+    rg_bias = rg_weights = None
+    if has_rg:
+        rg = [(take('<i4', 1)[0], take('<i2', L3)) for _ in range(BUCKETS)]
+        rg_bias = np.stack([col[0] for col in rg])
+        rg_weights = np.stack([col[1] for col in rg])
     stacked = [np.stack(column) for column in zip(*fc)]
     network = Network(activation, ft_bias, ft_weights, psqt, stacked[0], stacked[1], stacked[2], stacked[3],
-                      stacked[4], stacked[5], tempo)
+                      stacked[4], stacked[5], tempo, rg_bias=rg_bias, rg_weights=rg_weights)
     network.check()
     return network

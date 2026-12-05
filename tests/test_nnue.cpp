@@ -513,4 +513,44 @@ TEST_CASE(nnue_v4_scalar_parity_and_save_load) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v5（くりこみ群 RG ベータ関数マルチヘッド）
+
+TEST_CASE(nnue_v5_rg_head_parity_and_save_load) {
+    const Position game = random_game(888, 120);
+    NnueV3Parameters params = random_v3_parameters(128, 32, NnueV3Activation::PairwiseCReLU, 0x55aa1234U);
+    params.has_rg_head = true;
+    for (int b = 0; b < kNnueV3Buckets; ++b) {
+        params.buckets[b].rg_bias = (b - 3) * 8192;
+        for (int i = 0; i < kNnueV3L3; ++i) {
+            params.buckets[b].rg_weights[i] = static_cast<std::int16_t>(((i * 37 + b * 19) % 400) - 200);
+        }
+    }
+    std::string error;
+    const auto model = NnueModel::create_v3(std::move(params), error);
+    CHECK_MSG(model != nullptr, error);
+    if (!model) return;
+    CHECK(model->has_rg_head());
+    NnueAccumulator acc;
+    model->refresh(game, acc, nullptr);
+    int beta_avx = 0;
+    int beta_scalar = 0;
+    const int eval_avx = model->evaluate(game, acc, &beta_avx);
+    const int eval_scalar = model->evaluate_v3_scalar(game, acc, &beta_scalar);
+    CHECK_EQ(eval_avx, eval_scalar);
+    CHECK_EQ(beta_avx, beta_scalar);
+
+    const TempPath path("-v5-rg.nnue");
+    CHECK_MSG(model->save(path.string(), error), error);
+    const auto loaded = NnueModel::load(path.string(), error);
+    CHECK_MSG(loaded != nullptr, error);
+    if (!loaded) return;
+    CHECK(loaded->has_rg_head());
+    NnueAccumulator loaded_acc;
+    loaded->refresh(game, loaded_acc, nullptr);
+    int beta_loaded = 0;
+    CHECK_EQ(loaded->evaluate(game, loaded_acc, &beta_loaded), eval_scalar);
+    CHECK_EQ(beta_loaded, beta_scalar);
+}
+
 }  // namespace

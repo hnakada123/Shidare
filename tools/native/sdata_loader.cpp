@@ -267,4 +267,36 @@ int sdata_next_batch(void* handle,
     return n;
 }
 
+// 既存 ABI を保った拡張版: 各サンプルの packed (file_idx << 40 | record_idx) も返す（RG/PINN サイドカー同期用）。
+int sdata_next_batch_with_refs(void* handle,
+                               int batch_size,
+                               int mirror_prob_pct,
+                               std::int32_t* stm_indices,
+                               std::int64_t* stm_offsets,
+                               std::int32_t* nstm_indices,
+                               std::int64_t* nstm_offsets,
+                               std::int32_t max_indices,
+                               std::int32_t* out_stm_len,
+                               std::int32_t* out_nstm_len,
+                               std::int64_t* buckets,
+                               float* scores,
+                               float* wdls,
+                               std::uint64_t* out_refs) {
+    auto* reader = static_cast<SdataReader*>(handle);
+    if (!reader || reader->cursor >= reader->order().size() || batch_size <= 0) {
+        if (out_stm_len) *out_stm_len = 0;
+        if (out_nstm_len) *out_nstm_len = 0;
+        return 0;
+    }
+    const std::size_t start_cursor = reader->cursor;
+    const int n = sdata_next_batch(handle, batch_size, mirror_prob_pct,
+                                   stm_indices, stm_offsets, nstm_indices, nstm_offsets,
+                                   max_indices, out_stm_len, out_nstm_len, buckets, scores, wdls);
+    if (out_refs && n > 0) {
+        const auto& order = reader->order();
+        std::memcpy(out_refs, order.data() + start_cursor, static_cast<std::size_t>(n) * sizeof(std::uint64_t));
+    }
+    return n;
+}
+
 }  // extern "C"

@@ -416,6 +416,9 @@ void Search::Run::iterate(bool split) {
 
     for (int depth = 1; depth <= options_.max_depth; ++depth) {
         if (coordinator_should_stop(split)) break;
+        if (shared_.lazy_smp && options_.use_replica_tempering) {
+            main_.consume_replica_discovery(root_);
+        }
         main_.set_iteration_depth(depth);
         if (split) {
             for (std::size_t i = 0; i < worker_count_; ++i) worker(i).set_iteration_depth(depth);
@@ -479,6 +482,11 @@ void Search::Run::iterate(bool split) {
         result_.completed_depth = depth;
         if (shared_.lazy_smp && depth <= kMaxDepth) {
             shared_.completed_depths[static_cast<std::size_t>(depth)].fetch_add(1, std::memory_order_relaxed);
+            if (options_.use_replica_tempering) {
+                shared_.main_best_score.store(best_score, std::memory_order_relaxed);
+                shared_.main_completed_depth.store(depth, std::memory_order_relaxed);
+                shared_.main_best_move_bits.store(encode_move(best_move), std::memory_order_relaxed);
+            }
         }
         result_.nodes = reported_nodes();
         result_.elapsed_ms = main_.time().elapsed_ms();
@@ -521,6 +529,7 @@ void Search::Run::iterate(bool split) {
         iteration.depth = depth;
         iteration.stable_iterations = stable_iterations;
         iteration.score_drop = score_drop;
+        iteration.score_cp = best_score;
         iteration.iteration_ms = result_.elapsed_ms - previous_iteration_ms;
         iteration.mate_found = std::abs(best_score) >= kMateThreshold;
         iteration.single_legal_move = legal_.size() == 1;
@@ -533,8 +542,58 @@ void Search::Run::iterate(bool split) {
                                                     static_cast<double>(total_nodes);
             }
         }
+        main_.time_mut().observe_iteration(iteration);
         if (main_.time().should_stop_after_iteration(iteration)) break;
         previous_iteration_ms = result_.elapsed_ms;
+    }
+
+    // 統計力学のヘルムホルツ自由エネルギー（F = U - TS）による接戦ルート手のロバスト最終選択。
+    if (options_.use_free_energy_root && multi_pv_ == 1 && !options_.limit_strength &&
+        !options_.restrict_searchmoves && result_.has_best_move && result_.completed_depth >= 5 &&
+        std::abs(result_.score_cp) < kDecisiveThreshold && legal_.size() >= 2) {
+        std::uint64_t total_prev_nodes = 0;
+        for (std::uint64_t n : previous_nodes) total_prev_nodes += n;
+        struct FeCandidate {
+            Move move;
+            int score;
+            int free_energy;
+        };
+        std::vector<FeCandidate> cands;
+        const int best_entropy = main_.root_move_entropy_bonus(root_, result_.best_move);
+        cands.push_back({result_.best_move, result_.score_cp, result_.score_cp + best_entropy});
+
+        const int min_tt_depth = std::max(2, result_.completed_depth - 4);
+        SharedTranspositionTable& tt = search_.active_tt();
+        for (std::size_t i = 0; i < legal_.size(); ++i) {
+            const Move& m = legal_[i];
+            if (m == result_.best_move) continue;
+            if (total_prev_nodes > 0 && previous_nodes[i] * 10 < total_prev_nodes) continue;
+            Position child = root_;
+            if (!child.do_move(m) || child.terminal_status().is_terminal()) continue;
+            TTEntry entry;
+            if (!tt.probe(child.position_key() ^ tt_key_salt_, entry)) continue;
+            if (entry.depth < min_tt_depth) continue;
+            const int child_score = -entry.score;
+            if (std::abs(child_score) >= kDecisiveThreshold) continue;
+            // Exact または接戦（30 cp 以内）と確認できた対抗手のみ比較対象にする。
+            if (entry.bound == BoundType::Exact && child_score >= result_.score_cp - 30) {
+                const int ent = main_.root_move_entropy_bonus(root_, m);
+                cands.push_back({m, child_score, child_score + ent});
+            }
+        }
+        if (cands.size() >= 2) {
+            const auto best_it = std::max_element(cands.begin(), cands.end(),
+                [](const FeCandidate& a, const FeCandidate& b) {
+                    if (a.free_energy != b.free_energy) return a.free_energy < b.free_energy;
+                    return a.score < b.score;
+                });
+            if (best_it->move != result_.best_move) {
+                result_.best_move = best_it->move;
+                result_.score_cp = best_it->score;
+                result_.pv = main_.build_pv(root_, result_.best_move,
+                                            pv_length(result_.completed_depth, result_.score_cp));
+            }
+        }
     }
 }
 
@@ -611,7 +670,11 @@ RootPass Search::Run::search_root_split(std::vector<RootMove>& root_moves, int d
 void Search::Run::run_lazy_smp() {
     shared_.lazy_smp = true;
     shared_.worker_count = worker_count_;
-    for (std::size_t i = 1; i < worker_count_; ++i) worker(i).set_lazy_helper(true);
+    main_.configure_replica_temp(worker_count_);
+    for (std::size_t i = 1; i < worker_count_; ++i) {
+        worker(i).set_lazy_helper(true);
+        worker(i).configure_replica_temp(worker_count_);
+    }
     main_.set_count_shared_nodes(true);
     struct Cleanup {
         Run& run;
@@ -650,16 +713,17 @@ void Search::Run::vote_lazy_results() {
         Move move;
         int score;
         int depth;
+        int temp_band;
     };
     std::vector<Vote> votes;
     votes.reserve(worker_count_);
     if (result_.has_best_move && result_.completed_depth > 0) {
-        votes.push_back({result_.best_move, result_.score_cp, result_.completed_depth});
+        votes.push_back({result_.best_move, result_.score_cp, result_.completed_depth, 0});
     }
     for (std::size_t i = 1; i < worker_count_; ++i) {
         const auto& completed = worker(i).lazy_result();
         if (completed.depth > 0 && completed.best_move.is_valid()) {
-            votes.push_back({completed.best_move, completed.score, completed.depth});
+            votes.push_back({completed.best_move, completed.score, completed.depth, completed.temp_band});
         }
     }
     if (votes.size() < 2) return;
@@ -679,13 +743,25 @@ void Search::Run::vote_lazy_results() {
         const int vote_offset = main_.eval().params().smp_vote_offset;
         // 同じ手の票は、その手が最初に現れた位置に集める。
         std::vector<std::int64_t> move_weights(votes.size(), 0);
+        std::vector<bool> has_cold(votes.size(), false);
+        std::vector<bool> has_hot(votes.size(), false);
         for (std::size_t i = 0; i < votes.size(); ++i) {
             const std::int64_t weight = static_cast<std::int64_t>(clamped(votes[i].score) - min_score + vote_offset) *
                                         static_cast<std::int64_t>(votes[i].depth);
             for (std::size_t j = 0; j < votes.size(); ++j) {
                 if (votes[j].move == votes[i].move) {
                     move_weights[j] += weight;
+                    if (votes[i].temp_band <= 0) has_cold[j] = true;
+                    if (votes[i].temp_band >= 1) has_hot[j] = true;
                     break;
+                }
+            }
+        }
+        if (options_.use_replica_tempering) {
+            // 低温（深掘り）と高温（障壁緩和）の双方が一致して支持する手＝広い谷にある真の好手へ合意ボーナス。
+            for (std::size_t j = 0; j < votes.size(); ++j) {
+                if (has_cold[j] && has_hot[j]) {
+                    move_weights[j] = (move_weights[j] * 6) / 5;
                 }
             }
         }

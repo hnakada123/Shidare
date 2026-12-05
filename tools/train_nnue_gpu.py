@@ -52,17 +52,22 @@ def compute_loss(
     eval_weight: float | torch.Tensor,
     cp_loss_weight: float,
     loss_type: str = "bce",
+    sample_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     eval_wdl = torch.sigmoid(score_cp / EVAL_SCALE)
     target = eval_weight * eval_wdl + (1.0 - eval_weight) * game_wdl
     if loss_type == "sf25":
         pred_wdl = torch.sigmoid(pred_logit)
-        main_loss = torch.pow((pred_wdl - target).abs() + 1e-7, 2.5).mean()
+        elem_loss = torch.pow((pred_wdl - target).abs() + 1e-7, 2.5)
     elif loss_type == "wdl_mse":
         pred_wdl = torch.sigmoid(pred_logit)
-        main_loss = F.mse_loss(pred_wdl, target)
+        elem_loss = (pred_wdl - target).pow(2)
     else:
-        main_loss = F.binary_cross_entropy_with_logits(pred_logit, target)
+        elem_loss = F.binary_cross_entropy_with_logits(pred_logit, target, reduction="none")
+    if sample_weight is not None:
+        main_loss = (elem_loss * sample_weight).sum() / sample_weight.sum().clamp_min(1e-6)
+    else:
+        main_loss = elem_loss.mean()
     if cp_loss_weight > 0.0:
         cp_anchor = F.huber_loss(pred_logit, score_cp / EVAL_SCALE, delta=2.0)
         loss = main_loss + cp_loss_weight * cp_anchor
@@ -70,6 +75,58 @@ def compute_loss(
         loss = main_loss
     cp_mae = (pred_logit * EVAL_SCALE - score_cp).abs().mean()
     return loss, cp_mae
+
+
+def niche_sample_weights(buckets: torch.Tensor, scores: torch.Tensor, niche_mode: str) -> torch.Tensor | None:
+    """生態学・多ニッチ亜種育成用の選択圧重み。standard なら None（一様）。"""
+    if niche_mode == "aggressive":
+        # 急戦・終盤寄せ合い特化亜種: 終盤バケットと勝敗が動く急所局面を重視。
+        b_w = 0.70 + 0.14 * buckets.float()
+        s_w = 1.0 + 0.35 * torch.sigmoid((scores.abs() - 350.0) / 200.0)
+        return b_w * s_w
+    if niche_mode == "defensive":
+        # 堅陣・持久戦・均衡局面特化亜種: 序中盤と接戦局面の正確な大局観を重視。
+        b_w = 1.35 - 0.10 * buckets.float()
+        s_w = 1.0 + 0.45 * torch.exp(-(scores / 450.0).pow(2))
+        return b_w * s_w
+    return None
+
+
+def load_sidecars(paths, dtype, cols=1):
+    """各 .sdata に対応する mmap サイドカー配列のリストを返す（'-' や空文字は None）。"""
+    if not paths:
+        return None
+    arrays = []
+    for p in paths:
+        if not p or p == "-":
+            arrays.append(None)
+        else:
+            arr = np.memmap(p, dtype=dtype, mode="r")
+            if cols > 1:
+                arr = arr.reshape(-1, cols)
+            arrays.append(arr)
+    return arrays
+
+
+def gather_sidecar(sidecars, refs: np.ndarray, cols: int = 1):
+    """packed refs=(file_idx<<40 | rec_idx) からサイドカー値と有効マスクを高速抽出する。"""
+    n = len(refs)
+    out = np.zeros((n, cols) if cols > 1 else (n,), dtype=np.float32)
+    mask = np.zeros(n, dtype=np.float32)
+    fidxs = (refs >> np.uint64(40)).astype(np.int64)
+    ridxs = (refs & np.uint64((1 << 40) - 1)).astype(np.int64)
+    for fi, arr in enumerate(sidecars):
+        if arr is None:
+            continue
+        sel = (fidxs == fi)
+        if np.any(sel):
+            idx = ridxs[sel]
+            valid = idx < len(arr)
+            if np.any(valid):
+                pos = np.flatnonzero(sel)[valid]
+                out[pos] = arr[idx[valid]].astype(np.float32)
+                mask[pos] = 1.0
+    return out, mask
 
 
 @dataclass
@@ -167,19 +224,42 @@ def to_device(batch, device):
     return tuple(torch.from_numpy(array).to(device, non_blocking=True) for array in batch)
 
 
-def train_epoch(model, reader, optimizers, stage, args, device):
+def train_epoch(model, reader, optimizers, stage, args, device, rg_sidecars=None, pinn_sidecars=None):
     """One pass over the shuffled training set; returns (mean loss, mean cp MAE, positions)."""
     use_fact = model.ft_base is not None
     decay_every = max(1, 32768 // args.batch_size)
+    need_aux = bool(rg_sidecars or pinn_sidecars)
     model.train()
     loss_sum = mae_sum = 0.0
     count = 0
     for step, batch in enumerate(reader.batches(prefetch=4), 1):
-        stm_i, stm_o, nstm_i, nstm_o, buckets, scores, wdls = to_device(batch, device)
+        refs = batch[7] if len(batch) > 7 else None
+        stm_i, stm_o, nstm_i, nstm_o, buckets, scores, wdls = to_device(batch[:7], device)
         optimizers.zero_grad()
-        pred = model(stm_i, stm_o, nstm_i, nstm_o, buckets, use_spec=stage.use_spec, use_bucket_deltas=True)
+        if need_aux:
+            pred, aux = model(stm_i, stm_o, nstm_i, nstm_o, buckets, use_spec=stage.use_spec,
+                              use_bucket_deltas=True, return_aux=True)
+        else:
+            pred = model(stm_i, stm_o, nstm_i, nstm_o, buckets, use_spec=stage.use_spec, use_bucket_deltas=True)
+            aux = {}
         weight = search_eval_weight(buckets, args.eval_weight, args.endgame_eval_weight)
-        loss, mae = compute_loss(pred, scores, wdls, weight, args.cp_loss_weight, args.loss_type)
+        sw = niche_sample_weights(buckets, scores, args.niche_mode)
+        loss, mae = compute_loss(pred, scores, wdls, weight, args.cp_loss_weight, args.loss_type, sample_weight=sw)
+        if rg_sidecars and refs is not None and "rg_beta" in aux and args.rg_loss_weight > 0.0:
+            shallow_np, mask_np = gather_sidecar(rg_sidecars, refs, cols=1)
+            mask_t = torch.from_numpy(mask_np).to(device, non_blocking=True)
+            if mask_t.sum().item() > 0.5:
+                shallow_t = torch.from_numpy(shallow_np).to(device, non_blocking=True)
+                beta_target = (scores - shallow_t).clamp(-900.0, 900.0) / EVAL_SCALE
+                rg_elem = F.huber_loss(aux["rg_beta"], beta_target, delta=1.5, reduction="none")
+                loss = loss + args.rg_loss_weight * ((rg_elem * mask_t).sum() / mask_t.sum().clamp_min(1.0))
+        if pinn_sidecars and refs is not None and "pinn" in aux and args.pinn_loss_weight > 0.0:
+            pinn_np, mask_np = gather_sidecar(pinn_sidecars, refs, cols=2)
+            mask_t = torch.from_numpy(mask_np).to(device, non_blocking=True)
+            if mask_t.sum().item() > 0.5:
+                pinn_t = torch.from_numpy(pinn_np).to(device, non_blocking=True)
+                pinn_elem = F.huber_loss(aux["pinn"], pinn_t, delta=1.0, reduction="none").mean(dim=1)
+                loss = loss + args.pinn_loss_weight * ((pinn_elem * mask_t).sum() / mask_t.sum().clamp_min(1.0))
         loss.backward()
         if (optimizers.spec is not None and stage.use_spec and args.spec_psqt_grad_scale != 1.0
                 and model.ft_spec.weight.grad is not None):
@@ -212,7 +292,7 @@ def apply_decoupled_decay(model, optimizers, stage, args, steps):
             model.ft_spec.weight.mul_(max(0.0, 1.0 - steps * spec_lr * args.spec_wd))
 
 
-def evaluate(model, reader, use_spec, args, device):
+def evaluate(model, reader, use_spec, args, device, rg_sidecars=None, pinn_sidecars=None):
     """Mean validation (loss, cp MAE) in file order; (0, 0) without validation data."""
     if reader.count <= 0:
         return 0.0, 0.0
@@ -222,7 +302,7 @@ def evaluate(model, reader, use_spec, args, device):
     count = 0
     with torch.no_grad():
         for batch in reader.batches(prefetch=2):
-            stm_i, stm_o, nstm_i, nstm_o, buckets, scores, wdls = to_device(batch, device)
+            stm_i, stm_o, nstm_i, nstm_o, buckets, scores, wdls = to_device(batch[:7], device)
             pred = model(stm_i, stm_o, nstm_i, nstm_o, buckets, use_spec=use_spec, use_bucket_deltas=True)
             weight = search_eval_weight(buckets, args.eval_weight, args.endgame_eval_weight)
             loss, mae = compute_loss(pred, scores, wdls, weight, args.cp_loss_weight, args.loss_type)
@@ -288,14 +368,23 @@ def train(args):
     use_kzone = use_fact and (not args.no_kzone)
     warmup_epochs = args.warmup_epochs if (use_fact and not args.resume) else 0
 
+    rg_sidecars = load_sidecars(args.rg_sidecars, np.int16, cols=1)
+    pinn_sidecars = load_sidecars(args.pinn_sidecars, np.float32, cols=2)
+    need_refs = bool(rg_sidecars or pinn_sidecars)
+    if rg_sidecars and len(rg_sidecars) != len(args.data):
+        raise ValueError('--rg-sidecars must have one entry per --data file (use "-" for files without sidecar)')
+    if pinn_sidecars and len(pinn_sidecars) != len(args.data):
+        raise ValueError('--pinn-sidecars must have one entry per --data file (use "-" for files without sidecar)')
+
     lib = sdata.load_library(library)
     with sdata.SdataReader(lib, args.data, args.batch_size, False, args.val_percent, args.mirror_prob,
-                           args.seed, weights=args.data_weights) as train_data, \
+                           args.seed, weights=args.data_weights, return_refs=need_refs) as train_data, \
             sdata.SdataReader(lib, args.data, args.batch_size, True, args.val_percent, 0,
-                              args.seed + 1) as val_data:
+                              args.seed + 1, return_refs=need_refs) as val_data:
         fact_desc = "base+krel+kzone+king" if use_kzone else "base+krel+king"
         print(
             f"{LOG} device={device} l1_half={args.l1_half} l2={args.l2} act={args.activation} "
+            f"rg={bool(rg_sidecars)} pinn={bool(pinn_sidecars)} niche={args.niche_mode} "
             f"factorizer={use_fact}({fact_desc}) "
             f"train={train_data.count:,} val={val_data.count:,} batch={args.batch_size} "
             f"epochs={args.epochs} (warmup={warmup_epochs}) base_lr={args.base_lr} lr={args.lr} "
@@ -313,11 +402,14 @@ def train(args):
             use_kzone=use_kzone,
             l2=args.l2,
             activation=args.activation,
+            rg_head=bool(rg_sidecars),
+            pinn_head=bool(pinn_sidecars),
         ).to(device)
         if args.resume:
             ckpt = torch.load(args.resume, map_location=device, weights_only=True)
-            model.load_state_dict(ckpt["model"])
-            print(f"{LOG} resumed weights from {args.resume}", flush=True)
+            missing, unexpected = model.load_state_dict(ckpt["model"], strict=not (rg_sidecars or pinn_sidecars))
+            print(f"{LOG} resumed weights from {args.resume} (missing={len(missing)}, unexpected={len(unexpected)})",
+                  flush=True)
 
         def save(use_spec, epoch, val_loss, **extra):
             """Export the model (and the checkpoint) after a validation improvement."""
@@ -350,9 +442,11 @@ def train(args):
             for epoch in stage.epochs:
                 epoch_start = time.perf_counter()
                 train_data.shuffle(args.seed + epoch * 10007)
-                train_loss, train_mae, trained = train_epoch(model, train_data, optimizers, stage, args, device)
+                train_loss, train_mae, trained = train_epoch(
+                    model, train_data, optimizers, stage, args, device, rg_sidecars, pinn_sidecars)
                 val_loss, val_mae = ((train_loss, train_mae) if val_data.count <= 0
-                                     else evaluate(model, val_data, stage.use_spec, args, device))
+                                     else evaluate(model, val_data, stage.use_spec, args, device,
+                                                   rg_sidecars, pinn_sidecars))
                 elapsed = time.perf_counter() - epoch_start
                 pos_per_sec = trained / max(1e-6, elapsed)
                 improved = val_loss < best_val_loss
@@ -476,6 +570,12 @@ def argument_parser():
     parser.add_argument("--patience", type=int, default=4, help="Early stopping patience in Stage 2 (0=disabled)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--rg-sidecars", nargs="+", help="Per-file int16 shallow-eval sidecar paths ('-' to mask) for SHIDNN01 v5 RG head")
+    parser.add_argument("--rg-loss-weight", type=float, default=0.15, help="Huber loss weight for RG beta head")
+    parser.add_argument("--pinn-sidecars", nargs="+", help="Per-file float32x2 king-percolation sidecar paths ('-' to mask) for PINN aux head")
+    parser.add_argument("--pinn-loss-weight", type=float, default=0.05, help="Huber loss weight for PINN percolation aux head")
+    parser.add_argument("--niche-mode", choices=["standard", "aggressive", "defensive"], default="standard",
+                        help="Ecological niche selection pressure for multi-species coevolution training")
     parser.add_argument("--summary-json", default="", help="Optional JSON summary output path")
     parser.add_argument("--force", action="store_true", help="Replace a frozen manifest with a different configuration")
     return parser
