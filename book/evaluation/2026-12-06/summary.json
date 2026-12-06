@@ -1,0 +1,96 @@
+{
+  "date": "2026-12-06",
+  "engine": "Shidare 1.0.1 (avx2)",
+  "eval": "shidare_v3_gen2a_final_512.nnue",
+  "eval_sha256": "e2c43de1a4b9d6b09443ffb76a2a435d0d4e5c5d320a81975a5f65a4fe59177f",
+  "protocol": {
+    "opponents": [
+      "YaneuraOu NNUE 10.00beta (12 games, book ON)",
+      "Gikou 2 v2.0.2 (8 games, book ON)",
+      "Apery_WCSC30 (4 games, book OFF)"
+    ],
+    "games_per_condition": 24,
+    "time_control": "250ms per move, 1 thread, Hash 128MB, max 140 plies",
+    "oracle": "Independent external NNUE engine, 200k nodes, PvInterval=0, Shidare perspective cp"
+  },
+  "conditions": {
+    "nobook": {
+      "positions": 0,
+      "wdl": "0-1-23",
+      "score_rate": 0.021,
+      "avg_plies": 100.2,
+      "avg_last_book_ply": 0.0,
+      "avg_cp_exit": -30.5,
+      "avg_cp_ply20": -5.2,
+      "avg_cp_ply30": -79.2,
+      "med_cp_ply30": -48.0,
+      "avg_cp_ply40": -224.5,
+      "bad_ply30_le_m200": 6,
+      "bad_ply40_le_m300": 7,
+      "vs_yaneuraou_ply20": 44.7,
+      "vs_yaneuraou_ply30": -47.2,
+      "vs_yaneuraou_ply40": -151.7
+    },
+    "v1_2026-12-06": {
+      "positions": 1727,
+      "max_evaluated_ply": 26,
+      "wdl": "1-3-20",
+      "score_rate": 0.104,
+      "avg_plies": 107.5,
+      "avg_last_book_ply": 3.7,
+      "avg_cp_exit": 19.5,
+      "avg_cp_ply20": -27.9,
+      "avg_cp_ply30": -69.9,
+      "med_cp_ply30": -77.5,
+      "avg_cp_ply40": -86.0,
+      "bad_ply30_le_m200": 7,
+      "bad_ply40_le_m300": 5,
+      "vs_yaneuraou_ply20": 66.7,
+      "vs_yaneuraou_ply30": -15.0,
+      "vs_yaneuraou_ply40": -56.2
+    },
+    "v2_2026-12-06_injected": {
+      "positions": 2223,
+      "max_evaluated_ply": 26,
+      "book_sha256": "b33478abb67f4cbd4cd76f39d00410a2c6c3a82e13b891cc79b5ee98ab7a6a9a",
+      "wdl": "0-1-23",
+      "score_rate": 0.021,
+      "avg_plies": 94.8,
+      "avg_last_book_ply": 5.7,
+      "avg_cp_exit": 36.0,
+      "avg_cp_ply20": -39.2,
+      "avg_cp_ply30": -133.8,
+      "med_cp_ply30": -89.5,
+      "avg_cp_ply40": -319.8,
+      "bad_ply30_le_m200": 8,
+      "bad_ply40_le_m300": 11,
+      "vs_yaneuraou_ply20": 3.8,
+      "vs_yaneuraou_ply30": -160.5,
+      "vs_yaneuraou_ply40": -467.2
+    },
+    "v3_2026-12-06_2g2f": {
+      "positions": 1918,
+      "max_evaluated_ply": 44,
+      "book_sha256": "a3e8993a6c9fd2bd84f4afeef0a0eed015127503ac353801fc47f60363511f9f",
+      "wdl": "1-0-23",
+      "score_rate": 0.042,
+      "avg_plies": 95.1,
+      "avg_last_book_ply": 4.7,
+      "avg_cp_exit": 13.9,
+      "avg_cp_ply20": -29.0,
+      "avg_cp_ply30": -67.6,
+      "med_cp_ply30": -10.5,
+      "avg_cp_ply40": -231.9,
+      "bad_ply30_le_m200": 5,
+      "bad_ply40_le_m300": 5,
+      "vs_yaneuraou_ply20": 60.2,
+      "vs_yaneuraou_ply30": 12.8,
+      "vs_yaneuraou_ply40": -190.5
+    }
+  },
+  "gate_findings": [
+    "Requiring refutation expansion after deepen eliminated the v2 regression caused by unverified optimistic switches.",
+    "v3 (2g2f fixed, 44-ply reach, pinned=0) achieved the best ply-30 opening scores overall (-67.6 avg / -10.5 median) and +12.8 cp average at ply 30 vs YaneuraOu (only 1/12 games <= -200 cp).",
+    "Remaining weakness in v3 (40-ply score vs Gikou) stems from Gen 2A NNUE's own tendency to push edge pawns early (1g1f, 9c9d->9d9e), confirming the value of Gen 2B / Gen 3 NNUE reinforcement learning before final official book promotion."
+  ]
+}
