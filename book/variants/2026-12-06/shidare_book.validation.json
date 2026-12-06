@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "source_type": "self-search",
+  "book_sha256": "b33478abb67f4cbd4cd76f39d00410a2c6c3a82e13b891cc79b5ee98ab7a6a9a",
+  "provenance_sha256": "aa07d8f18b49efb2073cb2601538859319c183339f6b6451887d9d87e8f28597",
+  "referee_sha256": "58978b317d87491bec0f62f9024614d871b1457997c2e9e430d7a0b055893e70",
+  "checked_positions": 2223,
+  "checked_candidates_and_ponder": 2223,
+  "analysis_and_filter_consistent": true,
+  "limitation": "Legal replay uses Shidare Position; this is not an independent strength evaluation"
+}

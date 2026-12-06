@@ -1361,6 +1361,16 @@ def cmd_export(args):
         book_sha = hashlib.sha256(content).hexdigest()
         is_shidare_only = any(line.startswith('id name Shidare') for line in meta['engine_identity'])
 
+        repo_root = Path(__file__).resolve().parents[1]
+        raw_code_hashes = code_fingerprint(__file__)
+        code_hashes = {}
+        for path_str, digest in sorted(raw_code_hashes.items()):
+            try:
+                rel = Path(path_str).relative_to(repo_root).as_posix()
+            except ValueError:
+                rel = Path(path_str).name
+            code_hashes[rel] = digest
+
         report = {
             'schema_version': SCHEMA_VERSION,
             'source_type': 'self-search',
@@ -1376,7 +1386,7 @@ def cmd_export(args):
             'eval_sha256': meta.get('eval_sha256'),
             'eval_loaded_lines': meta.get('eval_loaded_lines', []),
             'total_searches': meta.get('total_searches', 0),
-            'code_sha256': code_fingerprint(__file__),
+            'code_sha256': code_hashes,
             'export_settings': {
                 'max_candidates': args.max_candidates,
                 'export_margin_cp': args.export_margin,
