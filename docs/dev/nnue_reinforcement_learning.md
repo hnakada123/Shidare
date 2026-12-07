@@ -27,9 +27,9 @@ flowchart LR
   - `build-release-avx2/`・`build-release-portable/`（`-DSHIDARE_STATIC=ON`）: 配布 ZIP 用（§8 ステップ 4）
 - **成果物の置き場所**（`work/` は Git 管理外で GitHub にも上がらない。作り直せないので消さず、別途バックアップする）:
   - `work/training/`: 自己対局データ（`.sdata`）、各世代・各実験のモデル（`shidare_v3_*.nnue`）、ゲート対局の記録（`gate_*`・`confirm_*`・`final_*`）
-  - `work/models/`: 採用したモデル（現在は `shidare_v3_gen2a_final_512.nnue`）。1 ファイル 100 MB を超えて Git に入らないので、GitHub のモデル用リリース（プレリリース。現在はタグ `nnue-gen2a-final`）にも置き、名前と SHA-256 を `tools/nnue_models.json` に記録している。clone しただけの PC では `tools/fetch_model.py` で取得する（§8 ステップ 4）
-  - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`）
-  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。v1.0.0 として GitHub に公開しているのは、Gen 2A 最終モデルを同梱した `shidare-1.0.0-linux-x86_64-avx2.zip`・`shidare-1.0.0-linux-x86_64-portable.zip`。2026-12-03 にビルド種別入りのフォルダー名で作り直して差し替えた（実行ファイル・NNUE・README は `v1.0.0` タグ時点のまま）。差し替え前の ZIP（展開先はどちらも `shidare-1.0.0-linux-x86_64-release/`）は `work/release/superseded-v1.0.0/` に残している。名前に版のない `shidare-linux-x86_64-*.zip`（2026-12-02 作成）は LICENSE を含まない公開前の ZIP
+  - `work/models/`: 採用したモデル（現在は Gen 2B-TD35 モデル `shidare_v3_gen2b_td35_512.nnue`、旧 Gen 2A 最終モデル `shidare_v3_gen2a_final_512.nnue` も併存）。1 ファイル 100 MB を超えて Git に入らないので、GitHub のモデル用リリース（プレリリース。現在はタグ `nnue-gen2b-td35`、旧版 `nnue-gen2a-final`）にも置き、名前と SHA-256 を `tools/nnue_models.json` に記録している。clone しただけの PC では `tools/fetch_model.py` で取得する（§8 ステップ 4）
+  - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`・`midgame-verify/`・`gen2b-today/`）
+  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。`v1.0.0`・`v1.0.1` は Gen 2A 最終モデルを同梱（`v1.0.1` から Windows / macOS 対応）、`v1.0.2` は Gen 2B-TD35 モデルを同梱（2026-12-07 に Linux 版を先行公開、Windows / macOS 版は後日追加予定）。`v1.0.0` 差し替え前の ZIP は `work/release/superseded-v1.0.0/` に残している
   - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
   - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON が指す学習ファイルは、現在の `work/training/` で同名のファイルを参照する
 
@@ -207,34 +207,39 @@ Gen 2A データの活用方法について、以下の 4 方式を比較検証�
 
 ---
 
-## 8. 次世代学習（Gen 2B / Gen 3 以降）の再現・継続手順
+## 8. 次世代学習（Gen 3 以降）の再現・継続手順
 
-現在のエンジン実行速度は外部参照エンジンの 85〜90% に到達しており、残る棋力差の主因は **NNUE の学習局面数（現在 3,535 万局面）** とそれに伴う探索枝刈り精度です。以下の手順でそのまま Gen 2B 以降の継続強化学習を回せます。
+> **2026-12-07 更新**: Gen 2B（300 万局面・10,000 ノード、累計 3,835 万局面）＋全世代一貫 Retrace TD(λ)（`td_blend=0.35`）による **`shidare_v3_gen2b_td35_512.nnue`** を正式採用・`v1.0.2` に反映済みです（詳細は [`docs/dev/gen2b_td_2026_12_07.md`](gen2b_td_2026_12_07.md)）。以下の手順でそのまま Gen 3A 以降の継続強化学習を回せます。
 
-### ステップ 1: 深探索自己対局データの追加生成（例: Gen 2B・10,000 ノード・800 万局面）
+### ステップ 1: 深探索自己対局データの追加生成（例: Gen 3A・12,000 ノード・1,000 万局面）
 ```bash
 ./build-avx2/shidare_datagen \
-  --output work/training/gen2b_deep10k.sdata \
-  --eval-file work/models/shidare_v3_gen2a_final_512.nnue \
-  --positions 8000000 \
+  --output work/training/gen3a_deep12k.sdata \
+  --eval-file work/models/shidare_v3_gen2b_td35_512.nnue \
+  --opening-sfens work/training/gen2b_openings.sfen \
+  --positions 10000000 \
   --threads 13 \
-  --nodes 10000 \
+  --nodes 12000 \
   --depth 18 \
   --hash-mb 8 \
-  --min-random-plies 2 \
-  --max-random-plies 5 \
+  --min-random-plies 1 \
+  --max-random-plies 2 \
   --min-record-ply 14 \
   --random-move-prob 0.16 \
   --opening-eval-limit 500 \
-  --record-prob 0.70 \
+  --record-prob 0.75 \
   --adjudicate-cp 2500 \
   --adjudicate-count 5 \
   --score-limit 3500 \
-  --seed 20260701
+  --seed 2026121001
 ```
 
-### ステップ 2: 全ユニーク局面結合＋SWA-4 による GPU 学習
+### ステップ 2: Retrace TD(λ) サイドカー生成 ＋ 全ユニーク局面 1× 均等結合・SWA-4 による GPU 学習
 ```bash
+python3 tools/build_td_sidecars.py \
+  --input work/training/gen3a_deep12k.sdata \
+  --output work/training/td_sidecars/gen3a_deep12k.sdata.td.i16
+
 .venv-gpu/bin/python tools/train_nnue_gpu.py \
   --data work/training/gen0_bootstrap.sdata \
          work/training/gen0_boot2_clean.sdata \
@@ -243,19 +248,31 @@ Gen 2A データの活用方法について、以下の 4 方式を比較検証�
          work/training/gen1b_selfplay.sdata \
          work/training/gen2a_deep8k.sdata \
          work/training/gen2b_deep10k.sdata \
-  --output work/training/shidare_v3_gen2b_512.nnue \
-  --checkpoint work/training/shidare_v3_gen2b_512.pt \
-  --summary-json work/training/shidare_v3_gen2b_512.json \
+         work/training/gen3a_deep12k.sdata \
+  --td-sidecars work/training/td_sidecars/gen0_bootstrap.sdata.td.i16 \
+                work/training/td_sidecars/gen0_boot2_clean.sdata.td.i16 \
+                work/training/td_sidecars/gen0_boot3_d6.sdata.td.i16 \
+                work/training/td_sidecars/gen1a_selfplay.sdata.td.i16 \
+                work/training/td_sidecars/gen1b_selfplay.sdata.td.i16 \
+                work/training/td_sidecars/gen2a_deep8k.sdata.td.i16 \
+                work/training/td_sidecars/gen2b_deep10k.sdata.td.i16 \
+                work/training/td_sidecars/gen3a_deep12k.sdata.td.i16 \
+  --td-blend 0.35 \
+  --output work/training/shidare_v3_gen3a_td35_512.nnue \
+  --checkpoint work/training/shidare_v3_gen3a_td35_512.pt \
+  --summary-json work/training/shidare_v3_gen3a_td35_512.json \
   --l1-half 512 --l2 32 --activation pairwise --no-kzone \
   --epochs 5 --warmup-epochs 0 --batch-size 16384 \
   --lr 2.5e-3 --min-lr 2e-5 \
   --spec-lr 1.5e-3 --spec-eps 8e-7 --spec-psqt-grad-scale 0.08 \
   --spec-wd 0.025 --krel-wd 0.08 \
   --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce \
-  --swa-epochs 4 --patience 0 --seed 20260710
+  --swa-epochs 4 --patience 0 --seed 2026121010
 ```
 
-`--data-weights` には `--data` と同じ順で各ファイルの倍率を指定できます。たとえば旧世代・新世代の2ファイルに `--data-weights 0.5 2` を指定すると、各エポックで旧世代の訓練局面の半数を重複なしで無作為抽出し、新世代の訓練局面を各2回使います。抽出後に両世代を混ぜてシャッフルします。検証には全ファイルから対局IDで分けた検証局面を1回ずつ使います。各ファイルのエポックあたりの訓練件数はサマリーJSONの `train_positions_per_file` に記録されます。
+> **重要（Gen 2B 検証の知見）**: `--data-weights` による世代重み付け（例: `0.5..1.8`）は `HalfKA_hm` の過学習ギャップを広げて大きく悪化（`-83 Elo`）し、また一部世代のみへの TD(λ) 適用や部分データでの 1ep ポリッシュも実時間対局で悪化することが確認されています。**全ユニーク局面を 1× 均等結合し、全ファイル一貫で Retrace TD(λ) を適用する**のが最良レシピです。
+
+`--data-weights` 自体はオプションとして残しており、`--data` と同じ順で各ファイルの倍率を指定できます（抽出後に全世代を混ぜてシャッフルし、検証には全ファイルから対局 ID で分けた検証局面を 1 回ずつ使います。各ファイルのエポックあたりの訓練件数はサマリー JSON の `train_positions_per_file` に記録されます）。
 
 `--eval-weight 0.94 --endgame-eval-weight 0.70` を指定すると、探索評価値から作る勝率の比重を局面の位相バケット0から7まで線形に下げます。対局結果の比重は6%から30%まで上がります。位相はエンジンと同じく持ち駒と成駒の枚数で決まります。終盤側の値を省略すると、すべてのバケットに `--eval-weight` を使います。
 
@@ -264,13 +281,13 @@ Gen 2A データの活用方法について、以下の 4 方式を比較検証�
 python3 tools/match_search.py \
   --engine build-avx2/shidare \
   --baseline build-avx2/shidare \
-  --openings work/experiments/diagnostic-next/openings-development.json \
-  --movetime 100 --threads 1 --hash-mb 64 --workers 6 \
-  --engine-option EvalFile=work/training/shidare_v3_gen2b_512.nnue \
-  --baseline-option EvalFile=work/models/shidare_v3_gen2a_final_512.nnue \
-  --output work/training/gate_gen2b_vs_gen2a
+  --openings work/training/openings_final_32p.json \
+  --time-control 2500+60 --threads 1 --hash-mb 64 --workers 8 \
+  --engine-option EvalFile=work/training/shidare_v3_gen3a_td35_512.nnue \
+  --baseline-option EvalFile=work/models/shidare_v3_gen2b_td35_512.nnue \
+  --output work/training/gate_gen3a_vs_gen2b
 
-python3 tools/validate_matches.py --output work/training/gate_gen2b_vs_gen2a
+python3 tools/validate_matches.py --output work/training/gate_gen3a_vs_gen2b
 ```
 
 ### ステップ 4: 採用と配布
@@ -356,7 +373,7 @@ README、LICENSE、バナーは作業ツリーのファイルをそのまま入�
 
 ZIP 内のフォルダー名（例: `shidare-1.0.0-linux-x86_64-avx2/`）は、版・OS・CPU・ビルド種別からできています。OS と CPU（`linux`・`windows`・`macos` と `x86_64`・`arm64`）は実行ファイルのヘッダーから、ビルド種別（avx2 / portable）は実行ファイル横の `CMakeCache.txt`（Visual Studio ではその 1 つ上）から読み取ります。そのため、ZIP を作るマシンの表記（`AMD64`・`Darwin` など）に左右されず、複数の ZIP を同じ場所に展開しても混ざりません。ビルド種別が分からない実行ファイルや `native` のビルドからは、配布用の ZIP を作りません。`--output` のファイル名もフォルダー名と同じ形にそろえます。ファイル名に版が入るので、既存の ZIP は上書きされません。
 
-同梱する NNUE は、`tools/nnue_models.json` に記録した採用中のモデル（現在は Gen 2A 最終モデル `shidare_v3_gen2a_final_512.nnue`）です。`tools/fetch_model.py` は、そのモデルを GitHub のモデル用リリースから `work/models/` に取得し、記録した SHA-256 で検証します。すでに `work/models/` にあれば検証だけをします。標準出力にはモデルのパスだけが出るので、そのまま `--eval-file` に渡します。clone しただけの PC でも、この手順でモデルがそろいます。
+同梱する NNUE は、`tools/nnue_models.json` に記録した採用中のモデル（現在は Gen 2B-TD35 モデル `shidare_v3_gen2b_td35_512.nnue`）です。`tools/fetch_model.py` は、そのモデルを GitHub のモデル用リリースから `work/models/` に取得し、記録した SHA-256 で検証します。すでに `work/models/` にあれば検証だけをします。標準出力にはモデルのパスだけが出るので、そのまま `--eval-file` に渡します。clone しただけの PC でも、この手順でモデルがそろいます。
 
 ```bash
 # Linux（macOS では linux-x86_64 を macos-arm64 などに変える）
