@@ -367,7 +367,7 @@ otool -L build-release-portable/shidare   # /usr/lib の libc++ と libSystem �
 
 #### 配布 ZIP
 
-配布 ZIP は、実行ファイルをビルドした OS の上で `work/release/` に作ります（`package_release.py` が実行ファイルを起動して版を確かめるため）。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、README（冒頭のバナー `assets/banner/` を含む）、LICENSE（GPL-3.0）、USAGE.txt、manifest.json（同梱物の SHA-256）が入ります。定跡は `--book` を指定したときだけ入ります（`book/README.md` 参照）。
+配布 ZIP は、実行ファイルをビルドした OS の上で `work/release/` に作ります（`package_release.py` が実行ファイルを起動して版を確かめるため）。ZIP には実行ファイル、`eval/shidare.nnue`（起動時の `isready` で自動的に読み込まれる）、`book/shidare_book.db` 等（`--book` 指定時。v1.0.3 以降は自己生成定跡を同梱）、README（冒頭のバナー `assets/banner/` を含む）、LICENSE（GPL-3.0）、USAGE.txt、manifest.json（同梱物の SHA-256）が入ります。
 
 README、LICENSE、バナーは作業ツリーのファイルをそのまま入れ、ZIP の中身がタグのファイルとバイト単位で同じになるようにします。リポジトリの `.gitattributes` により、テキストファイルは OS や `core.autocrlf` の設定にかかわらず LF で取り出されます。ただし、`.gitattributes` を入れる前（v1.0.1 まで）に Windows で clone した作業ツリーには、CRLF のファイルが残っています。その場合は、コミットしていない変更がない状態で `git rm -r --cached -q .` と `git reset --hard -q` を続けて実行し、LF で取り出し直します（追跡していないファイルと `work/` はそのまま残ります。`git checkout-index --force` は、前回から変わっていないファイルを書き直さないので使えません）。`package_release.py` は、README・LICENSE・SVG のバナーが CRLF だと ZIP を作りません。
 
@@ -382,6 +382,7 @@ model=$(python3 tools/fetch_model.py)
 for arch in avx2 portable; do
   python3 tools/package_release.py --engine build-release-$arch/shidare \
     --eval-file "$model" \
+    --book book/shidare_book.db \
     --output work/release/shidare-$version-linux-x86_64-$arch.zip
 done
 ```
@@ -393,6 +394,7 @@ $model = py tools\fetch_model.py
 foreach ($arch in 'avx2', 'portable') {
   py tools\package_release.py --engine build-release-$arch\Release\shidare.exe `
     --eval-file $model `
+    --book book\shidare_book.db `
     --output work\release\shidare-$version-windows-x86_64-$arch.zip
 }
 ```

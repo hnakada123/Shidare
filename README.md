@@ -11,7 +11,7 @@ C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰
 
 ## ダウンロード
 
-[Releases](https://github.com/hnakada123/Shidare/releases/latest) に、NNUE を同梱した実行ファイルの ZIP を置いています。現在配布しているのは次のとおりです。
+[Releases](https://github.com/hnakada123/Shidare/releases/latest) に、NNUE 評価関数と自己生成定跡を同梱した実行ファイルの ZIP を置いています。現在配布しているのは次のとおりです。
 
 | OS | ZIP | 選び方 |
 |---|---|---|
@@ -19,7 +19,7 @@ C++17 で実装した USI 対応の将棋エンジンです。通常探索、詰
 | Windows（x86_64） | `shidare-<版>-windows-x86_64-avx2.zip`、`shidare-<版>-windows-x86_64-portable.zip` | AVX2 対応 CPU なら avx2 版、分からなければ portable 版（avx2 版は AVX2 のない CPU では起動できません）。C++ ランタイムを静的リンクしているので、Visual C++ 再頒布可能パッケージは不要です |
 | macOS（Apple Silicon） | `shidare-<版>-macos-arm64-portable.zip` | macOS 11 以降。署名していないので、展開したあと `xattr -dr com.apple.quarantine <展開したフォルダー>` を実行してください（しないと Gatekeeper に止められ、GUI からはエンジンが起動中のまま止まって見えます）。Intel Mac 用の ZIP はありません |
 
-ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行ファイル（`shidare`。Windows では `shidare.exe`）を選びます。実行ファイルと `eval/` フォルダーの位置関係は変えないでください。配布 ZIP のない OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
+ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行ファイル（`shidare`。Windows では `shidare.exe`）を選びます。実行ファイルと `eval/`・`book/` フォルダーの位置関係は変えないでください。配布 ZIP のない OS では、後述の「[ビルドと検証](#ビルドと検証)」の手順でビルドします。
 
 ## ディレクトリ構成
 
