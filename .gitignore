@@ -18,9 +18,8 @@ __pycache__/
 *.swo
 
 # 定跡（構成は book/README.md）。
-# 再配布条件の確認が済むまで、定跡本体・局面別の由来記録はローカルに保持する。
-/book/shidare_book.db
-/book/shidare_book.positions.jsonl
+# 採用済みの自己生成定跡本体（book/shidare_book.db 等）は配布条件確認済みのため管理し、
+# 候補の本体と展開済み比較棋譜のみローカルに保持する。
 /book/variants/*/*.db
 /book/variants/*/*.positions.jsonl
 # 比較棋譜は検証済みgames.zipを保存し、展開済みの個別JSONはローカルに保持する。

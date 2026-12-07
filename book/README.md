@@ -1,6 +1,6 @@
 # 定跡（book/）
 
-Shidare の定跡を作成・評価・配布するためのディレクトリです。リポジトリは公開されているため、定跡本体をコミットするとその時点で再配布したことになります。**再配布条件が確認できるまで、定跡本体はコミットしません。** コミットするのは、定跡を再現・検証するための記録だけです。
+Shidare の定跡を作成・評価・配布するためのディレクトリです。現在の採用定跡（`book/shidare_book.db`）は外部棋譜・外部評価関数を一切使わず Shidare 自身の探索と Minimax 後退解析のみで生成した自己生成定跡（`source_type: "self-search"`、`status: "confirmed"`）であり、本体・由来記録・配布条件ファイルを含めてリポジトリに管理しています。外部棋譜から定跡を作る場合は、**再配布条件が確認できるまで定跡本体をコミットしません。**
 
 ## 構成
 
@@ -9,10 +9,11 @@ Shidare の定跡を作成・評価・配布するためのディレクトリで
 | `README.md` | このファイル | コミット |
 | `NOTICE.txt` | 出典と配布条件の説明（配布 ZIP に同梱される） | コミット |
 | `redistribution.json` | 再配布条件の確認記録（`tools/package_release.py` が検証する） | コミット |
-| `shidare_book.db` | 採用した定跡の本体（DB2016 形式） | **除外**（確認後にコミット） |
+| `shidare_book.db` | 採用した定跡の本体（DB2016 形式、自己生成・配布確認済み） | コミット |
 | `shidare_book.json` | 採用した定跡の生成レポート（SHA-256・設定・出典） | コミット |
-| `shidare_book.positions.jsonl` | 局面ごとの由来記録 | **除外**（確認後にコミット） |
-| `variants/<日付>/` | 候補の定跡 | `.json` だけコミット。`.db` と `.positions.jsonl` は除外 |
+| `shidare_book.positions.jsonl` | 局面ごとの由来記録 | コミット |
+| `shidare_book.validation.json` | `tools/validate_generated_book.py` の全局面検証結果 | コミット |
+| `variants/<日付>/` | 候補の定跡 | `.json` 等だけコミット。`.db` と `.positions.jsonl` は除外 |
 | `evaluation/<日付>/` | 比較対局・検証の結果 | 要約と `games.zip` をコミット。展開済みの `comparison/games/` は除外 |
 
 元の棋譜と `build_book.py` の作業用 SQLite は、Git 管理外の `work/book/` に置きます。
@@ -29,7 +30,7 @@ Shidare の定跡を作成・評価・配布するためのディレクトリで
    python3 tools/generate_book.py init \
      --work-db work/book/self_book.sqlite \
      --engine build-avx2/shidare \
-     --eval-file work/models/shidare_v3_gen2a_final_512.nnue \
+     --eval-file work/models/shidare_v3_gen2b_td35_512.nnue \
      --referee build-avx2/shidare_match_referee \
      --sides both --max-ply 44 --first-moves 2g2f
    ```

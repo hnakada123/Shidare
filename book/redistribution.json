@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "source_type": "self-search",
+  "checked_on": "2026-12-08",
+  "status": "confirmed",
+  "book_sha256": "0de944a235bf3b4b828688d1237bafc9f8b87fe0d74122f2afea18fcc6376080",
+  "engine_sha256": "eb73de211a4806ed1f4ccafdfbd8ff202b787ef64e09dffdc8e15d346fd7c883",
+  "eval_sha256": "fdb036730cf801c29de3afa78e40f43195a73f20db4e9cd08892c176f0b07f65",
+  "scope": "Shidare self-generated opening book (zero external corpus, zero external eval)",
+  "permission_evidence_url": "LICENSE",
+  "permission_text": "Generated exclusively by Shidare using its own evaluation function without external game records; distributed under Shidare GPL-3.0 LICENSE.",
+  "release_book_ready": true
+}

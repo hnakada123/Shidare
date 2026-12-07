@@ -137,7 +137,7 @@
       </li>
       <li>
         <h3>将棋 GUI に登録する</h3>
-        <p>GUI のエンジン登録で、Shidare の実行ファイルを選びます。定跡は実行ファイル横の <code>book/shidare_book.db</code> を読みます。リポジトリには定跡本体を含めていません。</p>
+        <p>GUI のエンジン登録で、Shidare の実行ファイルを選びます。定跡は実行ファイル横の <code>book/shidare_book.db</code> を自動で読み込みます（CMake ビルド時はリポジトリ内の自己生成定跡が自動コピーされます）。</p>
       </li>
       <li>
         <h3>評価関数を選ぶ</h3>
@@ -258,7 +258,7 @@ go mate 5000</code></pre>
       <li>棋力や段級位は、外部の対局基準に対して校正していません。棋力設定の段級位も目安です。</li>
       <li>リポジトリからビルドした <code>build/shidare</code> の横には <code>eval/</code> がないため、そのままでは HCE で動きます。</li>
       <li>NNUE のファイル形式は Shidare 独自の <code>SHIDNN01</code> です。他のエンジン向けの評価関数をそのまま <code>EvalFile</code> に指定することはできません。</li>
-      <li>定跡本体は、再配布の条件を確かめ終えるまでリポジトリに含めていません。</li>
+      <li>同梱の定跡（<code>book/shidare_book.db</code>）は外部棋譜を使わず Shidare 自身の NNUE 探索と Minimax 後退解析のみで生成した先後非対称のナロー定跡です（出典と配布条件は <code>book/NOTICE.txt</code> を参照）。</li>
       <li>USI には引き分けを返す <code>bestmove</code> がないため、千日手や持将棋で終局と判定した局面では <code>bestmove resign</code> を返します。</li>
     </ul>
     <ul class="link-grid">

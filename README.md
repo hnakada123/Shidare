@@ -33,7 +33,7 @@ ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行�
 | `assets/` | README 冒頭のバナー（`banner/`、文字をアウトライン化した SVG と 2 倍解像度の PNG。配布 ZIP と `cmake --install` にも README と同じ位置関係で入る）とアイコン（`icon/`、SVG、16〜1024px の PNG、`favicon.ico`。48px 以下は葉を省いた `shidare-icon-small.svg` から書き出す） | 管理 |
 | `docs/index.html`、`docs/assets/` | 紹介ページ（GitHub Pages 用）と、そのスタイルシート・アイコン（`assets/icon/shidare-icon-small.svg` の写し） | 管理 |
 | `docs/dev/` | 開発記録（[NNUE 強化学習の記録](docs/dev/nnue_reinforcement_learning.md)、[Gen 2B + Retrace TD(λ) の記録](docs/dev/gen2b_td_2026_12_07.md)、[今後の計画](docs/dev/future_rl_roadmap.md)） | 管理 |
-| `book/` | 定跡の生成記録と配布条件（[book/README.md](book/README.md)）。定跡本体は配布条件の確認まで除外 | 一部 |
+| `book/` | Shidare 自己生成定跡本体・生成記録・配布条件（[book/README.md](book/README.md)）。候補の本体（`variants/*/*.db`）は除外 | 一部 |
 | `build/`、`build-avx2/`、`build-release-*/` | CMake の出力（`build-release-*/` は配布 ZIP 用の静的リンクビルド）。いつ消してもよい | 除外 |
 | `work/` | 学習データ・モデル・実験記録・配布 ZIP。作り直せないので消さないこと。GitHub に上がらないため、別途バックアップを推奨。採用中の NNUE モデルは GitHub のモデル用リリースにもあり、`tools/fetch_model.py` で `work/models/` に取得できる | 除外 |
 | `.venv/`、`.venv-gpu/` | Python 仮想環境（CPU 用の NumPy/SciPy、GPU 学習用の PyTorch） | 除外 |
@@ -97,7 +97,7 @@ go btime 60000 wtime 60000 binc 1000 winc 1000
 
 `setoption name UseLearnedTsumeOrder value true` を送ると、次の `go mate` から証明数探索が学習済みの重みで王手の優先順位を決めます。既定は `false` です。
 
-定跡は実行ファイル横の `book/shidare_book.db` を使用します。現在、リポジトリに定跡本体は含まれていません（作成・管理の手順は [book/README.md](book/README.md)）。評価・探索の比較時には定跡を無効にしてください。`bench depth 5`、`bench current nodes 50000`、`perft depth 4`、`eval`、`eval features` は診断用の拡張コマンドです。`eval` の評価値は手番側視点、`eval features` の10成分は黒側視点です。
+定跡は実行ファイル横の `book/shidare_book.db` を使用します。リポジトリには Shidare 自身の NNUE 探索と Minimax 後退解析のみで生成した定跡（`book/shidare_book.db`）を含めており、ビルド時に実行ファイル横の `book/` へ自動コピーされます（作成・管理の手順は [book/README.md](book/README.md)）。評価・探索の比較時には定跡を無効にしてください。`bench depth 5`、`bench current nodes 50000`、`perft depth 4`、`eval`、`eval features` は診断用の拡張コマンドです。`eval` の評価値は手番側視点、`eval features` の10成分は黒側視点です。
 
 ## 評価モデルを読み込む
 
@@ -423,4 +423,4 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 
 ## ライセンス
 
-Shidare のソースコードは GNU General Public License v3.0 で公開しています（[LICENSE](LICENSE)）。配布 ZIP にも同じ LICENSE を同梱します。定跡データはこのライセンスの対象外で、出典と配布条件は [book/README.md](book/README.md) と `book/NOTICE.txt` に従います。
+Shidare のソースコードは GNU General Public License v3.0 で公開しています（[LICENSE](LICENSE)）。配布 ZIP にも同じ LICENSE を同梱します。定跡の出典と配布条件は [book/README.md](book/README.md) と [book/NOTICE.txt](book/NOTICE.txt) に従います（同梱の自己生成定跡は Shidare の GPL-3.0 LICENSE の下で再配布されます）。

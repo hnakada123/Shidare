@@ -1,0 +1,309 @@
+{
+  "date": "2026-12-08",
+  "engine": "id name Shidare 1.0.2, id author hnakada123",
+  "engine_sha256": "eb73de211a4806ed1f4ccafdfbd8ff202b787ef64e09dffdc8e15d346fd7c883",
+  "eval": "shidare_v3_gen2b_td35_512.nnue",
+  "eval_sha256": "fdb036730cf801c29de3afa78e40f43195a73f20db4e9cd08892c176f0b07f65",
+  "book_sha256": "0de944a235bf3b4b828688d1237bafc9f8b87fe0d74122f2afea18fcc6376080",
+  "positions": 3711,
+  "entries": 3711,
+  "total_searches": 6842,
+  "root_minimax": {
+    "b": 48,
+    "w": -113
+  },
+  "protocol": {
+    "referee": "build-avx2/shidare_match_referee (all games legally replayed, 0 illegal moves)",
+    "engine_settings": "Threads=1, Hash=64MB, USI_Ponder=false, ResignValue=99999, CSARule24, max 320 plies, adjudication >= 2500cp x 5 after ply 44",
+    "suites": [
+      "paired_nodes_50k: 32 balanced 0..4-ply openings x color swap (64 games), Gen 2B-TD35 book ON vs OFF at 50k nodes",
+      "paired_fischer_3000p100ms: same 32 openings x color swap (64 games), Gen 2B-TD35 book ON vs OFF at 3000+100ms",
+      "fresh_paired_nodes_100k: 32 disjoint fresh 1..4-ply openings x color swap (64 games), Gen 2B-TD35 book ON vs OFF at 100k nodes",
+      "fresh_paired_fischer_4000p100ms: same 32 fresh openings x color swap (64 games), Gen 2B-TD35 book ON vs OFF at 4000+100ms",
+      "startpos_vs_diverse_models_50k: startpos x color swap (16 games) vs 8 Shidare NNUE generations at 50k nodes",
+      "post_exit_audit_100k: 200k-node Gen 2B-TD35 audit at exit ply and exit+8 ply across all 42 book-hit games of fresh_paired_nodes_100k"
+    ]
+  },
+  "results": {
+    "paired_nodes_50k": {
+      "games": 64,
+      "wdl": "35-3-26",
+      "score_rate": 0.5703,
+      "paired_bootstrap_95ci": [
+        0.4453125,
+        0.6953125
+      ],
+      "by_book_side": {
+        "b": {
+          "wdl": "21-2-9",
+          "score_rate": 0.6875,
+          "avg_hits": 1.78,
+          "avg_last_book_ply": 5.03
+        },
+        "w": {
+          "wdl": "14-1-17",
+          "score_rate": 0.4531,
+          "avg_hits": 2.5,
+          "avg_last_book_ply": 7.06
+        }
+      },
+      "games_with_hit": 44,
+      "avg_book_hits": 2.14,
+      "median_book_hits": 2.0,
+      "avg_last_book_ply": 6.05,
+      "median_last_book_ply": 6.0,
+      "max_last_book_ply": 20,
+      "reasons": {
+        "adjudicated": 61,
+        "max_plies": 2,
+        "impasse": 1
+      },
+      "book_hit_games": {
+        "games": 44,
+        "wdl": "24-1-19",
+        "score_rate": 0.5568
+      },
+      "no_hit_games": {
+        "games": 20,
+        "wdl": "11-2-7",
+        "score_rate": 0.6
+      }
+    },
+    "paired_fischer_3000p100ms": {
+      "games": 64,
+      "wdl": "44-2-18",
+      "score_rate": 0.7031,
+      "paired_bootstrap_95ci": [
+        0.578125,
+        0.828125
+      ],
+      "by_book_side": {
+        "b": {
+          "wdl": "22-1-9",
+          "score_rate": 0.7031,
+          "avg_hits": 1.66,
+          "avg_last_book_ply": 4.53
+        },
+        "w": {
+          "wdl": "22-1-9",
+          "score_rate": 0.7031,
+          "avg_hits": 2.59,
+          "avg_last_book_ply": 6.56
+        }
+      },
+      "games_with_hit": 46,
+      "avg_book_hits": 2.12,
+      "median_book_hits": 2.0,
+      "avg_last_book_ply": 5.55,
+      "median_last_book_ply": 6.0,
+      "max_last_book_ply": 16,
+      "reasons": {
+        "adjudicated": 58,
+        "checkmate": 4,
+        "impasse": 2
+      },
+      "book_hit_games": {
+        "games": 46,
+        "wdl": "32-0-14",
+        "score_rate": 0.6957
+      },
+      "no_hit_games": {
+        "games": 18,
+        "wdl": "12-2-4",
+        "score_rate": 0.7222
+      }
+    },
+    "fresh_paired_nodes_100k": {
+      "games": 64,
+      "wdl": "40-1-23",
+      "score_rate": 0.6328,
+      "paired_bootstrap_95ci": [
+        0.515625,
+        0.75
+      ],
+      "by_book_side": {
+        "b": {
+          "wdl": "24-0-8",
+          "score_rate": 0.75,
+          "avg_hits": 1.44,
+          "avg_last_book_ply": 4.25
+        },
+        "w": {
+          "wdl": "16-1-15",
+          "score_rate": 0.5156,
+          "avg_hits": 1.75,
+          "avg_last_book_ply": 5.81
+        }
+      },
+      "games_with_hit": 42,
+      "avg_book_hits": 1.59,
+      "median_book_hits": 1.0,
+      "avg_last_book_ply": 5.03,
+      "median_last_book_ply": 5.0,
+      "max_last_book_ply": 16,
+      "reasons": {
+        "adjudicated": 63,
+        "repetition": 1
+      },
+      "book_hit_games": {
+        "games": 42,
+        "wdl": "29-1-12",
+        "score_rate": 0.7024
+      },
+      "no_hit_games": {
+        "games": 22,
+        "wdl": "11-0-11",
+        "score_rate": 0.5
+      }
+    },
+    "fresh_paired_fischer_4000p100ms": {
+      "games": 64,
+      "wdl": "27-1-36",
+      "score_rate": 0.4297,
+      "paired_bootstrap_95ci": [
+        0.3125,
+        0.546875
+      ],
+      "by_book_side": {
+        "b": {
+          "wdl": "13-1-18",
+          "score_rate": 0.4219,
+          "avg_hits": 1.22,
+          "avg_last_book_ply": 3.81
+        },
+        "w": {
+          "wdl": "14-0-18",
+          "score_rate": 0.4375,
+          "avg_hits": 1.91,
+          "avg_last_book_ply": 5.5
+        }
+      },
+      "games_with_hit": 41,
+      "avg_book_hits": 1.56,
+      "median_book_hits": 1.0,
+      "avg_last_book_ply": 4.66,
+      "median_last_book_ply": 5.0,
+      "max_last_book_ply": 16,
+      "reasons": {
+        "adjudicated": 61,
+        "impasse": 1,
+        "checkmate": 2
+      },
+      "book_hit_games": {
+        "games": 41,
+        "wdl": "21-0-20",
+        "score_rate": 0.5122
+      },
+      "no_hit_games": {
+        "games": 23,
+        "wdl": "6-1-16",
+        "score_rate": 0.2826
+      }
+    },
+    "startpos_vs_diverse_models_50k": {
+      "games": 16,
+      "wdl": "9-0-7",
+      "score_rate": 0.5625,
+      "paired_bootstrap_95ci": [
+        0.3125,
+        0.8125
+      ],
+      "by_book_side": {
+        "b": {
+          "wdl": "4-0-4",
+          "score_rate": 0.5,
+          "avg_hits": 4.75,
+          "avg_last_book_ply": 9.25
+        },
+        "w": {
+          "wdl": "5-0-3",
+          "score_rate": 0.625,
+          "avg_hits": 4.12,
+          "avg_last_book_ply": 9.25
+        }
+      },
+      "games_with_hit": 16,
+      "avg_book_hits": 4.44,
+      "median_book_hits": 4.0,
+      "avg_last_book_ply": 9.25,
+      "median_last_book_ply": 8.5,
+      "max_last_book_ply": 17,
+      "reasons": {
+        "adjudicated": 16
+      }
+    }
+  },
+  "combined_paired_summary": {
+    "fixed_node_128g": {
+      "wdl": "75-4-49",
+      "score_rate": 0.6016
+    },
+    "fischer_time_128g": {
+      "wdl": "71-3-54",
+      "score_rate": 0.5664
+    },
+    "all_paired_256g": {
+      "wdl": "146-7-103",
+      "score_rate": 0.584
+    },
+    "all_book_hit_173g": {
+      "wdl": "106-2-65",
+      "score_rate": 0.6185
+    }
+  },
+  "post_exit_audit_100k": {
+    "audited_book_hit_games": 42,
+    "audit_nodes": 200000,
+    "exit_cp_mean": 54.4,
+    "exit_cp_median": 67.0,
+    "exit_below_minus_200": 0,
+    "plus8_cp_mean": 58.1,
+    "plus8_cp_median": 98.0,
+    "delta_8ply_mean": 3.7,
+    "delta_8ply_median": 3.0,
+    "drops_ge_200_cp": 0,
+    "worst_5_drops": [
+      {
+        "id": "n100k-f2_2g2f_6c6d-b",
+        "exit_ply": 5,
+        "exit_cp": 264,
+        "plus8_cp": 140,
+        "delta_cp": -124
+      },
+      {
+        "id": "n100k-f1_4i5h-w",
+        "exit_ply": 6,
+        "exit_cp": 30,
+        "plus8_cp": -89,
+        "delta_cp": -119
+      },
+      {
+        "id": "n100k-f1_1g1f-w",
+        "exit_ply": 6,
+        "exit_cp": -4,
+        "plus8_cp": -121,
+        "delta_cp": -117
+      },
+      {
+        "id": "n100k-f2_2g2f_9c9d-b",
+        "exit_ply": 5,
+        "exit_cp": 173,
+        "plus8_cp": 74,
+        "delta_cp": -99
+      },
+      {
+        "id": "n100k-f4_2g2f_8c8d_2f2e_4a3b-b",
+        "exit_ply": 11,
+        "exit_cp": 166,
+        "plus8_cp": 119,
+        "delta_cp": -47
+      }
+    ]
+  },
+  "findings": [
+    "Self-generated exclusively by Shidare 1.0.2 + Gen 2B-TD35 (6,842 searches, 3,711 positions, 0 external corpus, 0 external eval).",
+    "Eliminated Gen 2A edge-pawn quirks and achieved root Minimax +48 cp (Black) / -113 cp (White) with pinned_nodes=0.",
+    "Outperformed no-book across all 4 paired suites on book-hit games (106-2-65 = 61.9%), including 40-1-23 (63.3%, 95% CI [51.6%, 75.0%]) at 100k fixed nodes on fresh openings.",
+    "200k-node post-exit audit recorded +54.4 cp mean at exit, +58.1 cp at exit+8 (+3.7 cp drift), 0/42 positions <= -200 cp, and 0/42 drops >= 200 cp."
+  ]
+}

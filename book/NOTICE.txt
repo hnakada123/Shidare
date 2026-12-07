@@ -1,0 +1,12 @@
+Shidare 自己生成定跡の出典と配布条件
+
+生成方式: 外部棋譜を使用せず、Shidare 自身の探索と Minimax 後退解析のみで生成（self-search）
+生成エンジン: id name Shidare 1.0.2, id author hnakada123
+エンジン SHA-256: eb73de211a4806ed1f4ccafdfbd8ff202b787ef64e09dffdc8e15d346fd7c883
+評価関数: shidare_v3_gen2b_td35_512.nnue
+評価関数 SHA-256: fdb036730cf801c29de3afa78e40f43195a73f20db4e9cd08892c176f0b07f65
+定跡ファイル: shidare_book.db
+定跡 SHA-256: 0de944a235bf3b4b828688d1237bafc9f8b87fe0d74122f2afea18fcc6376080
+
+この定跡は外部棋譜および第三者評価関数を使用しておらず、Shidare プロジェクト自身の成果物として
+リポジトリの LICENSE（GNU General Public License v3.0）の下で再配布されます。
