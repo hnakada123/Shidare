@@ -1,6 +1,14 @@
 {
-  "adopted": "shidare_v3_gen2a_final_512",
+  "adopted": "shidare_v3_gen2b_td35_512",
   "models": {
+    "shidare_v3_gen2b_td35_512": {
+      "description": "Gen 2B-TD35 モデル（全7世代 3,835 万局面 × Retrace TD(λ) td_blend=0.35・5エポック+SWA-4、100% 権利クリーン自己対局）",
+      "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-gen2b-td35/",
+      "files": {
+        "shidare_v3_gen2b_td35_512.nnue": "fdb036730cf801c29de3afa78e40f43195a73f20db4e9cd08892c176f0b07f65",
+        "shidare_v3_gen2b_td35_512.json": "7517047719140956bcc19d85622b1023038e66e7d4edd4ade0c53dc0c6ae4e06"
+      }
+    },
     "shidare_v3_gen2a_final_512": {
       "description": "Gen 2A 最終モデル（v1.0.0 の配布 ZIP の eval/shidare.nnue と同じファイル）",
       "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-gen2a-final/",
