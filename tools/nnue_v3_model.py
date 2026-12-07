@@ -70,6 +70,7 @@ class ShidareNnueV3(nn.Module):
         activation: str = "pairwise",
         rg_head: bool = False,
         pinn_head: bool = False,
+        midgraph_head: bool = False,
     ):
         super().__init__()
         if not (nnue_v3.L1_MIN <= l1_half <= nnue_v3.L1_MAX and l1_half % nnue_v3.L1_STEP == 0):
@@ -83,6 +84,7 @@ class ShidareNnueV3(nn.Module):
         self.activation = activation
         self.rg_head = rg_head
         self.pinn_head = pinn_head
+        self.midgraph_head = midgraph_head
         self.fc1_in = nnue_v3.fc1_inputs(l1_half, activation)
         self.use_factorizer = use_factorizer
         self.use_kzone = use_kzone and use_factorizer
@@ -137,6 +139,11 @@ class ShidareNnueV3(nn.Module):
             self.pinn_linear = nn.Linear(L3, 2)
         else:
             self.pinn_linear = None
+        if self.midgraph_head:
+            # ネットワーク科学・中盤戦線グラフ不変量（4次元）補助ヘッド: 学習時のみ使用し推論コスト0。
+            self.midgraph_linear = nn.Linear(L3, 4)
+        else:
+            self.midgraph_linear = None
 
         self._init_weights()
 
@@ -155,6 +162,8 @@ class ShidareNnueV3(nn.Module):
             params += [self.rg_w_shared, self.rg_b_shared]
         if self.pinn_head:
             params += list(self.pinn_linear.parameters())
+        if self.midgraph_head:
+            params += list(self.midgraph_linear.parameters())
         return params
 
     def delta_mlp_parameters(self) -> list:
@@ -278,6 +287,7 @@ class ShidareNnueV3(nn.Module):
         use_spec: bool = True,
         use_bucket_deltas: bool = True,
         return_aux: bool = False,
+        return_opp: bool = False,
     ):
         bsz = buckets.shape[0]
         half = self.l1_half // 2
@@ -288,13 +298,14 @@ class ShidareNnueV3(nn.Module):
         if self.activation == "screlu":
             s_c = torch.clamp(stm_ft, 0.0, FT_CLIP)
             n_c = torch.clamp(nstm_ft, 0.0, FT_CLIP)
-            l1 = torch.cat([s_c * s_c, n_c * n_c], dim=1)
+            s_act, n_act = s_c * s_c, n_c * n_c
         else:
             s_a = torch.clamp(stm_ft[:, :half], 0.0, FT_CLIP)
             s_b = torch.clamp(stm_ft[:, half:], 0.0, FT_CLIP)
             n_a = torch.clamp(nstm_ft[:, :half], 0.0, FT_CLIP)
             n_b = torch.clamp(nstm_ft[:, half:], 0.0, FT_CLIP)
-            l1 = torch.cat([s_a * s_b, n_a * n_b], dim=1)
+            s_act, n_act = s_a * s_b, n_a * n_b
+        l1 = torch.cat([s_act, n_act], dim=1)
         if self.l1_dropout > 0.0 and self.training:
             l1 = F.dropout(l1, p=self.l1_dropout, training=True)
 
@@ -307,24 +318,39 @@ class ShidareNnueV3(nn.Module):
             return psqt_out + nn_out
 
         fc1_w, fc1_b, fc2_w, fc2_b, fc3_w, fc3_b = self.effective_heads(True)
-        fc1_all = F.linear(l1, fc1_w.reshape(BUCKETS * self.l2, self.fc1_in), fc1_b.reshape(-1))
+        fc1_w_flat = fc1_w.reshape(BUCKETS * self.l2, self.fc1_in)
+        fc1_b_flat = fc1_b.reshape(-1)
+        fc2_w_flat = fc2_w.reshape(BUCKETS * L3, self.l2)
+        fc2_b_flat = fc2_b.reshape(-1)
+
+        fc1_all = F.linear(l1, fc1_w_flat, fc1_b_flat)
         h1 = torch.clamp(fc1_all.view(bsz, BUCKETS, self.l2)[row_idx, buckets], 0.0, FT_CLIP)
 
-        fc2_all = F.linear(h1, fc2_w.reshape(BUCKETS * L3, self.l2), fc2_b.reshape(-1))
+        fc2_all = F.linear(h1, fc2_w_flat, fc2_b_flat)
         h2 = torch.clamp(fc2_all.view(bsz, BUCKETS, L3)[row_idx, buckets], 0.0, FT_CLIP)
 
         nn_out = (h2 * fc3_w[buckets]).sum(dim=1) + fc3_b[buckets]
         psqt_out = (stm_psqt - nstm_psqt)[row_idx, buckets]
         main_out = psqt_out + nn_out
-        if not return_aux:
+        if not return_aux and not return_opp:
             return main_out
         aux = {}
+        if return_opp:
+            l1_opp = torch.cat([n_act, s_act], dim=1)
+            opp_fc1 = F.linear(l1_opp, fc1_w_flat, fc1_b_flat)
+            opp_h1 = torch.clamp(opp_fc1.view(bsz, BUCKETS, self.l2)[row_idx, buckets], 0.0, FT_CLIP)
+            opp_fc2 = F.linear(opp_h1, fc2_w_flat, fc2_b_flat)
+            opp_h2 = torch.clamp(opp_fc2.view(bsz, BUCKETS, L3)[row_idx, buckets], 0.0, FT_CLIP)
+            opp_nn = (opp_h2 * fc3_w[buckets]).sum(dim=1) + fc3_b[buckets]
+            aux["opp_pred"] = (nstm_psqt - stm_psqt)[row_idx, buckets] + opp_nn
         if self.rg_head:
             rg_w = self.rg_w_shared.unsqueeze(0) + self.rg_w_delta
             rg_b = self.rg_b_shared + self.rg_b_delta
             aux["rg_beta"] = (h2 * rg_w[buckets]).sum(dim=1) + rg_b[buckets]
         if self.pinn_head:
             aux["pinn"] = self.pinn_linear(h2)
+        if self.midgraph_head:
+            aux["midgraph"] = self.midgraph_linear(h2)
         return main_out, aux
 
     def folded_weights(self, use_spec: bool = True, use_bucket_deltas: bool = True) -> dict:
@@ -362,8 +388,9 @@ class ShidareNnueV3(nn.Module):
                     **dict(zip(('fc1_w', 'fc1_b', 'fc2_w', 'fc2_b', 'fc3_w', 'fc3_b'), heads)), **extra)
 
 
-def export(model: ShidareNnueV3, output_path, use_spec: bool = True, use_bucket_deltas: bool = True) -> dict:
-    """Write the folded, quantized SHIDNN01 v3/v4 file; returns {bytes, crc32, clipped_ft, clipped_fc}."""
+def export(model: ShidareNnueV3, output_path, use_spec: bool = True, use_bucket_deltas: bool = True,
+           contact_buckets: bool = False) -> dict:
+    """Write the folded, quantized SHIDNN01 v3/v4/v5/v6 file; returns {bytes, crc32, clipped_ft, clipped_fc}."""
     network, clipped_ft, clipped_fc = nnue_v3.quantize(model.folded_weights(use_spec, use_bucket_deltas),
-                                                       model.activation)
+                                                       model.activation, contact_buckets=contact_buckets)
     return dict(nnue_v3.write(Path(output_path), network), clipped_ft=clipped_ft, clipped_fc=clipped_fc)

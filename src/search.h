@@ -55,6 +55,8 @@ struct SearchOptions {
     bool use_free_energy_root = false;
     bool use_rg_pruning = false;
     bool use_percolation_pruning = false;
+    bool use_tempo_pruning = false;
+    bool use_phase_gain_schedule = false;
     bool use_reverse_futility = true;
     bool use_null_move = true;
     bool use_qsearch_pruning = true;

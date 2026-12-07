@@ -73,6 +73,7 @@ class Network:
     tempo: int = 0
     rg_bias: np.ndarray | None = None      # int32 [BUCKETS] (SHIDNN01 v5)
     rg_weights: np.ndarray | None = None   # int16 [BUCKETS, L3] (SHIDNN01 v5)
+    contact_buckets: bool = False          # True -> SHIDNN01 v6 (contact order-parameter buckets)
 
     @property
     def has_rg(self):
@@ -88,6 +89,8 @@ class Network:
 
     @property
     def version(self):
+        if self.contact_buckets:
+            return 6
         if self.has_rg:
             return 5
         return 4 if self.activation != 'pairwise' or self.l2 != L2 else 3
@@ -126,7 +129,7 @@ def _quantize(values, scale, limit, dtype):
     return np.clip(raw, -limit, limit).astype(dtype), int(np.sum(np.abs(raw) > limit))
 
 
-def quantize(weights, activation):
+def quantize(weights, activation, contact_buckets=False):
     """浮動小数の重み（float64 推奨）を量子化する。戻り値は (Network, ft 重みの飽和数, fc 重みの飽和数)。
 
     weights: ft_bias [l1], ft_weights [FEATURES, l1], psqt [FEATURES, BUCKETS],
@@ -149,7 +152,8 @@ def quantize(weights, activation):
         rg_bias, _ = _quantize(weights['rg_b'], EVAL_SCALE * FT_SCALE * WEIGHT_SCALE, FC3_BIAS_LIMIT, '<i4')
         rg_weights, clipped_rg = _quantize(weights['rg_w'], EVAL_SCALE * WEIGHT_SCALE, FC3_WEIGHT_LIMIT, '<i2')
     network = Network(activation, ft_bias, ft_weights, psqt, fc1_bias, fc1_weights, fc2_bias, fc2_weights,
-                      fc3_bias, fc3_weights, rg_bias=rg_bias, rg_weights=rg_weights)
+                      fc3_bias, fc3_weights, rg_bias=rg_bias, rg_weights=rg_weights,
+                      contact_buckets=contact_buckets)
     return network, clipped_ft, clipped1 + clipped2 + clipped3 + clipped_rg
 
 
@@ -190,10 +194,11 @@ def read(path):
     activation = {code: name for name, code in ACTIVATIONS.items()}.get(act)
     payload = data[len(MAGIC) + HEADER.size:]
     has_rg = (version == 5)
-    if (version not in (3, 4, 5) or features != FEATURES or (l3, buckets) != (L3, BUCKETS) or activation is None or
+    contact_buckets = (version == 6)
+    if (version not in (3, 4, 5, 6) or features != FEATURES or (l3, buckets) != (L3, BUCKETS) or activation is None or
             scales != FT_SCALE | (WEIGHT_SCALE << 16) or l2 not in L2_SIZES or
             size != payload_size(l1, l2, activation, has_rg) or len(payload) != size):
-        raise ValueError('Unsupported SHIDNN01 v3/v4/v5 header')
+        raise ValueError('Unsupported SHIDNN01 v3/v4/v5/v6 header')
     if zlib.crc32(payload) & 0xFFFFFFFF != crc:
         raise ValueError('NNUE checksum mismatch')
     offset = 0
@@ -215,6 +220,7 @@ def read(path):
         rg_weights = np.stack([col[1] for col in rg])
     stacked = [np.stack(column) for column in zip(*fc)]
     network = Network(activation, ft_bias, ft_weights, psqt, stacked[0], stacked[1], stacked[2], stacked[3],
-                      stacked[4], stacked[5], tempo, rg_bias=rg_bias, rg_weights=rg_weights)
+                      stacked[4], stacked[5], tempo, rg_bias=rg_bias, rg_weights=rg_weights,
+                      contact_buckets=contact_buckets)
     network.check()
     return network

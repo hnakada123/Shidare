@@ -259,6 +259,16 @@ std::vector<Option> UsiEngine::options() {
         use_percolation_pruning_ = value;
         reset_search();
     }));
+    table.push_back(check_option("UseTempoPruning", false, [this, reset_search](bool value) {
+        stop_search();
+        use_tempo_pruning_ = value;
+        reset_search();
+    }));
+    table.push_back(check_option("UsePhaseGainSchedule", false, [this, reset_search](bool value) {
+        stop_search();
+        use_phase_gain_schedule_ = value;
+        reset_search();
+    }));
     const auto pruning_option = [this, reset_search](const char* name, bool UsiEngine::*flag) {
         return check_option(name, true, [this, reset_search, flag](bool value) {
             stop_search();
@@ -647,6 +657,8 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
     options.use_free_energy_root = use_free_energy_root_;
     options.use_rg_pruning = use_rg_pruning_;
     options.use_percolation_pruning = use_percolation_pruning_;
+    options.use_tempo_pruning = use_tempo_pruning_;
+    options.use_phase_gain_schedule = use_phase_gain_schedule_;
     options.use_reverse_futility = use_reverse_futility_;
     options.use_null_move = use_null_move_;
     options.use_qsearch_pruning = use_qsearch_pruning_;

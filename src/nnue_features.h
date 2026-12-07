@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
 
 #include "types.h"
 
@@ -139,6 +140,47 @@ int v3_bucket_of(const PositionT& position) {
         }
     }
     return v3_bucket_from_material(hand_total, promoted);
+}
+
+// 統計物理学・相転移論の「接触秩序変数」に基づく位相バケット（SHIDNN01 v6）。
+// 持ち駒が少ない序中盤（mat<=3）を「静かな駒組み（0）」「前線接近（1）」「駒交換前の激突中盤（2）」へ分離する。
+inline int v3_contact_bucket_from_stats(int hand_total, int promoted_pieces, int mid_pieces, int adv_pieces) {
+    const int mat = hand_total + promoted_pieces * 2;
+    if (mat <= 3) {
+        const int contact = mid_pieces + adv_pieces * 2;
+        if (contact <= 8) return 0;
+        if (contact <= 14) return 1;
+        return 2;
+    }
+    if (mat <= 6) return 3;
+    if (mat <= 9) return 4;
+    if (mat <= 12) return 5;
+    if (mat <= 16) return 6;
+    return 7;
+}
+
+template <typename PositionT>
+int v3_contact_bucket_of(const PositionT& position) {
+    using Bb = std::decay_t<decltype(position.occupied())>;
+    int hand_total = 0;
+    int promoted = 0;
+    for (const Color color : {Color::Black, Color::White}) {
+        for (int t = 1; t <= 7; ++t) hand_total += position.hand_count(color, static_cast<PieceType>(t));
+        for (int t = static_cast<int>(PieceType::ProPawn); t <= static_cast<int>(PieceType::Dragon); ++t) {
+            promoted += position.piece_bb(color, static_cast<PieceType>(t)).count();
+        }
+    }
+    // 中段 4-6 段目（rows 3..5, bits 27..53）、先手進出（rows 0..4, bits 0..44）、後手進出（rows 4..8, bits 36..80）。
+    constexpr std::uint64_t kMidLo = ((1ULL << 27) - 1ULL) << 27;
+    constexpr std::uint64_t kBlackAdvLo = (1ULL << 45) - 1ULL;
+    constexpr std::uint64_t kWhiteAdvLo = ~((1ULL << 36) - 1ULL);
+    const Bb mid_mask(kMidLo, 0ULL);
+    const Bb b_adv_mask(kBlackAdvLo, 0ULL);
+    const Bb w_adv_mask(kWhiteAdvLo, Bb::kHiMask);
+    const int mid_pieces = (position.occupied() & mid_mask).count();
+    const int adv_pieces = (position.color_bb(Color::Black) & b_adv_mask).count() +
+                           (position.color_bb(Color::White) & w_adv_mask).count();
+    return v3_contact_bucket_from_stats(hand_total, promoted, mid_pieces, adv_pieces);
 }
 
 }  // namespace nnue_features

@@ -131,7 +131,8 @@ std::uint64_t SearchWorker::base_key_salt(const Evaluator& evaluator, const Sear
     const unsigned pruning_variant = (!options.use_reverse_futility) |
         ((!options.use_null_move) << 1) | ((!options.use_qsearch_pruning) << 2) |
         (options.use_precision_correction << 3) | (options.use_eligibility_history << 4) |
-        (options.use_rg_pruning << 5) | (options.use_percolation_pruning << 6);
+        (options.use_rg_pruning << 5) | (options.use_percolation_pruning << 6) |
+        (options.use_tempo_pruning << 7) | (options.use_phase_gain_schedule << 8);
     if (pruning_variant) salt ^= mix_search_salt(0x184ecab739ULL + pruning_variant);
     return salt;
 }
@@ -648,6 +649,12 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
     }
     const bool perc_critical = max_percolation >= 8;
     const bool perc_insulated = (max_percolation >= 0 && max_percolation <= 1);
+    const bool phase_gain_active = options_.use_phase_gain_schedule && iteration_depth_ >= 11;
+    const int phase_bkt = phase_gain_active ? nnue_features::v3_bucket_of(position) : 3;
+    const bool phase_mid_quiet = phase_gain_active && (phase_bkt <= 2);
+    const bool phase_endgame_sharp = phase_gain_active && (phase_bkt >= 5);
+    int tempo_shadow_cp = 0;
+    bool has_tempo_shadow = false;
     int precision_rfp_scale = 256;
     const int corrected_eval = (in_check || !policy_.apply_eval_correction)
         ? raw_static_eval
@@ -670,6 +677,15 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
     const bool worsening = !in_check && prev_eval != kTtNoEval && corrected_eval < prev_eval;
 
     // Reverse futility pruning at shallow/medium non-PV nodes (calibrated to Shogi's 600-cp scale).
+    if (options_.use_tempo_pruning && eval_.is_nnue_v3() && !pv_node && !in_check && depth >= 2 && depth <= 8 &&
+        std::abs(beta) < kDecisiveThreshold && std::abs(eval) < kDecisiveThreshold &&
+        eval >= beta - 1400) {
+        const int opp_eval = eval_.evaluate_flipped(position, ply);
+        tempo_shadow_cp = (raw_static_eval + opp_eval) / 2;
+        has_tempo_shadow = true;
+    }
+    const bool tempo_high = has_tempo_shadow && tempo_shadow_cp >= 180;
+    const bool tempo_low = has_tempo_shadow && tempo_shadow_cp <= 45;
     if (!has_excluded && options_.use_reverse_futility && !pv_node && !in_check && depth <= 8 &&
         std::abs(beta) < kDecisiveThreshold && std::abs(eval) < kDecisiveThreshold) {
         int rfp_margin = params.rfp_per_depth * depth + params.rfp_base -
@@ -689,6 +705,16 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
             rfp_margin = (rfp_margin * 296) / 256;  // 浸透臨界（囲い決壊接近）: +15.6% 保護
         } else if (perc_insulated) {
             rfp_margin = (rfp_margin * 232) / 256;  // 完全断熱相（安全駒組み）: -9.4% 締めて深く潜る
+        }
+        if (tempo_high) {
+            rfp_margin = (rfp_margin * 294) / 256;  // 高テンポ価格（中盤の仕掛け急所）: +14.8% 保護
+        } else if (tempo_low) {
+            rfp_margin = (rfp_margin * 226) / 256;  // 低テンポ価格（膠着・待機局面）: -11.7% 締める
+        }
+        if (phase_mid_quiet) {
+            rfp_margin = (rfp_margin * 232) / 256;  // 序中盤ゲインスケジュール: -9.4% 締めて深さを稼ぐ
+        } else if (phase_endgame_sharp) {
+            rfp_margin = (rfp_margin * 276) / 256;  // 終盤寄せ合い保護: +7.8%
         }
         if (eval - rfp_margin >= beta) {
             return (eval + beta) / 2;
@@ -728,9 +754,10 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
         current_quiet_[ply] = false;
         position.make_search_null_move();
         eval_.push_null(ply);
+        const int tempo_nmp_adj = tempo_high ? -1 : ((tempo_low && eval - beta >= 250) ? 1 : 0);
         const int reduction = std::max(1, kNullMoveBaseReduction + depth / 3 +
                                           std::min(3, (eval - beta) / params.null_reduction_divisor) +
-                                          replica_temp_.null_red_adj - (perc_critical ? 1 : 0));
+                                          replica_temp_.null_red_adj - (perc_critical ? 1 : 0) + tempo_nmp_adj);
         int score = -negamax(position, depth - 1 - reduction, ply + 1, -beta, -beta + 1, false, !cut_node);
         position.unmake_search_null_move();
         if (aborted_) return 0;
@@ -841,6 +868,8 @@ int SearchWorker::negamax(Position& position, int depth, int ply, int alpha, int
             if (replica_temp_.lmr_delta != 0) full_lmr_r += replica_temp_.lmr_delta;
             if (rg_fixed_point) full_lmr_r += 256;
             else if (rg_strong_flow) full_lmr_r -= 256;
+            if (phase_mid_quiet && !pv_node) full_lmr_r += 256;
+            else if (phase_endgame_sharp) full_lmr_r -= 256;
         }
         const int est_r = std::clamp(full_lmr_r / 1024, 0, std::max(0, depth - 2));
         const int lmr_depth = std::max(0, depth - 1 - est_r);

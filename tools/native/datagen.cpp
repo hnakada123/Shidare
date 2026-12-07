@@ -50,6 +50,10 @@ struct DatagenConfig {
     std::string opponent_eval_file;
     std::string rg_sidecar_path;
     std::string pinn_sidecar_path;
+    std::string tempo_sidecar_path;
+    std::string midgraph_sidecar_path;
+    std::string extract_midgraph_in;
+    double tempo_prob = 0.45;
     std::string opening_sfens_path;
     std::string convert_jsonl_path;
     std::string usi_teacher_path;
@@ -130,6 +134,14 @@ const std::vector<OptionSpec>& option_table() {
          set_string(&DatagenConfig::rg_sidecar_path)},
         {"--pinn-sidecar", "PATH", "Write float[2] king percolation conductance sidecar aligned with .sdata",
          set_string(&DatagenConfig::pinn_sidecar_path)},
+        {"--tempo-sidecar", "PATH", "Write int16 opposite-STM score sidecar (-32768=skip) for no-arbitrage tempo training",
+         set_string(&DatagenConfig::tempo_sidecar_path)},
+        {"--tempo-prob", "P", "Probability of opposite-STM tempo search on midgame records (default 0.45)",
+         set_value(&DatagenConfig::tempo_prob, [](const std::string& t) { return std::clamp(std::stod(t), 0.0, 1.0); })},
+        {"--midgraph-sidecar", "PATH", "Write float[4] midgame graph invariants sidecar aligned with .sdata",
+         set_string(&DatagenConfig::midgraph_sidecar_path)},
+        {"--extract-midgraph-in", "PATH", "Offline mode: read existing .sdata and write float[4] midgraph sidecar to --output",
+         set_string(&DatagenConfig::extract_midgraph_in)},
         {"--free-energy-temp", "T", "Helmholtz free-energy teacher temperature in cp via MultiPV=4 (0 disables)",
          set_value(&DatagenConfig::free_energy_temp, [](const std::string& t) { return std::max(0.0, std::stod(t)); })},
         {"--immune-clone-gap", "CP", "Trigger clonal somatic-hypermutation branches when |score-static|>=CP (0 disables)",
@@ -246,7 +258,8 @@ int parse_args(int argc, char** argv, DatagenConfig& cfg) {
     }
     if (cfg.output_path.empty()) return 2;
     if ((cfg.max_qsearch_gap > 0 || cfg.endgame_mate_probe || !cfg.opponent_eval_file.empty() ||
-         cfg.free_energy_temp > 0.0 || cfg.immune_clone_gap > 0) && !cfg.usi_teacher_path.empty()) {
+         cfg.free_energy_temp > 0.0 || cfg.immune_clone_gap > 0 || !cfg.tempo_sidecar_path.empty()) &&
+        !cfg.usi_teacher_path.empty()) {
         std::cerr << "Native-only options cannot be combined with --usi-teacher\n";
         return 2;
     }
@@ -662,6 +675,8 @@ struct Totals {
     std::FILE* out = nullptr;
     std::FILE* rg_out = nullptr;
     std::FILE* pinn_out = nullptr;
+    std::FILE* tempo_out = nullptr;
+    std::FILE* midgraph_out = nullptr;
     std::atomic_bool write_failed{false};
     std::atomic<int> teacher_failures{0};
     std::atomic<std::uint64_t> positions{0};
@@ -675,6 +690,181 @@ struct Totals {
     std::array<std::uint64_t, shogi::kNnueV3Buckets> recorded_buckets{};
     std::chrono::steady_clock::time_point start;
 };
+
+std::array<float, 4> compute_midgraph_invariants(const shogi::Position& pos) {
+    using namespace shogi;
+    const Color stm = pos.side_to_move();
+    const Color opp = opposite(stm);
+    const Bitboard occ = pos.occupied();
+    const int k_stm = pos.find_king(stm);
+    const int k_opp = pos.find_king(opp);
+
+    // 1. Central control balance on ranks 4..6 (rows 3..5, squares 27..53)
+    int central_diff = 0;
+    for (int sq = 27; sq < 54; ++sq) {
+        central_diff += pos.attackers_to(sq, stm, occ).count() - pos.attackers_to(sq, opp, occ).count();
+    }
+
+    // 2. Non-king-box hanging/overloaded pieces, 3. Major piece mobility, 4. Idle back-rank pieces
+    constexpr std::uint64_t kBlackCampLo = (1ULL << 27) - 1ULL;  // rows 0..2 (White camp / Black promo)
+    constexpr std::uint64_t kWhiteCampLo = ~((1ULL << 54) - 1ULL);
+    const Bitboard black_promo_zone(kBlackCampLo, 0ULL);
+    const Bitboard white_promo_zone(kWhiteCampLo, Bitboard::kHiMask);
+    constexpr std::uint64_t kMidLo = ((1ULL << 27) - 1ULL) << 27;
+    const Bitboard b_active_zone(kBlackCampLo | kMidLo, 0ULL);
+    const Bitboard w_active_zone(kMidLo | kWhiteCampLo, Bitboard::kHiMask);
+
+    float overload[2] = {0.0f, 0.0f};
+    int major_mob[2] = {0, 0};
+    int idle_cnt[2] = {0, 0};
+
+    Bitboard rem = occ;
+    while (rem.any()) {
+        const int sq = rem.pop_lsb();
+        const int p = pos.piece_at(sq);
+        const Color owner = piece_color(p);
+        const PieceType pt = piece_type(p);
+        if (pt == PieceType::King) continue;
+        const int oi = (owner == stm) ? 0 : 1;
+        const int own_king = (owner == stm) ? k_stm : k_opp;
+        const int r = sq / kBoardSize;
+        const int c = sq % kBoardSize;
+        const bool in_king_box = (own_king >= 0) &&
+            (std::abs(r - own_king / kBoardSize) <= 1 && std::abs(c - own_king % kBoardSize) <= 1);
+        if (!in_king_box) {
+            const int atk = pos.attackers_to(sq, opposite(owner), occ).count();
+            const int def = pos.attackers_to(sq, owner, occ).count();
+            if (atk > def) {
+                float w = 1.0f;
+                if (pt == PieceType::Bishop || pt == PieceType::Rook || pt == PieceType::Horse || pt == PieceType::Dragon) w = 3.0f;
+                else if (pt == PieceType::Silver || pt == PieceType::Gold || is_promoted(pt)) w = 2.0f;
+                overload[oi] += w;
+            }
+        }
+        if (pt == PieceType::Bishop || pt == PieceType::Rook || pt == PieceType::Horse || pt == PieceType::Dragon) {
+            const Bitboard att = pos.attacks_from(sq, pt, owner, occ) & ~pos.color_bb(owner);
+            const Bitboard enemy_zone = (owner == Color::Black) ? black_promo_zone : white_promo_zone;
+            major_mob[oi] += att.count() + (att & enemy_zone).count();
+        }
+        if (pt == PieceType::Knight || pt == PieceType::Silver || pt == PieceType::Gold ||
+            pt == PieceType::Bishop || pt == PieceType::Rook) {
+            const bool back2 = (owner == Color::Black) ? (r >= 7) : (r <= 1);
+            if (back2) {
+                const Bitboard active_zone = (owner == Color::Black) ? b_active_zone : w_active_zone;
+                if ((pos.attacks_from(sq, pt, owner, occ) & active_zone).none() &&
+                    pos.attackers_to(sq, owner, occ).count() <= 1) {
+                    ++idle_cnt[oi];
+                }
+            }
+        }
+    }
+
+    return {
+        std::clamp(static_cast<float>(central_diff) / 18.0f, -3.0f, 3.0f),
+        std::clamp((overload[1] - overload[0]) / 4.0f, -3.0f, 3.0f),
+        std::clamp(static_cast<float>(major_mob[0] - major_mob[1]) / 14.0f, -3.0f, 3.0f),
+        std::clamp(static_cast<float>(idle_cnt[1] - idle_cnt[0]) / 3.0f, -3.0f, 3.0f),
+    };
+}
+
+bool sdata_to_position(const shogi::SdataRecord& rec, shogi::Position& out_pos) {
+    using namespace shogi;
+    std::array<int, kSquareCount> board{};
+    const int n = std::min<int>(rec.piece_count, 40);
+    for (int i = 0; i < n; ++i) {
+        const int sq = static_cast<int>(rec.pieces[i] >> 5);
+        const int code = static_cast<int>(rec.pieces[i] & 31);
+        if (sq >= 0 && sq < kSquareCount && code >= 1 && code <= 28) {
+            board[static_cast<std::size_t>(sq)] = (code <= 14) ? code : -(code - 14);
+        }
+    }
+    static constexpr const char* kBlackPiece[15] = {
+        "", "P", "L", "N", "S", "G", "B", "R", "K", "+P", "+L", "+N", "+S", "+B", "+R"};
+    static constexpr const char* kWhitePiece[15] = {
+        "", "p", "l", "n", "s", "g", "b", "r", "k", "+p", "+l", "+n", "+s", "+b", "+r"};
+    std::string sfen;
+    sfen.reserve(128);
+    for (int r = 0; r < kBoardSize; ++r) {
+        if (r) sfen.push_back('/');
+        int empty = 0;
+        for (int c = 0; c < kBoardSize; ++c) {
+            const int p = board[static_cast<std::size_t>(r * kBoardSize + c)];
+            if (p == 0) {
+                ++empty;
+            } else {
+                if (empty) { sfen.push_back(static_cast<char>('0' + empty)); empty = 0; }
+                sfen += (p > 0) ? kBlackPiece[p] : kWhitePiece[-p];
+            }
+        }
+        if (empty) sfen.push_back(static_cast<char>('0' + empty));
+    }
+    sfen += (rec.stm == 0) ? " b " : " w ";
+    static constexpr char kHandChar[2][7] = {
+        {'P', 'L', 'N', 'S', 'G', 'B', 'R'},
+        {'p', 'l', 'n', 's', 'g', 'b', 'r'},
+    };
+    std::string hand;
+    for (int c = 0; c < 2; ++c) {
+        for (int t = 6; t >= 0; --t) {
+            const int cnt = rec.hands[c][t];
+            if (cnt > 1) hand += std::to_string(cnt);
+            if (cnt >= 1) hand.push_back(kHandChar[c][t]);
+        }
+    }
+    sfen += hand.empty() ? "-" : hand;
+    sfen += " 1";
+    return out_pos.set_sfen(sfen);
+}
+
+int extract_midgraph_sidecar(const DatagenConfig& cfg) {
+    std::ifstream in(cfg.extract_midgraph_in, std::ios::binary | std::ios::ate);
+    if (!in) {
+        std::cerr << "Cannot open input .sdata: " << cfg.extract_midgraph_in << "\n";
+        return 1;
+    }
+    const std::size_t byte_size = static_cast<std::size_t>(in.tellg());
+    if (byte_size == 0 || byte_size % sizeof(shogi::SdataRecord) != 0) {
+        std::cerr << "Invalid .sdata size: " << byte_size << "\n";
+        return 1;
+    }
+    const std::size_t n = byte_size / sizeof(shogi::SdataRecord);
+    in.seekg(0);
+    std::vector<shogi::SdataRecord> recs(n);
+    if (!in.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(byte_size))) {
+        std::cerr << "Failed reading .sdata\n";
+        return 1;
+    }
+    std::vector<std::array<float, 4>> out(n);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nthreads = std::max(1, cfg.threads);
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(nthreads));
+    for (int t = 0; t < nthreads; ++t) {
+        const std::size_t begin = (n * static_cast<std::size_t>(t)) / static_cast<std::size_t>(nthreads);
+        const std::size_t end = (n * static_cast<std::size_t>(t + 1)) / static_cast<std::size_t>(nthreads);
+        workers.emplace_back([&, begin, end] {
+            shogi::Position pos;
+            for (std::size_t i = begin; i < end; ++i) {
+                if (sdata_to_position(recs[i], pos)) {
+                    out[i] = compute_midgraph_invariants(pos);
+                } else {
+                    out[i] = {0.0f, 0.0f, 0.0f, 0.0f};
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    OutputFile fp(std::fopen(cfg.output_path.c_str(), "wb"));
+    if (!fp || std::fwrite(out.data(), sizeof(std::array<float, 4>), n, fp.get()) != n ||
+        std::fclose(fp.release()) != 0) {
+        std::cerr << "Cannot write midgraph sidecar: " << cfg.output_path << "\n";
+        return 1;
+    }
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cerr << "[extract-midgraph] wrote " << n << " x float[4] in " << std::fixed << std::setprecision(2)
+              << dt << "s -> " << cfg.output_path << "\n";
+    return 0;
+}
 
 class GameWorker {
 public:
@@ -691,9 +881,18 @@ public:
             quiet_search_ = std::make_unique<shogi::Search>(evaluator);
             quiet_search_->set_private_hash_mb(1);
         }
+        if (!cfg.tempo_sidecar_path.empty()) {
+            tempo_search_ = std::make_unique<shogi::Search>(evaluator);
+            tempo_search_->set_private_hash_mb(std::min<std::size_t>(cfg.hash_mb, 4));
+            tempo_opts_.threads = 1;
+            tempo_opts_.node_limit = std::max<std::uint64_t>(2000, cfg.nodes / 2);
+            tempo_opts_.max_depth = cfg.max_depth;
+        }
         records_.reserve(256);
         rg_records_.reserve(256);
         pinn_records_.reserve(256);
+        tempo_records_.reserve(256);
+        midgraph_records_.reserve(256);
     }
 
     void run() {
@@ -762,6 +961,8 @@ private:
         records_.clear();
         rg_records_.clear();
         pinn_records_.clear();
+        tempo_records_.clear();
+        midgraph_records_.clear();
         antigens_in_game_ = 0;
         const bool swap_species = (opp_teacher_ != nullptr) && ((game_id & 1ULL) != 0ULL);
         Adjudicator adjudicator(cfg_);
@@ -847,6 +1048,26 @@ private:
                 const float g_def = shogi::percolation::compute_effective_conductance(pos, stm);
                 pinn_records_.push_back({g_atk, g_def});
             }
+            if (totals_.tempo_out != nullptr) {
+                std::int16_t opp_sc = -32768;
+                if (tempo_search_ && pos.ply_count() >= 18 && pos.ply_count() <= 115 &&
+                    !pos.is_in_check(shogi::opposite(pos.side_to_move())) &&
+                    uniform_(rng_) < cfg_.tempo_prob) {
+                    shogi::Position flipped = pos;
+                    flipped.make_search_null_move();
+                    std::atomic_bool stop_t{false};
+                    const auto tres = tempo_search_->find_best_move(
+                        flipped, tempo_opts_, stop_t, [](const shogi::SearchInfo&) {});
+                    if (tres.has_best_move && !tres.terminal.is_terminal() &&
+                        std::abs(tres.score_cp) <= cfg_.score_limit) {
+                        opp_sc = static_cast<std::int16_t>(std::clamp(tres.score_cp, -30000, 30000));
+                    }
+                }
+                tempo_records_.push_back(opp_sc);
+            }
+            if (totals_.midgraph_out != nullptr) {
+                midgraph_records_.push_back(compute_midgraph_invariants(pos));
+            }
         }
 
         // 適応免疫クローン増殖・体細胞超変異: 盲点抗原の近傍局面を強制分岐・深掘りして面で潰す。
@@ -896,6 +1117,14 @@ private:
             ok = std::fwrite(pinn_records_.data(), sizeof(std::array<float, 2>), static_cast<std::size_t>(take),
                              totals_.pinn_out) == static_cast<std::size_t>(take);
         }
+        if (ok && totals_.tempo_out != nullptr) {
+            ok = std::fwrite(tempo_records_.data(), sizeof(std::int16_t), static_cast<std::size_t>(take),
+                             totals_.tempo_out) == static_cast<std::size_t>(take);
+        }
+        if (ok && totals_.midgraph_out != nullptr) {
+            ok = std::fwrite(midgraph_records_.data(), sizeof(std::array<float, 4>), static_cast<std::size_t>(take),
+                             totals_.midgraph_out) == static_cast<std::size_t>(take);
+        }
         if (!ok) {
             totals_.write_failed.store(true, std::memory_order_relaxed);
             std::cerr << "[datagen] cannot write " << cfg_.output_path << " (or sidecar); stopping\n";
@@ -922,6 +1151,8 @@ private:
     Teacher* opp_teacher_ = nullptr;
     const shogi::Evaluator& evaluator_;
     std::unique_ptr<shogi::Search> quiet_search_;
+    std::unique_ptr<shogi::Search> tempo_search_;
+    shogi::SearchOptions tempo_opts_;
     Totals& totals_;
     int tid_;
     std::mt19937_64 rng_;
@@ -930,6 +1161,8 @@ private:
     std::vector<shogi::SdataRecord> records_;
     std::vector<std::int16_t> rg_records_;
     std::vector<std::array<float, 2>> pinn_records_;
+    std::vector<std::int16_t> tempo_records_;
+    std::vector<std::array<float, 4>> midgraph_records_;
     int antigens_in_game_ = 0;
 };
 
@@ -1130,6 +1363,7 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     if (!cfg.convert_jsonl_path.empty()) return convert_jsonl_to_sdata(cfg);
+    if (!cfg.extract_midgraph_in.empty()) return extract_midgraph_sidecar(cfg);
 
     const bool usi_teacher = !cfg.usi_teacher_path.empty();
 #if defined(_WIN32)
@@ -1191,11 +1425,29 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    OutputFile tempo_out;
+    if (!cfg.tempo_sidecar_path.empty()) {
+        tempo_out.reset(std::fopen(cfg.tempo_sidecar_path.c_str(), cfg.append ? "ab" : "wb"));
+        if (!tempo_out) {
+            std::cerr << "Cannot open tempo sidecar: " << cfg.tempo_sidecar_path << "\n";
+            return 1;
+        }
+    }
+    OutputFile midgraph_out;
+    if (!cfg.midgraph_sidecar_path.empty()) {
+        midgraph_out.reset(std::fopen(cfg.midgraph_sidecar_path.c_str(), cfg.append ? "ab" : "wb"));
+        if (!midgraph_out) {
+            std::cerr << "Cannot open midgraph sidecar: " << cfg.midgraph_sidecar_path << "\n";
+            return 1;
+        }
+    }
 
     Totals totals;
     totals.out = out.get();
     totals.rg_out = rg_out.get();
     totals.pinn_out = pinn_out.get();
+    totals.tempo_out = tempo_out.get();
+    totals.midgraph_out = midgraph_out.get();
     totals.next_game_id.store(cfg.seed * 1000003ULL + 1ULL);
     totals.start = std::chrono::steady_clock::now();
 
@@ -1218,6 +1470,8 @@ int main(int argc, char** argv) {
     bool closed = close_output(std::move(out), cfg.output_path);
     if (rg_out) closed = close_output(std::move(rg_out), cfg.rg_sidecar_path) && closed;
     if (pinn_out) closed = close_output(std::move(pinn_out), cfg.pinn_sidecar_path) && closed;
+    if (tempo_out) closed = close_output(std::move(tempo_out), cfg.tempo_sidecar_path) && closed;
+    if (midgraph_out) closed = close_output(std::move(midgraph_out), cfg.midgraph_sidecar_path) && closed;
     if (cfg.immune_clone_gap > 0) {
         std::cerr << "[datagen] immune antigens=" << totals.immune_antigens.load()
                   << " clones_recorded=" << totals.immune_clones_recorded.load() << "\n";

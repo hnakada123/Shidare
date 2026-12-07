@@ -564,6 +564,33 @@ class NnueV3ExportTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'fc3_weights outside'):
                         nnue_v3.encode(net)
 
+    def test_build_td_sidecars_retrace_propagation_and_jump_cutoff(self):
+        import build_td_sidecars as td
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / 'sample.sdata'
+            dst = Path(temp) / 'sample.td.i16'
+            recs = np.zeros(5, dtype=td.SDATA_DTYPE)
+            # Game 1: plies 30, 31, 32 drifting smoothly for Black (+100 -> +200 -> +300 in Black perspective)
+            # Stored in STM perspective: ply30(b)=+100, ply31(w)=-200, ply32(b)=+300
+            recs[0]['game_id'], recs[0]['ply'], recs[0]['stm'], recs[0]['score_cp'] = 1, 30, 0, 100
+            recs[1]['game_id'], recs[1]['ply'], recs[1]['stm'], recs[1]['score_cp'] = 1, 31, 1, -200
+            recs[2]['game_id'], recs[2]['ply'], recs[2]['stm'], recs[2]['score_cp'] = 1, 32, 0, 300
+            # Game 2: big jump (+100 -> -900) must be cut off by max_jump=600
+            recs[3]['game_id'], recs[3]['ply'], recs[3]['stm'], recs[3]['score_cp'] = 2, 40, 0, 100
+            recs[4]['game_id'], recs[4]['ply'], recs[4]['stm'], recs[4]['score_cp'] = 2, 41, 1, 900
+            recs.tofile(src)
+            stats = td.compute_td_sidecar(src, dst, lam=0.86, gate_sigma=320.0, max_jump=600.0, max_gap=4)
+            out = np.fromfile(dst, dtype=np.int16)
+            self.assertEqual(stats['records'], 5)
+            self.assertEqual(len(out), 5)
+            # Ply 30 should shift upward toward +200/+300; ply 31 (White) should shift more negative toward -300
+            self.assertGreater(int(out[0]), 150)
+            self.assertLess(int(out[1]), -240)
+            self.assertEqual(int(out[2]), 300)
+            # Game 2 jump (1000 cp) must NOT propagate into ply 40
+            self.assertEqual(int(out[3]), 100)
+            self.assertEqual(int(out[4]), 900)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

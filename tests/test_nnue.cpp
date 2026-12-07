@@ -553,4 +553,45 @@ TEST_CASE(nnue_v5_rg_head_parity_and_save_load) {
     CHECK_EQ(beta_loaded, beta_scalar);
 }
 
+// ---------------------------------------------------------------------------
+// v6（接触秩序変数バケット）および反対手番スワップ評価（テンポ価格）
+
+TEST_CASE(nnue_v6_contact_buckets_and_flipped_parity) {
+    const Position game = random_game(999, 70);
+    NnueV3Parameters params = random_v3_parameters(128, 32, NnueV3Activation::PairwiseCReLU, 0x66bb4321U);
+    params.contact_buckets = true;
+    std::string error;
+    const auto model = NnueModel::create_v3(std::move(params), error);
+    CHECK_MSG(model != nullptr, error);
+    if (!model) return;
+    CHECK(model->uses_contact_buckets());
+
+    NnueAccumulator acc;
+    model->refresh(game, acc, nullptr);
+    const int eval_avx = model->evaluate(game, acc);
+    const int eval_scalar = model->evaluate_v3_scalar(game, acc);
+    const int flip_avx = model->evaluate_flipped(game, acc);
+    const int flip_scalar = model->evaluate_v3_scalar(game, acc, nullptr, true);
+    CHECK_EQ(eval_avx, eval_scalar);
+    CHECK_EQ(flip_avx, flip_scalar);
+
+    // 実際に手番だけ反転させた局面で通常評価した値と evaluate_flipped が一致することを検証。
+    Position flipped_pos = game;
+    flipped_pos.make_search_null_move();
+    NnueAccumulator flipped_acc;
+    model->refresh(flipped_pos, flipped_acc, nullptr);
+    CHECK_EQ(flip_avx, model->evaluate(flipped_pos, flipped_acc));
+
+    const TempPath path("-v6-contact.nnue");
+    CHECK_MSG(model->save(path.string(), error), error);
+    const auto loaded = NnueModel::load(path.string(), error);
+    CHECK_MSG(loaded != nullptr, error);
+    if (!loaded) return;
+    CHECK(loaded->uses_contact_buckets());
+    NnueAccumulator loaded_acc;
+    loaded->refresh(game, loaded_acc, nullptr);
+    CHECK_EQ(loaded->evaluate(game, loaded_acc), eval_scalar);
+    CHECK_EQ(loaded->evaluate_flipped(game, loaded_acc), flip_scalar);
+}
+
 }  // namespace

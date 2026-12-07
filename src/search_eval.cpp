@@ -48,6 +48,11 @@ int SearchEvaluator::evaluate(const Position& position, int ply, int* out_rg_bet
     return score;
 }
 
+int SearchEvaluator::evaluate_flipped(const Position& position, int ply) {
+    if (nnue_.active()) return clamp_static(nnue_.evaluate_flipped(position, ply));
+    return 0;
+}
+
 void SearchEvaluator::refresh(const Position& position, int ply) {
     if (nnue_.active()) nnue_.refresh(position, ply);
 }

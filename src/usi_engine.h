@@ -64,6 +64,8 @@ private:
     bool use_free_energy_root_ = false;
     bool use_rg_pruning_ = false;
     bool use_percolation_pruning_ = false;
+    bool use_tempo_pruning_ = false;
+    bool use_phase_gain_schedule_ = false;
     bool use_reverse_futility_ = true;
     bool use_null_move_ = true;
     bool use_qsearch_pruning_ = true;

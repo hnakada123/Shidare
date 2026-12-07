@@ -312,7 +312,7 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         return {};
     }
     const auto version = read32(header.data() + 8);
-    if (version == 3 || version == 4 || version == 5) {
+    if (version == 3 || version == 4 || version == 5 || version == 6) {
         const auto feature_count = read32(header.data() + 12);
         const auto l1_half = read32(header.data() + 16);
         const auto dims = read32(header.data() + 20);
@@ -323,11 +323,12 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         const int buckets = static_cast<int>((dims >> 16) & 0xFFU);
         const int act_code = static_cast<int>((dims >> 24) & 0xFFU);
         const bool has_rg = (version == 5);
+        const bool contact_buckets = (version == 6);
         const bool dims_ok = (version == 3)
             ? (dims == kV3HeaderDims)
             : (valid_v3_l2(l2) && l3 == kNnueV3L3 && buckets == kNnueV3Buckets &&
                (act_code == 0 || act_code == 1));
-        const NnueV3Activation act = ((version == 4 || version == 5) && act_code == 1)
+        const NnueV3Activation act = ((version >= 4) && act_code == 1)
             ? NnueV3Activation::SCReLU : NnueV3Activation::PairwiseCReLU;
         const int use_l2 = (version == 3) ? kNnueV3L2 : l2;
         if (feature_count != static_cast<std::uint32_t>(kNnueV3FeatureCount) ||
@@ -353,6 +354,7 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         p.l2 = use_l2;
         p.activation = act;
         p.has_rg_head = has_rg;
+        p.contact_buckets = contact_buckets;
         const std::size_t l1 = static_cast<std::size_t>(p.l1_half);
         const std::size_t l2_sz = static_cast<std::size_t>(p.l2);
         const std::size_t fc1_in = static_cast<std::size_t>(v3_fc1_input_dim(p.l1_half, p.activation));
@@ -441,7 +443,7 @@ bool NnueModel::save(const std::string& path, std::string& error) const {
             }
         }
         const bool is_v4 = (v3_->activation != NnueV3Activation::PairwiseCReLU) || (v3_->l2 != kNnueV3L2);
-        const std::uint32_t ver = v3_->has_rg_head ? 5U : (is_v4 ? 4U : 3U);
+        const std::uint32_t ver = v3_->contact_buckets ? 6U : (v3_->has_rg_head ? 5U : (is_v4 ? 4U : 3U));
         const std::uint32_t dims =
             static_cast<std::uint32_t>(v3_->l2) |
             (static_cast<std::uint32_t>(kNnueV3L3) << 8) |
@@ -494,6 +496,12 @@ int NnueModel::v3_hand_feature(int king_square, Color perspective, Color owner, 
 
 int NnueModel::v3_bucket(const Position& position) {
     return nnue_features::v3_bucket_of(position);
+}
+
+int NnueModel::v3_model_bucket(const Position& position) const {
+    return (v3_ && v3_->contact_buckets)
+        ? nnue_features::v3_contact_bucket_of(position)
+        : nnue_features::v3_bucket_of(position);
 }
 
 std::vector<int> NnueModel::active_features(const Position& position, Color perspective) {
@@ -976,14 +984,14 @@ void NnueModel::copy_accumulator(const NnueAccumulator& parent, NnueAccumulator&
 }
 
 int NnueModel::evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator,
-                                  int* out_rg_beta) const {
+                                  int* out_rg_beta, bool flip_stm) const {
     const int l1 = v3_->l1_half;
     const int l2 = v3_->l2;
     const bool use_screlu = (v3_->activation == NnueV3Activation::SCReLU);
     const int fc1_in = use_screlu ? (l1 * 2) : l1;
-    const int stm = static_cast<int>(position.side_to_move());
+    const int stm = static_cast<int>(position.side_to_move()) ^ (flip_stm ? 1 : 0);
     const int nstm = 1 - stm;
-    const int bucket = v3_bucket(position);
+    const int bucket = v3_model_bucket(position);
     const auto& bk = v3_->buckets[bucket];
 
     std::array<std::uint8_t, kNnueV3MaxL1 * 2> l1_out{};
@@ -1045,16 +1053,15 @@ int NnueModel::evaluate_v3_scalar(const Position& position, const NnueAccumulato
     return psqt_cp + nn_cp + v3_->tempo;
 }
 
-int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumulator, int* out_rg_beta) const {
-    if (out_rg_beta != nullptr) *out_rg_beta = 0;
-    if (v3_) {
+int NnueModel::evaluate_v3_impl(const Position& position, const NnueAccumulator& accumulator,
+                                int* out_rg_beta, bool flip_stm) const {
 #if defined(__AVX2__)
-        const int l1 = v3_->l1_half;
-        const int l2 = v3_->l2;
-        const bool use_screlu = (v3_->activation == NnueV3Activation::SCReLU);
-        const int stm = static_cast<int>(position.side_to_move());
-        const int nstm = 1 - stm;
-        const int bucket = v3_bucket(position);
+    const int l1 = v3_->l1_half;
+    const int l2 = v3_->l2;
+    const bool use_screlu = (v3_->activation == NnueV3Activation::SCReLU);
+    const int stm = static_cast<int>(position.side_to_move()) ^ (flip_stm ? 1 : 0);
+    const int nstm = 1 - stm;
+    const int bucket = v3_model_bucket(position);
         const auto& bk = v3_->buckets[bucket];
 
         alignas(32) std::uint32_t l1_u32[(kNnueV3MaxL1 * 2) / 4];
@@ -1274,8 +1281,14 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
         const int psqt_cp = (accumulator.v3_psqt[stm][bucket] - accumulator.v3_psqt[nstm][bucket]) / kNnueV3PsqtScale;
         return psqt_cp + nn_cp + v3_->tempo;
 #else
-        return evaluate_v3_scalar(position, accumulator, out_rg_beta);
+        return evaluate_v3_scalar(position, accumulator, out_rg_beta, flip_stm);
 #endif
+}
+
+int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumulator, int* out_rg_beta) const {
+    if (out_rg_beta != nullptr) *out_rg_beta = 0;
+    if (v3_) {
+        return evaluate_v3_impl(position, accumulator, out_rg_beta, false);
     }
 
     std::int64_t score = 0;
@@ -1286,6 +1299,20 @@ int NnueModel::evaluate(const Position& position, const NnueAccumulator& accumul
     }
     const int black_score = static_cast<int>(score / kNnueOutputScale);
     return (position.side_to_move() == Color::Black ? black_score : -black_score) + parameters_.tempo;
+}
+
+int NnueModel::evaluate_flipped(const Position& position, const NnueAccumulator& accumulator) const {
+    if (v3_) {
+        return evaluate_v3_impl(position, accumulator, nullptr, true);
+    }
+    std::int64_t score = 0;
+    for (int j = 0; j < hidden_size(); ++j) {
+        const int black = std::clamp(accumulator.values[0][j], 0, kNnueActivationMax);
+        const int white = std::clamp(accumulator.values[1][j], 0, kNnueActivationMax);
+        score += static_cast<std::int64_t>(black - white) * parameters_.output_weights[j];
+    }
+    const int black_score = static_cast<int>(score / kNnueOutputScale);
+    return (position.side_to_move() == Color::Black ? -black_score : black_score) + parameters_.tempo;
 }
 void NnueStack::reset(std::shared_ptr<const NnueModel> model) {
     model_ = std::move(model);
@@ -1329,6 +1356,11 @@ void NnueStack::push_null(int ply) {
 int NnueStack::evaluate(const Position& position, int ply, int* out_rg_beta) {
     if (model_->is_v3()) model_->ensure_v3(position, stack_.data(), ply, finny_.get());
     return model_->evaluate(position, stack_[ply], out_rg_beta);
+}
+
+int NnueStack::evaluate_flipped(const Position& position, int ply) {
+    if (model_->is_v3()) model_->ensure_v3(position, stack_.data(), ply, finny_.get());
+    return model_->evaluate_flipped(position, stack_[ply]);
 }
 
 }  // namespace shogi

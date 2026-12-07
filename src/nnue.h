@@ -96,6 +96,7 @@ struct NnueV3Parameters {
     int l2 = kNnueV3L2;
     NnueV3Activation activation = NnueV3Activation::PairwiseCReLU;
     bool has_rg_head = false;
+    bool contact_buckets = false;
     std::vector<std::int16_t> ft_bias;       // [l1_half]
     std::vector<std::int16_t> ft_weights;    // [kNnueV3FeatureCount * l1_half]
     std::vector<std::int32_t> psqt_weights;  // [kNnueV3FeatureCount * kNnueV3Buckets]
@@ -112,6 +113,7 @@ public:
 
     bool is_v3() const { return v3_ != nullptr; }
     bool has_rg_head() const { return v3_ != nullptr && v3_->has_rg_head; }
+    bool uses_contact_buckets() const { return v3_ != nullptr && v3_->contact_buckets; }
     int hidden_size() const { return v3_ ? v3_->l1_half : parameters_.hidden; }
 
     void copy_accumulator(const NnueAccumulator& parent, NnueAccumulator& child) const;
@@ -133,13 +135,16 @@ public:
 
     int evaluate(const Position& position, const NnueAccumulator& accumulator,
                  int* out_rg_beta = nullptr) const;
-    // Reference scalar evaluator for NNUE v3/v4/v5 (used to assert bit-exact parity with AVX2).
+    // 手番視点と相手視点を入れ替えて反対手番の評価値を返す（テンポ価格 T = (E_stm + E_opp)/2 用）。
+    int evaluate_flipped(const Position& position, const NnueAccumulator& accumulator) const;
+    // Reference scalar evaluator for NNUE v3/v4/v5/v6 (used to assert bit-exact parity with AVX2).
     int evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator,
-                           int* out_rg_beta = nullptr) const;
+                           int* out_rg_beta = nullptr, bool flip_stm = false) const;
 
     static std::vector<int> active_features(const Position& position, Color perspective);
     static std::vector<int> active_features_v3(const Position& position, Color perspective);
     static int v3_bucket(const Position& position);
+    int v3_model_bucket(const Position& position) const;
     static int v3_king_bucket(int king_square, Color perspective, bool& mirror);
     static int v3_board_feature(int king_square, Color perspective, int piece, int square);
     static int v3_hand_feature(int king_square, Color perspective, Color owner, PieceType piece, int slot);
@@ -157,6 +162,8 @@ private:
                              const int* added, int n_add, const int* removed, int n_sub) const;
     void collect_v3_dirty_delta(const NnueAccumulator& acc, Color perspective,
                                 int* added, int& n_add, int* removed, int& n_sub) const;
+    int evaluate_v3_impl(const Position& position, const NnueAccumulator& accumulator,
+                         int* out_rg_beta, bool flip_stm) const;
 
     NnueParameters parameters_;
     std::unique_ptr<NnueV3Parameters> v3_;
@@ -174,6 +181,7 @@ public:
     // 次の探索で使うモデル。作業領域は初回だけ確保し、モデルを外しても容量は保つ。
     void reset(std::shared_ptr<const NnueModel> model);
     bool active() const { return model_ != nullptr; }
+    bool is_v3() const { return model_ != nullptr && model_->is_v3(); }
     bool has_rg_head() const { return model_ != nullptr && model_->has_rg_head(); }
 
     // ply の accumulator を局面から作り直す。
@@ -186,6 +194,8 @@ public:
     void push_null(int ply);
     // ply の局面の評価（手番側から見た値）。v5 RG ヘッドがあれば out_rg_beta へスケール間ドリフトを返す。
     int evaluate(const Position& position, int ply, int* out_rg_beta = nullptr);
+    // 手番視点を反転させた反対手番の評価値（既存アキュムレータ再利用）。
+    int evaluate_flipped(const Position& position, int ply);
 
 private:
     std::shared_ptr<const NnueModel> model_;
