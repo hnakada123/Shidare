@@ -20,8 +20,9 @@
     <nav class="site-nav" aria-label="サイト">
       <a class="nav-secondary" href="#features">機能</a>
       <a class="nav-secondary" href="#start">使い方</a>
+      <a href="options.html">設定一覧</a>
       <a class="nav-secondary" href="https://github.com/hnakada123/Shidare/releases/latest">ダウンロード</a>
-      <a href="#training">学習</a>
+      <a class="nav-secondary" href="#training">学習</a>
       <a href="https://github.com/hnakada123/Shidare">GitHub</a>
     </nav>
   </div>
@@ -202,28 +203,33 @@ go mate 5000</code></pre>
 <section class="home-section" id="options" aria-labelledby="options-title">
   <div class="home-section-inner">
     <h2 id="options-title">主な設定</h2>
-    <p class="section-lead">USI のオプションとして GUI から変更できます。</p>
+    <p class="section-lead">USI のオプションとして将棋 GUI から変更できます。PC に合わせて <code>Threads</code> や <code>Hash</code> を適切に設定すると棋力を引き出せます（スペックを超えた設定は発熱や不調の原因になるためご注意ください）。</p>
     <div class="table-wrap">
       <table class="options-table">
         <thead>
           <tr><th>オプション</th><th>既定値</th><th>内容</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>Threads</code></td><td>1（1〜128）</td><td>探索に使うスレッド数</td></tr>
-          <tr><td><code>Hash</code> / <code>USI_Hash</code></td><td>16 MB</td><td>置換表の大きさ。どちらも同じ設定です</td></tr>
-          <tr><td><code>EvalFile</code></td><td><code>eval/shidare.nnue</code></td><td>NNUE のモデル。ファイルがなければ HCE で動きます。<code>&lt;empty&gt;</code> で HCE に戻します</td></tr>
-          <tr><td><code>EvalWeights</code></td><td>なし</td><td>HCE の係数ファイル（<code>SHIDARE_HCE 1</code> 形式）</td></tr>
-          <tr><td><code>MultiPV</code></td><td>1（1〜32）</td><td>出力する候補手の数</td></tr>
-          <tr><td><code>USI_Ponder</code></td><td>false</td><td>相手の手番中の先読み</td></tr>
-          <tr><td><code>USI_LimitStrength</code><br><code>USI_Strength</code></td><td>false<br>1（-15〜6）</td><td>探索量を制限する棋力調整。負数は級、正数は段の目安です</td></tr>
-          <tr><td><code>USI_AnalyseMode</code></td><td>false</td><td>棋力制限・定跡による即答・自動投了・先読み要求を止める解析用のモード</td></tr>
+          <tr><td><code>Threads</code></td><td>1（1〜128）</td><td>探索に使うスレッド数。PC の物理コア数以下を目安に設定します</td></tr>
+          <tr><td><code>Hash</code> / <code>USI_Hash</code></td><td>16 MB（1〜65536）</td><td>置換表の大きさ。どちらも同じ設定です。搭載メモリの半分以下を目安にします</td></tr>
+          <tr><td><code>EvalFile</code></td><td><code>eval/shidare.nnue</code></td><td>NNUE のモデル。ファイルがなければ HCE（<code>&lt;empty&gt;</code>）で動きます。<code>&lt;empty&gt;</code> で HCE に戻します</td></tr>
+          <tr><td><code>EvalWeights</code></td><td><code>&lt;empty&gt;</code></td><td>HCE の係数ファイル（<code>SHIDARE_HCE 1</code> 形式）</td></tr>
+          <tr><td><code>MultiPV</code></td><td>1（1〜32）</td><td>出力する候補手の数。対局時は 1 が最も強くなります</td></tr>
+          <tr><td><code>USI_Ponder</code></td><td>false</td><td>相手の手番中の先読み。冷却に余裕のある環境向けです</td></tr>
+          <tr><td><code>USI_LimitStrength</code><br><code>USI_Strength</code></td><td>false<br>1（-15〜6）</td><td>探索量を制限する棋力調整。負数（0 含む）は級、正数は段の目安です</td></tr>
+          <tr><td><code>USI_AnalyseMode</code></td><td>false</td><td>棋力制限・定跡による即答・自動投了・先読み予想手の出力を止める解析用のモード</td></tr>
           <tr><td><code>USI_OwnBook</code><br><code>BookFile</code></td><td>true<br><code>shidare_book.db</code></td><td>定跡を使うかと、読むファイル。<code>no_book</code> を選ぶと定跡を使いません</td></tr>
+          <tr><td><code>UseStateSpaceTime</code></td><td>true</td><td>状態空間カルマンフィルタによる持ち時間の適応配分</td></tr>
           <tr><td><code>EnteringKingRule</code></td><td><code>CSARule24</code></td><td>入玉宣言の基準（24 点法・27 点法・トライルールなど）</td></tr>
-          <tr><td><code>UseNullMove</code> など</td><td>true</td><td><code>UseReverseFutility</code>・<code>UseNullMove</code>・<code>UseQsearchPruning</code> は、実験のために個別に止められる枝刈りです</td></tr>
+          <tr><td><code>UseReverseFutility</code> など</td><td>true</td><td><code>UseReverseFutility</code>・<code>UseNullMove</code>・<code>UseQsearchPruning</code> は、検証のために個別に止められる枝刈りです</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="more-link">すべてのコマンドとオプションは <a href="https://github.com/hnakada123/Shidare#readme">README</a> にまとめています。</p>
+    <div class="hero-actions">
+      <a class="button primary" href="options.html">全 39 オプションの詳しい解説を見る</a>
+      <a class="button" href="options.html#tuning">棋力を高める設定・PC 安全上の注意</a>
+    </div>
+    <p class="more-link">全エンジンオプションの型・既定値・GUI 設定目安は <a href="options.html">エンジンオプション解説</a> に、USI 拡張コマンドや学習手順は <a href="https://github.com/hnakada123/Shidare#readme">README</a> にまとめています。</p>
   </div>
 </section>
 
@@ -262,6 +268,7 @@ go mate 5000</code></pre>
       <li>USI には引き分けを返す <code>bestmove</code> がないため、千日手や持将棋で終局と判定した局面では <code>bestmove resign</code> を返します。</li>
     </ul>
     <ul class="link-grid">
+      <li><a href="options.html"><span class="title">エンジンオプション解説</span><span class="desc">全 39 項目の GUI 設定目安、棋力向上手順、PC 保護の注意</span></a></li>
       <li><a href="https://github.com/hnakada123/Shidare#readme"><span class="title">README</span><span class="desc">USI コマンド、学習と比較対局の手順</span></a></li>
       <li><a href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/nnue_reinforcement_learning.md"><span class="title">NNUE 強化学習の記録</span><span class="desc">アーキテクチャと Gen 0〜2A の学習・配布手順</span></a></li>
       <li><a href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/gen2b_td_2026_12_07.md"><span class="title">Gen 2B + Retrace TD(λ) 記録</span><span class="desc">3,835 万局面学習と v1.0.2 採用モデル検証</span></a></li>

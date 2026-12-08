@@ -31,7 +31,7 @@ ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行�
 | `tools/native/` | C++ 製ツール（`shidare_datagen`、`shidare_match_referee`、`shidare_book_positions`、`libshidare_sdata.so`） | 管理 |
 | `bench/` | 速度計測（旧版の実行ファイルとの比較） | 管理 |
 | `assets/` | README 冒頭のバナー（`banner/`、文字をアウトライン化した SVG と 2 倍解像度の PNG。配布 ZIP と `cmake --install` にも README と同じ位置関係で入る）とアイコン（`icon/`、SVG、16〜1024px の PNG、`favicon.ico`。48px 以下は葉を省いた `shidare-icon-small.svg` から書き出す） | 管理 |
-| `docs/index.html`、`docs/assets/` | 紹介ページ（GitHub Pages 用）と、そのスタイルシート・アイコン（`assets/icon/shidare-icon-small.svg` の写し） | 管理 |
+| `docs/index.html`、`docs/options.html`、`docs/assets/` | 紹介ページ・エンジンオプション解説ページ（GitHub Pages 用）と、そのスタイルシート・アイコン（`assets/icon/shidare-icon-small.svg` の写し） | 管理 |
 | `docs/dev/` | 開発記録（[NNUE 強化学習の記録](docs/dev/nnue_reinforcement_learning.md)、[Gen 2B + Retrace TD(λ) の記録](docs/dev/gen2b_td_2026_12_07.md)、[今後の計画](docs/dev/future_rl_roadmap.md)） | 管理 |
 | `book/` | Shidare 自己生成定跡本体・生成記録・配布条件（[book/README.md](book/README.md)）。候補の本体（`variants/*/*.db`）は除外 | 一部 |
 | `build/`、`build-avx2/`、`build-release-*/` | CMake の出力（`build-release-*/` は配布 ZIP 用の静的リンクビルド）。いつ消してもよい | 除外 |

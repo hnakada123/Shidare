@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>エンジンオプション解説 — Shidare</title>
+<meta name="description" content="ShogiGUI・将棋所・ShogiHome などの USI 対応将棋 GUI で設定できる Shidare の全エンジンオプション（全 39 項目）の型・既定値・設定の目安を詳しく解説します。">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/shidare-icon-small.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">本文へスキップ</a>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html">
+      <img src="assets/shidare-icon-small.svg" alt="" width="36" height="36">
+      <span class="brand-text"><span class="brand-name">Shidare</span><span class="brand-sub">USI 将棋エンジン</span></span>
+    </a>
+    <nav class="site-nav" aria-label="サイト">
+      <a class="nav-secondary" href="index.html">トップ</a>
+      <a href="options.html" aria-current="page">設定一覧</a>
+      <a class="nav-secondary" href="index.html#start">使い方</a>
+      <a class="nav-secondary" href="https://github.com/hnakada123/Shidare/releases/latest">ダウンロード</a>
+      <a href="https://github.com/hnakada123/Shidare">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="page-hero">
+  <div class="page-hero-inner">
+    <p class="breadcrumb"><a href="index.html">Shidare</a> / エンジンオプション解説</p>
+    <h1 class="page-title">エンジンオプション解説</h1>
+    <p class="page-lead">
+      ShogiGUI・将棋所・ShogiHome などの USI 対応将棋ソフト（GUI）のエンジン設定画面から変更できる、Shidare の全 39 個の公開オプションを解説します。自分の PC で<a href="#tuning">棋力を引き上げるための設定手順</a>と、<a href="#safety">PC の破損・故障を防ぐための安全上の注意</a>もあわせて確認してください。
+    </p>
+    <ul class="toc-list" aria-label="ページ内目次">
+      <li><a href="#tuning">棋力を高める設定</a></li>
+      <li><a href="#safety">PC 保護・安全上の注意</a></li>
+      <li><a href="#presets">用途別おすすめ</a></li>
+      <li><a href="#basic">基本・計算資源</a></li>
+      <li><a href="#eval">評価関数</a></li>
+      <li><a href="#book">定跡</a></li>
+      <li><a href="#analysis">解析・棋力・表示</a></li>
+      <li><a href="#time">時間管理・投了</a></li>
+      <li><a href="#rules">対局ルール</a></li>
+      <li><a href="#tsume">詰み探索</a></li>
+      <li><a href="#experimental">探索・実験向け</a></li>
+      <li><a href="#notes">GUI 設定の注意点</a></li>
+      <li><a href="#quick-index">名前から探す</a></li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section" id="tuning" aria-labelledby="tuning-title">
+  <div class="home-section-inner">
+    <h2 id="tuning-title">棋力を引き上げるための設定変更ガイド</h2>
+    <p class="section-lead">初期設定の Shidare はどの PC でも安全に動くよう控えめ（<code>Threads=1</code>、<code>Hash=16</code> MB）になっています。効果の大きい順に次の設定を見直すことで、お使いの PC に合わせた実力を引き出せます。</p>
+    <ol class="tuning-list">
+      <li>
+        <h3>NNUE 評価関数と AVX2 版を使う</h3>
+        <p>棋力への影響が最も大きい項目です。NNUE 評価関数（<code>EvalFile</code>）は既定の手作り評価（HCE）より大幅に強いため、配布 ZIP 同梱の <code>eval/shidare.nnue</code> が読み込まれていることを確認してください。</p>
+        <p>また、AVX2 対応 CPU の PC では <code>portable</code> 版ではなく <strong><code>avx2</code> 版</strong>を使うと NNUE 推論が高速化し、同じ時間でもより深く読めます。</p>
+      </li>
+      <li>
+        <h3><code>Threads</code> を PC に合わせて増やす</h3>
+        <p>既定の <code>1</code> から増やすと、Lazy SMP 並列探索により探索速度と読みの深さが大きく伸びます。</p>
+        <p>目安は <strong>PC の物理コア数以下</strong>です。冷却に余裕のないノート PC や長時間の検討では、物理コア数より 1〜2 少ない値や半分程度に抑える方がクロック低下を防げて安定します（<a href="#safety">安全上の注意</a>も参照）。</p>
+      </li>
+      <li>
+        <h3><code>Hash</code> / <code>USI_Hash</code> を増やす</h3>
+        <p>既定の <code>16</code> MB は最小限の容量です。置換表を広げると過去に調べた局面の再利用が増え、とくに持ち時間の長い対局や棋譜検討で棋力が向上します。</p>
+        <p>探索中に GUI のハッシュ使用率（<code>hashfull</code>）がすぐ 100%（1000）に張り付く場合は、搭載メモリの余裕の範囲内で増やすと効果的です。GUI に <code>Hash</code> と <code>USI_Hash</code> の両方がある場合は同じ値にしてください。</p>
+      </li>
+      <li>
+        <h3>定跡と先読み（<code>USI_Ponder</code>）を活用する</h3>
+        <p>通常の対局では <code>USI_OwnBook=true</code>・<code>BookFile=shidare_book.db</code>（既定）のままで序盤の精度と持ち時間を節約できます。</p>
+        <p>人間との対局など 1 つのエンジンだけを動かす場合は <code>USI_Ponder=true</code> にすると相手の手番中も先読みして実質的な思考時間が増えます。ただし CPU が常時稼働して発熱が増えるため、ノート PC やエンジン同士の対局では <code>false</code> を推奨します。</p>
+      </li>
+      <li>
+        <h3>時間管理を整えて時間切れを防ぐ</h3>
+        <p><code>UseStateSpaceTime=true</code>（既定）により、難しい局面で時間を延ばし、安定した局面では時間を温存します。</p>
+        <p>通信対局や秒読み対局では <code>NetworkDelay2</code>（上限時間からの安全マージン）と <code>NetworkDelay</code> を環境に合わせて設定しておくと、時間切れ負けによる取りこぼしを防げます。<code>SlowMover</code> は基本 <code>100</code> のままで構いません。</p>
+      </li>
+      <li>
+        <h3>棋力を下げる設定が入っていないか確認する</h3>
+        <p>対局で最大棋力を出すには、<code>MultiPV=1</code>、<code>USI_LimitStrength=false</code>、<code>USI_AnalyseMode=false</code>、<code>USI_ShowRefutations=false</code> にしてください。</p>
+        <p>また、標準枝刈り（<code>UseReverseFutility</code>・<code>UseNullMove</code>・<code>UseQsearchPruning</code>）は必ず <code>true</code>（既定）のままにします。実験用 <code>Use*</code> オプションをむやみに有効化しても、通常モデルでは棋力が下がることがあります。</p>
+      </li>
+    </ol>
+
+    <h3>PC スペック別の安全な設定目安</h3>
+    <p>実際の安全域は PC の冷却性能・同時に開いているアプリ・対局の持ち時間によって変わります。迷ったら表の控えめな値から始めてください。</p>
+    <div class="table-wrap">
+      <table class="spec-table">
+        <thead>
+          <tr><th scope="col">PC の構成例</th><th scope="col"><code>Threads</code> 目安</th><th scope="col"><code>Hash</code> / <code>USI_Hash</code> 目安</th><th scope="col"><code>USI_Ponder</code> と運用の目安</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>ノート PC / 省電力 PC</strong><br><span class="opt-range">メモリ 8 GB・4 物理コア程度</span></td>
+            <td><code>2</code>（最大でも <code>3</code>）</td>
+            <td><code>256</code>〜<code>512</code> MB</td>
+            <td><code>false</code> 推奨。排熱とメモリに余裕を残し、長時間の連続フル稼働を避ける</td>
+          </tr>
+          <tr>
+            <td><strong>一般的なノート PC</strong><br><span class="opt-range">メモリ 16 GB・6〜8 物理コア</span></td>
+            <td><code>3</code>〜<code>4</code></td>
+            <td><code>512</code>〜<code>1024</code> MB</td>
+            <td>通常は <code>false</code>。冷却台や十分な通気がある場合のみ短時間で <code>true</code> を検討</td>
+          </tr>
+          <tr>
+            <td><strong>標準的なデスクトップ PC</strong><br><span class="opt-range">メモリ 16 GB・6〜8 物理コア</span></td>
+            <td><code>4</code>〜<code>6</code></td>
+            <td><code>1024</code>〜<code>2048</code> MB</td>
+            <td>人間との対局なら <code>true</code> も可。エンジン同士の対局時は <code>false</code> にしコアとメモリを半分ずつ分ける</td>
+          </tr>
+          <tr>
+            <td><strong>高性能デスクトップ PC</strong><br><span class="opt-range">メモリ 32 GB 以上・8 物理コア以上</span></td>
+            <td>物理コア数 − 1〜2<br><span class="opt-range">（最大でも物理コア数）</span></td>
+            <td>対局: <code>1024</code>〜<code>4096</code> MB<br>長考・検討: <code>4096</code>〜<code>8192</code> MB</td>
+            <td>CPU クーラーとケース排熱が十分なら <code>true</code> 可。短時間対局では <code>Hash</code> を過度に大きくしても差は小さい</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section alt" id="safety" aria-labelledby="safety-title">
+  <div class="home-section-inner">
+    <h2 id="safety-title">PC のスペックと安全上の注意（破損・故障を防ぐために）</h2>
+    <p class="section-lead">将棋エンジンは設定次第で PC の CPU とメモリを限界まで使い切ります。スペック以上の値を設定すると、棋力が落ちるだけでなく PC の不調や故障・破損につながることがあります。</p>
+    <div class="callout warning" role="note" aria-label="安全上の重要な注意">
+      <strong class="callout-title">重要：PC の性能・冷却能力を超える設定は避けてください</strong>
+      <ul>
+        <li><strong>CPU の過熱とハードウェア破損のリスク（<code>Threads</code>・<code>USI_Ponder</code>）</strong>：物理コア数や冷却能力を超える <code>Threads</code> を設定したり、<code>USI_Ponder=true</code> で休みなく高負荷探索を続けたりすると、CPU が長時間高温になり続けます。とくに冷却余力の小さい<strong>ノート PC・薄型 PC・通気口が塞がった環境・ホコリが溜まった PC</strong>では、サーマルスロットリング（自動的な速度低下）だけでなく、<strong>突然の強制シャットダウン、内蔵バッテリーの膨張・劣化、冷却ファンや基板などパーツの寿命低下・故障・破損につながるおそれ</strong>があります。</li>
+        <li><strong>メモリ不足によるフリーズ・データ消失・SSD の消耗（<code>Hash</code> / <code>USI_Hash</code>）</strong>：PC の空きメモリを超える大きな <code>Hash</code>（例：搭載メモリ 8 GB の PC に 8192 MB や 16384 MB など）を設定すると、OS がディスクへ大量のスワップを発生させて PC 全体が極端に重くなったりフリーズしたりします。メモリ不足（OOM）で将棋 GUI や他の作業中アプリが強制終了して未保存データが失われる危険があるほか、<strong>大量のスワップ書き込みが長時間続くと SSD の寿命を不必要に消耗させる原因</strong>にもなります。</li>
+        <li><strong><code>Hash</code> 以外のメモリ消費にも余裕を残す</strong>：実際には <code>Hash</code> に加えて、OS・GUI・NNUE モデル・各探索スレッドの作業領域・詰み探索（<code>go mate</code> の df-pn は 1 スレッドあたり最大約 110 MB）もメモリを消費します。<strong>搭載メモリの半分以下、かつ常に数 GB の空きが残る値</strong>に抑えてください。</li>
+        <li><strong>スペック超過は棋力面でも逆効果</strong>：論理スレッド数を超える <code>Threads</code> や過熱によるクロック低下、メモリ不足によるスワップが発生すると、1 秒あたりの探索局面数（NPS）が急落して、控えめな設定よりもかえって弱くなります。</li>
+      </ul>
+    </div>
+    <ul class="limit-list">
+      <li><strong>段階的に試す</strong>：最初は控えめな設定（例：<code>Threads=2</code>、<code>Hash=256</code> MB、<code>USI_Ponder=false</code>）から始め、タスクマネージャーやアクティビティモニタで CPU 使用率・メモリ空き容量・ファン音・本体の熱を確認しながら少しずつ調整してください。</li>
+      <li><strong>異常を感じたらすぐ下げる</strong>：本体が触れられないほど熱い、ファンが最大回転のまま下がらない、画面操作が引っかかる・重くなるといった兆候が出たら、探索を中止して <code>Threads</code> と <code>Hash</code> を下げ、<code>USI_Ponder</code> を <code>false</code> に戻してください。</li>
+      <li><strong>エンジン同士の対局・複数同時起動の注意</strong>：同じ PC で Shidare を 2 つ以上同時に動かす場合は、各エンジンの <code>Threads</code> と <code>Hash</code> の<strong>合計値</strong>が PC の安全な範囲に収まるよう割り振ってください。</li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section" id="presets" aria-labelledby="presets-title">
+  <div class="home-section-inner">
+    <h2 id="presets-title">GUI での用途別おすすめ設定</h2>
+    <p class="section-lead">将棋 GUI に Shidare を登録した直後に確認したい項目を用途ごとにまとめました。記載のない項目は既定値のままで問題ありません。</p>
+    <ul class="preset-grid">
+      <li class="preset-card">
+        <h3>通常の対局（強く指させる）</h3>
+        <p>PC の性能を安全に引き出しつつ、配布 ZIP 同梱の NNUE と定跡を活かして対局する設定です。</p>
+        <ul>
+          <li><code>Threads</code>：PC の物理コア数以下（ノート PC は半分〜物理コア数 − 2 程度）</li>
+          <li><code>Hash</code> / <code>USI_Hash</code>：<code>256</code>〜<code>2048</code> MB（搭載メモリの半分以下）</li>
+          <li><code>USI_OwnBook</code>：<code>true</code>（既定のまま）</li>
+          <li><code>USI_Ponder</code>：冷却に余裕があり相手番も先読みさせたいなら <code>true</code></li>
+          <li><code>EvalFile</code>：配布 ZIP は自動で同梱 NNUE を読み込みます</li>
+        </ul>
+      </li>
+      <li class="preset-card">
+        <h3>棋譜検討・局面解析</h3>
+        <p>定跡による即答や自動投了を止め、複数の候補手と読み筋をじっくり調べる設定です。</p>
+        <ul>
+          <li><code>USI_AnalyseMode</code>：<code>true</code>（定跡・棋力制限・自動投了を自動無効化）</li>
+          <li><code>MultiPV</code>：<code>3</code>〜<code>5</code>（比較したい候補手の数）</li>
+          <li><code>Threads</code>：長時間の検討になるため、発熱を抑えられる範囲のコア数</li>
+          <li><code>Hash</code> / <code>USI_Hash</code>：<code>512</code>〜<code>4096</code> MB（空きメモリに余裕を残す）</li>
+        </ul>
+      </li>
+      <li class="preset-card">
+        <h3>手加減して対局する（棋力調整）</h3>
+        <p>探索する深さとノード数を段階的に抑え、好みの強さで対局する設定です。</p>
+        <ul>
+          <li><code>USI_LimitStrength</code>：<code>true</code>（有効化。定跡も自動で無効になります）</li>
+          <li><code>USI_Strength</code>：<code>-15</code>（15 級目安）〜<code>6</code>（六段目安）。<code>0</code> は 1 級扱い</li>
+          <li><code>USI_AnalyseMode</code>：<code>false</code>（<code>true</code> だと棋力制限が効きません）</li>
+        </ul>
+      </li>
+      <li class="preset-card">
+        <h3>早指し・ネット対局（時間切れ対策）</h3>
+        <p>秒読みや通信遅延で時間切れになるのを防ぎ、持ち時間配分を調整する設定です。</p>
+        <ul>
+          <li><code>NetworkDelay</code>：<code>100</code>〜<code>500</code> ms（目標時間からの余裕）</li>
+          <li><code>NetworkDelay2</code>：<code>200</code>〜<code>1000</code> ms（上限時間からの安全マージン）</li>
+          <li><code>UseStateSpaceTime</code>：<code>true</code>（既定。局面に応じて時間を伸縮）</li>
+          <li><code>SlowMover</code>：<code>100</code> が標準（終盤に時間を残すなら <code>80</code> 程度）</li>
+          <li><code>MaxMovesToDraw</code>：対局規定に合わせて <code>256</code> や <code>320</code> など</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section alt" id="basic" aria-labelledby="basic-title">
+  <div class="home-section-inner">
+    <h2 id="basic-title">基本・計算資源</h2>
+    <p class="section-lead">探索に使う CPU スレッド数、置換表（ハッシュ）メモリ容量、先読みを設定します。値を大きくする前に<a href="#safety">PC 保護・安全上の注意</a>を確認してください。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値・範囲</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-Threads">
+            <td><code class="opt-name">Threads</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>1</code></span><span class="opt-range">範囲: 1〜128</span></div></td>
+            <td>探索に使う CPU スレッド数です。通常の単一 PV 探索では深さをずらした Lazy SMP で並列探索し、<code>MultiPV &gt;= 2</code> や棋力制限・反駁手順表示では根の手を分担して並列化します。<span class="opt-note">目安: PC の物理コア数以下に設定すると安定します。物理コア数や冷却能力を超える値を設定すると、発熱によるクロック低下でかえって弱くなるほか、ノート PC 等では故障・破損のリスクが高まります（詳細は<a href="#safety">安全上の注意</a>）。エンジン同士の対局など複数プロセスを同時に動かす場合は、合計がコア数を超えないよう割り振ってください。詰み探索（<code>go mate</code>）では反復深化と df-pn を同時実行するため、<code>Threads=1</code> でも 2 スレッド、<code>Threads &gt;= 2</code> では並列 df-pn に最大 8 スレッドを使用します。</span></td>
+          </tr>
+          <tr id="opt-Hash">
+            <td><code class="opt-name">Hash</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>16</code></span><span class="opt-range">範囲: 1〜65536 (MB)</span></div></td>
+            <td>通常探索で共有する置換表（ハッシュテーブル）の容量を MB 単位で指定します。容量が大きいほど過去の探索結果を多く再利用でき、長考や検討に強くなります。<span class="opt-note">目安: 短時間対局なら <code>256</code>〜<code>1024</code> MB、長考や検討なら <code>1024</code>〜<code>4096</code> MB 程度。搭載メモリの半分以下かつ空きメモリに十分な余裕を残してください（空きメモリを超えるとスワップによるフリーズや SSD 消耗の原因になります。詳細は<a href="#safety">安全上の注意</a>）。<code>USI_Hash</code> とまったく同じ設定を操作します。</span></td>
+          </tr>
+          <tr id="opt-USI_Hash">
+            <td><code class="opt-name">USI_Hash</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>16</code></span><span class="opt-range">範囲: 1〜65536 (MB)</span></div></td>
+            <td><code>Hash</code> の別名です。USI 標準の <code>USI_Hash</code> を使う GUI と <code>Hash</code> を使う GUI の両方に対応するため用意されており、どちらを変更しても同じ置換表容量が更新されます。<span class="opt-note">注意: GUI の設定画面に両方並ぶ場合、後から送られた値が有効になることがあります。同じ値にそろえて設定してください。</span></td>
+          </tr>
+          <tr id="opt-USI_Ponder">
+            <td><code class="opt-name">USI_Ponder</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>相手の手番中に予想手（ponder move）を先読みするかどうかを設定します。<code>true</code> にすると <code>bestmove</code> に続けて予想手を返し、GUI が先読み探索（<code>go ponder</code>）を実行できるようになります。<span class="opt-note">注意: <code>USI_AnalyseMode=true</code> のときは予想手を出力しません。<code>true</code> にすると相手番中も CPU が稼働し続けるため、ノート PC など冷却に余裕のない環境や、同じ PC でエンジン同士を対局させる場合は <code>false</code> を推奨します。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section" id="eval" aria-labelledby="eval-title">
+  <div class="home-section-inner">
+    <h2 id="eval-title">評価関数</h2>
+    <p class="section-lead">局面の良し悪しを判断する評価関数（NNUE または手作り評価 HCE）を切り替えます。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-EvalFile">
+            <td><code class="opt-name">EvalFile</code></td>
+            <td><div class="opt-meta"><span class="opt-type">string</span><span>既定: <code>eval/shidare.nnue</code> または <code>&lt;empty&gt;</code></span></div></td>
+            <td>読み込む NNUE 評価関数モデル（Shidare 独自の <code>SHIDNN01</code> 形式、v1〜v6 対応）のファイルパスを指定します。実行ファイルと同じ場所に <code>eval/shidare.nnue</code> がある配布 ZIP では既定値が <code>eval/shidare.nnue</code> になり、指定しなくても自動で読み込みます。ファイルが存在しない環境（ソース直下ビルドなど）では既定値が <code>&lt;empty&gt;</code> となり、既定の手作り評価関数（HCE）で動作します。<span class="opt-note">別のモデルを指定するときは、GUI の作業ディレクトリに左右されない絶対パスを推奨します（相対パスは作業ディレクトリ、次いで実行ファイルのあるフォルダー基準で探します）。<code>&lt;empty&gt;</code> または空欄にすると HCE に戻ります。他エンジン向けの NNUE ファイルは読み込めません。変更に成功すると置換表と探索履歴がリセットされます。</span></td>
+          </tr>
+          <tr id="opt-EvalWeights">
+            <td><code class="opt-name">EvalWeights</code></td>
+            <td><div class="opt-meta"><span class="opt-type">string</span><span>既定: <code>&lt;empty&gt;</code></span></div></td>
+            <td>手作り評価関数（HCE）の 10 成分の重みを記した係数ファイル（<code>SHIDARE_HCE 1</code> 形式）のパスを指定します。<code>&lt;empty&gt;</code> または空欄で既定の係数に戻ります。<span class="opt-note"><code>EvalFile</code> で NNUE モデルを読み込んでいる間は NNUE が優先して使われます。HCE の重み変更を試すときは <code>EvalFile</code> を <code>&lt;empty&gt;</code> にしてください。変更に成功すると置換表と探索履歴がリセットされます。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section alt" id="book" aria-labelledby="book-title">
+  <div class="home-section-inner">
+    <h2 id="book-title">定跡</h2>
+    <p class="section-lead">序盤の指し手を定跡データベース（やねうら王 DB2016 形式）から参照する設定です。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値・選択肢</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-USI_OwnBook">
+            <td><code class="opt-name">USI_OwnBook</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td>エンジン自身の定跡ファイルを使うかどうかを指定します。<code>false</code> にすると初手から常に探索して指します。<span class="opt-note">注意: <code>USI_AnalyseMode=true</code>、<code>USI_LimitStrength=true</code>、先読み（<code>go ponder</code>）、無制限探索（<code>go infinite</code>）のときは、この設定が <code>true</code> でも自動的に定跡を使わず探索します。</span></td>
+          </tr>
+          <tr id="opt-BookDir">
+            <td><code class="opt-name">BookDir</code></td>
+            <td><div class="opt-meta"><span class="opt-type">string</span><span>既定: <code>book</code></span></div></td>
+            <td>定跡ファイルが置かれているディレクトリのパスです。相対パスを指定した場合は実行ファイル（<code>shidare</code> / <code>shidare.exe</code>）のあるフォルダーを基準に解決され、絶対パスを指定した場合はそのパスをそのまま使います。<span class="opt-note">配布 ZIP や標準ビルドでは実行ファイル横の <code>book/</code> フォルダーに同梱定跡が配置されるため、通常は既定の <code>book</code> のままで読み込まれます。変更は次の <code>isready</code>（新規対局開始時など）に反映されます。</span></td>
+          </tr>
+          <tr id="opt-BookFile">
+            <td><code class="opt-name">BookFile</code></td>
+            <td><div class="opt-meta"><span class="opt-type">combo</span><span>既定: <code>shidare_book.db</code></span><span class="opt-range">選択肢: <code>no_book</code>, <code>shidare_book.db</code></span></div></td>
+            <td><code>BookDir</code> 内から読み込む定跡ファイル名です。<code>shidare_book.db</code> は Shidare 自身が生成した同梱定跡、<code>no_book</code> を選ぶと定跡を使用しません。<span class="opt-note">UI 上の選択肢は 2 つですが、USI の <code>setoption</code> では DB2016 形式の任意のファイル名も受け付けます。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section" id="analysis" aria-labelledby="analysis-title">
+  <div class="home-section-inner">
+    <h2 id="analysis-title">解析・棋力調整・表示</h2>
+    <p class="section-lead">検討モード、複数候補手の表示、手加減による棋力調整、詳細な読み筋情報の出力を設定します。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値・範囲</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-USI_AnalyseMode">
+            <td><code class="opt-name">USI_AnalyseMode</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>棋譜検討・局面解析用のモードです。<code>true</code> にすると、<strong>棋力制限（<code>USI_LimitStrength</code>）・定跡による即答（<code>USI_OwnBook</code>）・評価値による自動投了（<code>ResignValue</code>）・先読み予想手（ponder）の出力</strong>が自動的に無効になります。<span class="opt-note">GUI の「検討モード」が自動でこのオプションを切り替える場合もあります。対局に戻すときは <code>false</code> にしてください。</span></td>
+          </tr>
+          <tr id="opt-MultiPV">
+            <td><code class="opt-name">MultiPV</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>1</code></span><span class="opt-range">範囲: 1〜32</span></div></td>
+            <td>読み筋（PV）を上位何手まで出力するかを指定します。検討時に第 2 候補・第 3 候補の評価値や変化を比較したいときは <code>3</code>〜<code>5</code> 程度に設定します。<span class="opt-note"><code>2</code> 以上にすると探索負荷が増え、複数スレッド時は Lazy SMP ではなく根の手を分担する並列探索になります。対局時は <code>1</code>（既定）が最も強くなります。非公開の別名 <code>USI_MultiPV</code> も <code>setoption</code> で受け付けます。</span></td>
+          </tr>
+          <tr id="opt-USI_LimitStrength">
+            <td><code class="opt-name">USI_LimitStrength</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td><code>USI_Strength</code> による棋力制限（探索量の制限）を有効にするかどうかを指定します。<code>false</code> のときは <code>USI_Strength</code> の値にかかわらず全力で探索します。<span class="opt-note"><code>true</code> にすると定跡による即答や短手数詰みの事前確認が無効になり、複数スレッド時も根の手の分担並列になります。<code>USI_AnalyseMode=true</code> の間は無視されます。</span></td>
+          </tr>
+          <tr id="opt-USI_Strength">
+            <td><code class="opt-name">USI_Strength</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>1</code></span><span class="opt-range">範囲: -15〜6</span></div></td>
+            <td><code>USI_LimitStrength=true</code> のときに有効になる棋力の目安です。負数（<code>-15</code>〜<code>-1</code>）が 15 級〜1 級、正数（<code>1</code>〜<code>6</code>）が初段〜六段の目安で、<code>0</code> は 1 級として扱います。探索ノード数（256〜約 26 万ノード）と最大探索深さ（1〜7 手）の上限を段階的に制限します。<span class="opt-note">段級位は外部の対局基準に対して未校正の目安です。環境や使用する評価関数（NNUE / HCE）によって体感の強さは変わります。</span></td>
+          </tr>
+          <tr id="opt-USI_ShowCurrLine">
+            <td><code class="opt-name">USI_ShowCurrLine</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>各スレッドが現在読んでいる手順（<code>info currline</code>）を GUI へ定期的に出力します。<span class="opt-note">通常は <code>false</code> のままで問題ありません。対応する GUI で探索の途中経過を観察したいときに有効にします。</span></td>
+          </tr>
+          <tr id="opt-USI_ShowRefutations">
+            <td><code class="opt-name">USI_ShowRefutations</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>ルートの各候補手に対する相手の有力な応手（反駁手順、<code>info refutation</code>）を出力します。<span class="opt-note">有効にすると、複数スレッド時の探索方式が Lazy SMP ではなくルート分割並列に切り替わり、ルート LMR や終盤詰み延長（<code>UseEndgameMateProbe</code>）も無効になるため、通常対局では <code>false</code> を推奨します。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section alt" id="time" aria-labelledby="time-title">
+  <div class="home-section-inner">
+    <h2 id="time-title">持ち時間管理・自動投了</h2>
+    <p class="section-lead">切れ負け・フィッシャー・秒読みなどの持ち時間対局での時間配分と、劣勢時の自動投了を設定します。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値・範囲</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-UseStateSpaceTime">
+            <td><code class="opt-name">UseStateSpaceTime</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td>持ち時間対局で、状態空間カルマンフィルタを用いた適応的な時間管理を行うかどうかを指定します。反復深化ごとの評価値から偶奇振動を分離しつつドリフト速度と予測誤差（不確実性）を推定し、形勢が不安定・下落気味のときは思考時間を延ばし、安定している局面や大差の局面では早めに指して残り時間を温存します。<span class="opt-note">対局実験で有意に棋力が向上したため既定で <code>true</code> です。<code>false</code> にすると従来の単純な評価値下落ベースの時間伸縮に切り替わります。</span></td>
+          </tr>
+          <tr id="opt-SlowMover">
+            <td><code class="opt-name">SlowMover</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>100</code></span><span class="opt-range">範囲: 1〜1000 (%)</span></div></td>
+            <td>持ち時間から見積もった 1 手あたりの基本思考時間に掛ける倍率（パーセント）です。<code>100</code> が標準で、値を大きくすると序中盤から長考寄りになり、小さくすると早指しして終盤に持ち時間を多く残します。<span class="opt-note">目安: 通常は <code>100</code> のまま。切れ負けで終盤の時間不足が気になるときは <code>70</code>〜<code>90</code> 程度に下げて調整します。</span></td>
+          </tr>
+          <tr id="opt-MinimumThinkingTime">
+            <td><code class="opt-name">MinimumThinkingTime</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>0</code></span><span class="opt-range">範囲: 0〜600000 (ms)</span></div></td>
+            <td>1 手あたりの目標思考時間の下限（ミリ秒）です。残り持ち時間に応じた配分がこの値より小さい場合でも、少なくともこの値（ただし <code>NetworkDelay</code>・<code>NetworkDelay2</code> を差し引いた値、かつ上限時間以内）を目標時間として確保します。<span class="opt-note"><code>0</code>（既定）ではエンジン側の計算に任せます。人間と対局していて序盤の着手が速すぎると感じるときなどに <code>1000</code>〜<code>2000</code> ms を設定します。なお、強制手（合法手が 1 手のみ）や詰み確定時は下限を待たず早く指す場合があります。</span></td>
+          </tr>
+          <tr id="opt-NetworkDelay">
+            <td><code class="opt-name">NetworkDelay</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>0</code></span><span class="opt-range">範囲: 0〜600000 (ms)</span></div></td>
+            <td>通信や GUI とのやり取りにかかる遅延を見込み、1 手あたりの<strong>目標時間（soft limit）</strong>から差し引く時間（ミリ秒）です。<span class="opt-note">ローカル対局では <code>0</code>〜<code>100</code> ms、ネット対局など通信遅延がある環境では <code>300</code>〜<code>500</code> ms 程度が目安です。</span></td>
+          </tr>
+          <tr id="opt-NetworkDelay2">
+            <td><code class="opt-name">NetworkDelay2</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>0</code></span><span class="opt-range">範囲: 0〜600000 (ms)</span></div></td>
+            <td>1 手あたりの<strong>上限時間（hard limit = 残り持ち時間 + 秒読み）</strong>から差し引く安全マージン（ミリ秒）です。秒読み対局や残り時間が少ない終盤での時間切れ負けを防ぐのに直接効きます。<span class="opt-note">目安: ローカル GUI なら <code>100</code>〜<code>300</code> ms、通信対局や重い環境なら <code>500</code>〜<code>1000</code> ms 程度。秒読み時間以上に大きくすると 1 手あたり数 ms しか考えられなくなるため注意してください。</span></td>
+          </tr>
+          <tr id="opt-ResignValue">
+            <td><code class="opt-name">ResignValue</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>99999</code></span><span class="opt-range">範囲: 0〜99999</span></div></td>
+            <td>自動投了する評価値のしきい値です。探索結果の評価値が <code>-ResignValue</code> 以下になると <code>bestmove resign</code> を返して投了します。詰みの内部評価値は <code>30000</code> 基準のため、既定値 <code>99999</code> では評価値による自動投了は実質無効になり、詰み局面など合法手がない場合や引き分け終局時のみ投了します。<span class="opt-note">劣勢になったら潔く投了させたい場合は <code>3000</code>〜<code>5000</code> 程度に設定します。<code>USI_AnalyseMode=true</code> のときはこの値にかかわらず自動投了しません。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section" id="rules" aria-labelledby="rules-title">
+  <div class="home-section-inner">
+    <h2 id="rules-title">対局ルール</h2>
+    <p class="section-lead">入玉宣言・持将棋・最大手数引き分けなど、対局規定に関わる設定です。GUI や対局サイトのルールに合わせて設定してください。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値・範囲</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-EnteringKingRule">
+            <td><code class="opt-name">EnteringKingRule</code></td>
+            <td><div class="opt-meta"><span class="opt-type">combo</span><span>既定: <code>CSARule24</code></span><span class="opt-range">6 種類から選択</span></div></td>
+            <td>入玉宣言勝ち（<code>bestmove win</code>）および双方入玉時の持将棋判定に使うルールを選びます。宣言勝ちには共通で「自玉が敵陣 3 段目以内」「敵陣内の自駒（玉除く）が 10 枚以上」「王手されていない」「相手玉に 1 手詰めがない」条件を満たす必要があります（大駒 5 点・小駒 1 点）。
+              <ul class="rule-sublist">
+                <li><code>NoEnteringKing</code>：入玉宣言勝ち・持将棋判定を行わない</li>
+                <li><code>CSARule24</code>（既定）：CSA 24 点法。宣言勝ちは 31 点以上、双方入玉の持将棋は 24 点基準</li>
+                <li><code>CSARule24H</code>：駒落ち対応の 24 点法（上手＝後手側に落ち駒分の点数を加算）</li>
+                <li><code>CSARule27</code>：CSA 27 点法。宣言勝ち・持将棋とも先手 28 点以上・後手 27 点以上</li>
+                <li><code>CSARule27H</code>：駒落ち対応の 27 点法（上手＝後手側に落ち駒分の点数を加算）</li>
+                <li><code>TryRule</code>：トライルール。相手玉の初期位置（先手は 5 一、後手は 5 九）に自玉が到達すれば勝ち（宣言勝ち判定は行わない）</li>
+              </ul>
+            </td>
+          </tr>
+          <tr id="opt-MaxMovesToDraw">
+            <td><code class="opt-name">MaxMovesToDraw</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>500</code></span><span class="opt-range">範囲: 0〜600000</span></div></td>
+            <td>引き分けとなる最大手数です。手数がこの値以上に達し、かつ手番側に王手がかかっていない局面を引き分け（手数上限）と判定します。<code>0</code> を指定すると手数による引き分け判定を無効にします。<span class="opt-note">目安: コンピュータ将棋大会やネット対局の 256 手・320 手ルールに合わせる場合は、その数値を設定します。USI 仕様には引き分けを返す <code>bestmove</code> がないため、終局判定になった局面では <code>bestmove resign</code> を返します。</span></td>
+          </tr>
+          <tr id="opt-GenerateAllLegalMoves">
+            <td><code class="opt-name">GenerateAllLegalMoves</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td>飛・角・歩の不成を含めた全合法手を生成するかを切り替える USI 互換オプションです。<span class="opt-note">現在の Shidare の実装では、この設定を <code>false</code> にしても手生成は常に全合法手（不成を含む）を生成します（置換表キーの区別のみ反映されます）。通常は既定の <code>true</code> のままで問題ありません。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section alt" id="tsume" aria-labelledby="tsume-title">
+  <div class="home-section-inner">
+    <h2 id="tsume-title">詰み探索</h2>
+    <p class="section-lead">詰将棋解答（<code>go mate</code> / 独自拡張 <code>go tsume</code>）の動作に関わる設定です。</p>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値</th><th scope="col">解説と GUI での設定目安</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-UseLearnedTsumeOrder">
+            <td><code class="opt-name">UseLearnedTsumeOrder</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td><code>go mate</code> の証明数探索（df-pn）で、あらかじめ学習済みの重みを使って王手の探索順序を決めるかどうかを指定します。<span class="opt-note">通常の詰み探索では既定の <code>false</code> のままで十分ですが、長手数の詰将棋で探索順を変えたい場合に <code>true</code> を試せます。</span></td>
+          </tr>
+          <tr id="opt-TsumeMode">
+            <td><code class="opt-name">TsumeMode</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>攻方の玉がない片玉局面を、Shidare 独自拡張コマンド <code>go tsume</code> 向けに受け入れるモードです。<span class="opt-note">ShogiGUI などの一般的な将棋 GUI が送る標準 USI コマンド <code>go mate</code> は、<code>TsumeMode=false</code> のままでも片玉の詰将棋局面をそのまま解けます。通常対局や一般的な GUI での詰将棋解答では <code>false</code> のままで構いません。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section" id="experimental" aria-labelledby="experimental-title">
+  <div class="home-section-inner">
+    <h2 id="experimental-title">探索・枝刈り（実験・検証向け）</h2>
+    <p class="section-lead">探索アルゴリズムの検証やアブレーション比較のためのスイッチ群です。</p>
+    <div class="callout">
+      <p><strong>通常の対局・検討では、このセクションの項目はすべて既定値のままでお使いください。</strong></p>
+      <p>既定 <code>true</code> の 3 項目は標準で有効な重要枝刈り（オフにすると大幅に弱くなります）、既定 <code>false</code> の 10 項目は特定条件や検証モデル向けのオプトイン実験機能です。多くの項目は変更すると置換表と探索履歴がリセットされます。</p>
+    </div>
+
+    <h3>標準の枝刈りスイッチ（既定 <code>true</code>）</h3>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値</th><th scope="col">解説</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-UseReverseFutility">
+            <td><code class="opt-name">UseReverseFutility</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td>Reverse Futility Pruning（静的評価が β を大きく上回る浅い非 PV ノードの枝刈り）と、浅い深さでの関連する futility 枝刈りを有効にします。<span class="opt-note">通常は必ず <code>true</code>。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseNullMove">
+            <td><code class="opt-name">UseNullMove</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td>Null Move Pruning（パスを仮定して浅く探索し、それでも十分有利なら枝刈りする手法）を有効にします。<span class="opt-note">通常は必ず <code>true</code>。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseQsearchPruning">
+            <td><code class="opt-name">UseQsearchPruning</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td>静止探索（Quiescence Search）での SEE・delta による枝刈りと王手延長の絞り込みを有効にします。<span class="opt-note">通常は必ず <code>true</code>。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>オプトインの実験・拡張機能（既定 <code>false</code>）</h3>
+    <div class="table-wrap">
+      <table class="option-ref-table">
+        <thead>
+          <tr><th scope="col">オプション名</th><th scope="col">型・既定値</th><th scope="col">解説と動作条件</th></tr>
+        </thead>
+        <tbody>
+          <tr id="opt-UseMoveHints">
+            <td><code class="opt-name">UseMoveHints</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>置換表にヒットしなかった局面でも、別途保持する手ヒント表から最善手候補を補完して手の並べ替えに使います。<span class="opt-note">有効にすると手ヒント表のメモリを追加確保します（既定 <code>false</code> では通常置換表の容量を優先）。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseEndgameMateProbe">
+            <td><code class="opt-name">UseEndgameMateProbe</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>通常探索前の 5 手詰確認のあと、終盤の有利局面（最大深さ 7 以上・王手されていない・静的評価 0 以上・終盤位相バケット 5 以上・単一 PV）に限り、残り予算で 7 手詰および小型 df-pn による最大 15 手詰まで追加確認します。<span class="opt-note">終盤の詰み逃しを減らす実験機能です（棋力制限・<code>searchmoves</code>・<code>USI_ShowRefutations</code> 時は動作しません）。</span></td>
+          </tr>
+          <tr id="opt-UsePrecisionCorrection">
+            <td><code class="opt-name">UsePrecisionCorrection</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>静的評価の補正表（歩・非歩・玉・連続手）に誤差のばらつき（MAD）による独立 SNR 信頼度重み付けを導入し、Reverse Futility Pruning の余裕幅も残差の大きさに応じて微調整します。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseReplicaTempering">
+            <td><code class="opt-name">UseReplicaTempering</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>複数スレッドの Lazy SMP 探索時（<code>Threads &gt;= 2</code>）、補助スレッドごとに異なる枝刈り強さ（温度帯）を割り当て、枝刈りを緩めたスレッドが見つけた有望な別手順（PV）を主スレッドへ共有します。<span class="opt-note">単一スレッド（<code>Threads=1</code>）では動作しません。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseEligibilityHistory">
+            <td><code class="opt-name">UseEligibilityHistory</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>探索中の大きな評価値改善や詰みを導いた 2 手前・4 手前の静かな布石手に対して、履歴スコア（長期履歴を含む）を遡及的に加点・減点します。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseFreeEnergyRoot">
+            <td><code class="opt-name">UseFreeEnergyRoot</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>反復深化の完了後（深さ 5 以上・単一 PV・非確定スコア）、最善手と 30 cp 以内の接戦になっている有力な対抗手について、自由エネルギー（評価値＋エントロピー補正）で最終着手を選び直します。</td>
+          </tr>
+          <tr id="opt-UseRgPruning">
+            <td><code class="opt-name">UseRgPruning</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>くりこみ群（RG）ベータ関数ヘッドの出力に応じて、安定局面では枝刈りを締め、浅深乖離が大きい局面では枝刈りを緩めます。<span class="opt-note">動作条件: RG ヘッドを備えた実験用 NNUE モデル（<code>SHIDNN01</code> v5/v6）を読み込んでいるときのみ有効です。標準モデルでは無効になります。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UsePercolationPruning">
+            <td><code class="opt-name">UsePercolationPruning</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>双玉周辺の囲いの断熱性・決壊臨界度（浸透圧）をビットボードで近似計算し、囲いが危険な局面では枝刈りを保護し、安全な駒組み局面では枝刈りを締めます（深さ 2〜8 の非 PV ノード）。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UseTempoPruning">
+            <td><code class="opt-name">UseTempoPruning</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>同じ局面を手番反転して再評価することで「手番の価値（テンポ価格）」を見積もり、仕掛けの急所では枝刈りを緩め、膠着局面では枝刈りを締めます（深さ 2〜8 の非 PV ノード）。<span class="opt-note">動作条件: 多層 NNUE（v3 以上）でのみ動作します。テンポ校正済みの学習モデル向けであり、未校正モデルでは棋力が落ちる場合があります。変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+          <tr id="opt-UsePhaseGainSchedule">
+            <td><code class="opt-name">UsePhaseGainSchedule</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
+            <td>深さ 11 以上の探索において、盤面の進行度（位相バケット）に応じて枝刈り強度を切り替えます（序中盤の穏やかな局面は締め、終盤の寄せ合いは緩める）。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="home-section alt" id="notes" aria-labelledby="notes-title">
+  <div class="home-section-inner">
+    <h2 id="notes-title">GUI 設定時の注意点</h2>
+    <p class="section-lead">将棋 GUI から設定・対局するときに戸惑いやすい仕様をまとめました。</p>
+    <ul class="limit-list">
+      <li><strong><code>Hash</code> と <code>USI_Hash</code> が両方表示される</strong>：どちらも同じ置換表の容量です。GUI によっては両方が設定欄に並びますが、同じ値にしておくと意図どおりの容量になります。</li>
+      <li><strong>配布 ZIP とソースビルドで <code>EvalFile</code> の既定値が違う</strong>：実行ファイル横の <code>eval/shidare.nnue</code> がある配布 ZIP では自動で NNUE が読み込まれます。リポジトリからビルドした直後は <code>eval/</code> がないため HCE（<code>&lt;empty&gt;</code>）が既定になります。</li>
+      <li><strong>定跡・評価ファイルの反映タイミング</strong>：<code>BookDir</code> と <code>BookFile</code> は変更後の <code>isready</code>（新規対局開始時など）に読み込まれます。<code>EvalFile</code> や <code>EvalWeights</code>、および多くの <code>Use*</code> 探索フラグは変更直後に探索を止めて置換表と履歴をリセットします。</li>
+      <li><strong><code>USI_AnalyseMode=true</code> が優先する設定</strong>：解析モード中は <code>USI_OwnBook</code>、<code>USI_LimitStrength</code>、<code>ResignValue</code> による自動投了、および <code>USI_Ponder</code> の予想手出力が自動的に停止します。</li>
+      <li><strong>詰み探索（<code>go mate</code>）のメモリ使用量</strong>：証明数探索（df-pn）の表は <code>Hash</code> / <code>USI_Hash</code> とは別にワーカーごとに確保され、1 スレッドあたり最大で約 110 MB を使用します。</li>
+      <li><strong>設定値が範囲外のとき</strong>：数値（<code>spin</code>）オプションに範囲外の値や読めない文字列が渡された場合は、範囲内に丸められるか既定値として扱われます。</li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section" id="quick-index" aria-labelledby="quick-index-title">
+  <div class="home-section-inner">
+    <h2 id="quick-index-title">オプション名から探す（GUI 表示順）</h2>
+    <p class="section-lead">Shidare が <code>usi</code> コマンドで GUI に返す全 39 項目の並び順です。GUI の設定画面と見比べながら該当の項目へ移動できます。</p>
+    <ul class="quick-index">
+      <li><a href="#opt-USI_Ponder">USI_Ponder</a></li>
+      <li><a href="#opt-MultiPV">MultiPV</a></li>
+      <li><a href="#opt-USI_ShowCurrLine">USI_ShowCurrLine</a></li>
+      <li><a href="#opt-USI_ShowRefutations">USI_ShowRefutations</a></li>
+      <li><a href="#opt-USI_LimitStrength">USI_LimitStrength</a></li>
+      <li><a href="#opt-UseMoveHints">UseMoveHints</a></li>
+      <li><a href="#opt-UseEndgameMateProbe">UseEndgameMateProbe</a></li>
+      <li><a href="#opt-UsePrecisionCorrection">UsePrecisionCorrection</a></li>
+      <li><a href="#opt-UseStateSpaceTime">UseStateSpaceTime</a></li>
+      <li><a href="#opt-UseReplicaTempering">UseReplicaTempering</a></li>
+      <li><a href="#opt-UseEligibilityHistory">UseEligibilityHistory</a></li>
+      <li><a href="#opt-UseFreeEnergyRoot">UseFreeEnergyRoot</a></li>
+      <li><a href="#opt-UseRgPruning">UseRgPruning</a></li>
+      <li><a href="#opt-UsePercolationPruning">UsePercolationPruning</a></li>
+      <li><a href="#opt-UseTempoPruning">UseTempoPruning</a></li>
+      <li><a href="#opt-UsePhaseGainSchedule">UsePhaseGainSchedule</a></li>
+      <li><a href="#opt-UseReverseFutility">UseReverseFutility</a></li>
+      <li><a href="#opt-UseNullMove">UseNullMove</a></li>
+      <li><a href="#opt-UseQsearchPruning">UseQsearchPruning</a></li>
+      <li><a href="#opt-USI_Strength">USI_Strength</a></li>
+      <li><a href="#opt-USI_AnalyseMode">USI_AnalyseMode</a></li>
+      <li><a href="#opt-EvalFile">EvalFile</a></li>
+      <li><a href="#opt-EvalWeights">EvalWeights</a></li>
+      <li><a href="#opt-Threads">Threads</a></li>
+      <li><a href="#opt-Hash">Hash</a></li>
+      <li><a href="#opt-USI_Hash">USI_Hash</a></li>
+      <li><a href="#opt-MinimumThinkingTime">MinimumThinkingTime</a></li>
+      <li><a href="#opt-NetworkDelay">NetworkDelay</a></li>
+      <li><a href="#opt-NetworkDelay2">NetworkDelay2</a></li>
+      <li><a href="#opt-SlowMover">SlowMover</a></li>
+      <li><a href="#opt-ResignValue">ResignValue</a></li>
+      <li><a href="#opt-MaxMovesToDraw">MaxMovesToDraw</a></li>
+      <li><a href="#opt-EnteringKingRule">EnteringKingRule</a></li>
+      <li><a href="#opt-GenerateAllLegalMoves">GenerateAllLegalMoves</a></li>
+      <li><a href="#opt-USI_OwnBook">USI_OwnBook</a></li>
+      <li><a href="#opt-BookDir">BookDir</a></li>
+      <li><a href="#opt-BookFile">BookFile</a></li>
+      <li><a href="#opt-UseLearnedTsumeOrder">UseLearnedTsumeOrder</a></li>
+      <li><a href="#opt-TsumeMode">TsumeMode</a></li>
+    </ul>
+    <p class="more-link"><a href="index.html">← Shidare トップページへ戻る</a></p>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="inner">
+    <a class="footer-brand" href="index.html"><img src="assets/shidare-icon-small.svg" alt="" width="28" height="28"><span>Shidare</span></a>
+    <p class="footer-note">ソースコード: <a href="https://github.com/hnakada123/Shidare">github.com/hnakada123/Shidare</a> ／ GPL-3.0</p>
+  </div>
+</footer>
+</body>
+</html>
