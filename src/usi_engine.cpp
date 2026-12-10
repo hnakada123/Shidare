@@ -282,8 +282,9 @@ std::vector<Option> UsiEngine::options() {
     table.push_back(spin_option("USI_Strength", SearchOptions::kDefaultStrength, SearchOptions::kMinStrength,
                                 SearchOptions::kMaxStrength, [this](int value) { strength_ = value; }));
     table.push_back(check_option("USI_AnalyseMode", false, [this](bool value) { analyse_mode_ = value; }));
+    const std::string bundled_eval_default = default_bundled_eval_option_value();
     table.push_back(string_option(
-        "EvalFile", default_bundled_eval_path().empty() ? "<empty>" : "eval/shidare.nnue",
+        "EvalFile", bundled_eval_default.empty() ? "<empty>" : bundled_eval_default,
         [this](const std::string& value) {
             stop_search();
             eval_file_configured_ = true;

@@ -12,7 +12,7 @@
 namespace shogi::tsume_proof {
 
 inline constexpr std::uint32_t kInfinite = 1000000000U;  // 証明数・反証数の無限大
-inline constexpr int kMaxDepth = 256;
+inline constexpr int kMaxDepth = 320;
 inline constexpr int kUnlimited = 1 << 20;  // 手数を限らないときの残りの手数
 inline constexpr int kNoDepth = 1 << 30;
 inline constexpr int kMaxDependencies = 4;
@@ -28,35 +28,51 @@ inline constexpr std::size_t kMaxEstimateBuckets = std::size_t{1} << 18;  // 約
 inline constexpr std::size_t kInitialPathDisproofSlots = std::size_t{1} << 12;
 inline constexpr std::size_t kMaxPathDisproofSlots = std::size_t{1} << 19;
 
+// 証明数・反証数の飽和演算（infinite 以上を infinite へ丸める）
+inline constexpr std::uint32_t saturated(std::uint64_t value,
+                                         std::uint32_t infinite = kInfinite) noexcept {
+    return value >= infinite ? infinite : static_cast<std::uint32_t>(value);
+}
+
 // 証明数（詰みを示すのに要る局面の数の見積もり。0 は詰み）と反証数（不詰を示すのに要る数。0 は不詰）
 struct Numbers {
     std::uint32_t pn = 1;
     std::uint32_t dn = 1;
 };
 
-// 攻方の持駒（歩・香・桂・銀・金・角・飛の枚数）。詰みの証明に要る持駒（証明駒）にも使う
+// 攻方の持駒（歩・香・桂・銀・金・角・飛の枚数）。詰みの証明に要る持駒（証明駒）・反証駒・免疫フィルタで共有する
 struct Hand {
     static constexpr int kKinds = 7;
     std::uint64_t counts = 0;  // 駒の種類ごとに 1 バイト（歩が下位）
 
-    int count(int kind) const { return static_cast<int>((counts >> (8 * kind)) & 0x7F); }
-    void set(int kind, int value) {
-        counts = (counts & ~(std::uint64_t{0xFF} << (8 * kind))) |
-                 (static_cast<std::uint64_t>(value) << (8 * kind));
+    constexpr int count(int kind) const noexcept {
+        return static_cast<int>((counts >> (8 * kind)) & 0x7F);
     }
-    void add(int kind) { counts += std::uint64_t{1} << (8 * kind); }
+    constexpr void set(int kind, int value) noexcept {
+        counts = (counts & ~(std::uint64_t{0xFF} << (8 * kind))) |
+                 (static_cast<std::uint64_t>(value & 0x7F) << (8 * kind));
+    }
+    constexpr void add(int kind) noexcept { counts += std::uint64_t{1} << (8 * kind); }
     // 1 枚減らす（持っていなければそのまま）
-    void remove(int kind) {
+    constexpr void remove(int kind) noexcept {
         if (count(kind) > 0) counts -= std::uint64_t{1} << (8 * kind);
     }
-    // どの種類も other 以上持っている
-    bool covers(Hand other) const {
+    // どの種類も other 以上持っている（SWAR 3 命令判定）
+    constexpr bool covers(Hand other) const noexcept {
         // 種類ごとに最上位ビットを立ててから引くと、足りない種類のビットだけが落ちる（隣の種類から借りない）
         constexpr std::uint64_t guard = 0x0080808080808080ULL;
         return (((counts | guard) - other.counts) & guard) == guard;
     }
     // 種類ごとに、other の枚数に足りなければ増やす
-    void raise(Hand other);
+    constexpr void raise(Hand other) noexcept {
+        for (int kind = 0; kind < kKinds; ++kind) {
+            const int other_count = other.count(kind);
+            if (other_count > count(kind)) set(kind, other_count);
+        }
+    }
+
+    constexpr bool operator==(const Hand& other) const noexcept { return counts == other.counts; }
+    constexpr bool operator!=(const Hand& other) const noexcept { return counts != other.counts; }
 };
 
 // 詰みの結論を引くための局面の見方: 盤（と手番）の鍵と、攻方の持駒
@@ -118,14 +134,14 @@ struct PathDisproof {
     int valid_up_to = kUnlimited;  // 残りの手数がこれ以下なら成り立つ
 };
 
-// 開番地法の表（Verdict と詰みの結論の先頭の番号に使う）。鍵 0 は空きを表すので、呼び出し側は 0 を渡さない。
+// 開番地法の表（Verdict と詰み/不詰の結論の先頭の番号に使う）。鍵 0 は空きを表すので、呼び出し側は 0 を渡さない。
 // 無い鍵をすぐ弾けるように、鍵ごとの印（1 番地あたり 8 ビット）を別に持つ。
 template <typename Value>
 class HashTable {
 public:
-    void reset(std::size_t slots) {
-        slots_.assign(slots, Slot{});
-        marks_.assign(slots * kMarkBitsPerSlot / 64, 0);
+    void reset(std::size_t slot_count) {
+        slots_.assign(slot_count, Slot{});
+        marks_.assign(slot_count * kMarkBitsPerSlot / 64, 0);
         used_ = 0;
     }
     void clear() { reset(slots_.size()); }
@@ -148,6 +164,7 @@ public:
     }
 
     const Value* find(std::uint64_t key) const {
+        if (slots_.empty()) return nullptr;
         const std::size_t bit = mark_of(key);
         if (((marks_[bit >> 6] >> (bit & 63)) & 1) == 0) return nullptr;
         const std::size_t mask = slots_.size() - 1;
@@ -159,6 +176,7 @@ public:
 
     // 鍵の番地を返す（無ければ作る）。max_slots まで広げても空きが無ければ nullptr
     Value* obtain(std::uint64_t key, std::size_t max_slots) {
+        if (slots_.empty()) return nullptr;
         if (const Value* found = find(key)) return const_cast<Value*>(found);
         if ((used_ + 1) * 10 > slots_.size() * 7) {
             if (slots_.size() >= max_slots) return nullptr;
@@ -213,9 +231,24 @@ public:
         slots_[i] = {key, depth};
     }
     void pop(std::uint64_t key) {
-        std::size_t i = static_cast<std::size_t>(key) & kMask;
-        while (slots_[i].key != key) i = (i + 1) & kMask;
-        slots_[i] = Slot{};
+        std::size_t hole = static_cast<std::size_t>(key) & kMask;
+        while (slots_[hole].key != key) {
+            if (slots_[hole].key == 0) return;
+            hole = (hole + 1) & kMask;
+        }
+        // Backward-shift deletion: 後続プローブ連鎖の距離不変条件を保ち、ハッシュ衝突時の探索漏れを防ぐ
+        std::size_t cur = (hole + 1) & kMask;
+        while (slots_[cur].key != 0) {
+            const std::size_t ideal = static_cast<std::size_t>(slots_[cur].key) & kMask;
+            const std::size_t dist_to_hole = (hole - ideal) & kMask;
+            const std::size_t dist_to_cur = (cur - ideal) & kMask;
+            if (dist_to_hole < dist_to_cur) {
+                slots_[hole] = slots_[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & kMask;
+        }
+        slots_[hole] = Slot{};
     }
     const int* find(std::uint64_t key) const {
         for (std::size_t i = static_cast<std::size_t>(key) & kMask;; i = (i + 1) & kMask) {
@@ -331,11 +364,13 @@ public:
 
 private:
     static std::uint64_t estimate_key(std::uint64_t key, int depth);
+    void prune_proofs();
     void prune_refutations();
 
     HashTable<Verdict> verdicts_;
     HashTable<std::uint32_t> proof_heads_;
     std::vector<Proof> proofs_;
+    std::vector<std::uint64_t> proof_boards_;
     HashTable<std::uint32_t> refutation_heads_;
     std::vector<Refutation> refutations_;
     std::vector<RefutationMeta> refutation_meta_;

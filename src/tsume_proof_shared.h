@@ -1,6 +1,6 @@
 #pragma once
 
-// 並列 df-pn 用の非同期結論共有ハブ（獲得免疫）と浅層混雑課金テーブル（空間ピグー税）。
+// 並列 df-pn 用の非同期結論共有ハブ（獲得免疫）・浅層混雑課金テーブル（空間ピグー税）・中断フラグ群。
 
 #include "tsume_proof_table.h"
 
@@ -13,6 +13,18 @@
 #include <vector>
 
 namespace shogi::tsume_proof {
+
+// 最大 3 本の中断フラグをポーリングなしで一括監視する軽量グループ
+struct StopGroup {
+    std::array<const std::atomic_bool*, 3> flags{{nullptr, nullptr, nullptr}};
+
+    bool is_stopped() const noexcept {
+        for (const std::atomic_bool* flag : flags) {
+            if (flag != nullptr && flag->load(std::memory_order_relaxed)) return true;
+        }
+        return false;
+    }
+};
 
 // 並列 df-pn ワーカー間で経路非依存の確定結論（Proof / Refutation）を低頻度バッチ同期する共有ハブ。
 // 数学的健全性:

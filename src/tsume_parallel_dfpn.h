@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -22,6 +23,9 @@ namespace shogi {
 //  1) 空間ピグー混雑課金（CongestionTable）: 浅層で他ワーカー探索中の枝へ課税し自動で別枝へ散開
 //  2) 獲得免疫結論共有（SharedLemmaHub）: 経路非依存の確定 Proof / Refutation を低頻度バッチ同期
 //  3) ポートフォリオ多様化＋暫定最短手数共有（shared_best_plies）: Worker 0 は標準設定で下限性能を保証
+//
+// 全ワーカーは StopGroup で local_stop_ / job_stop_ / job_also_stop_ をポーリングなしで直接監視する。
+// プール使用中の同時呼び出しは、再利用可能な単一ソルバスロット（最大 2 基）へ即座にフォールバックする。
 class TsumeParallelDfpnSearch {
 public:
     using Result = TsumeDfpnSearch::Result;
@@ -54,7 +58,7 @@ public:
     std::size_t last_shared_proofs() const { return hub_.shared_proof_count(); }
     std::size_t last_shared_refs() const { return hub_.shared_ref_count(); }
 
-    // 進行中の探索へ中断を要求する
+    // 進行中の探索へ永続的な中断を要求する（終了時クリーンアップ用）
     void request_abort();
 
     // position から attacker が max_plies 手以内に詰ませられるかを並列 df-pn で調べる
@@ -71,9 +75,9 @@ private:
     Result run_search(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                       const std::atomic_bool& stop, const std::atomic_bool* also_stop,
                       bool want_line, bool use_learned_order);
-    Result run_single_fallback(const Position& position, Color attacker, int max_plies, int time_limit_ms,
-                               const std::atomic_bool& stop, const std::atomic_bool* also_stop,
-                               bool want_line, bool use_learned_order) const;
+    Result run_pooled_single(const Position& position, Color attacker, int max_plies, int time_limit_ms,
+                             const std::atomic_bool& stop, const std::atomic_bool* also_stop,
+                             bool want_line, bool use_learned_order);
     Result collect_result(bool want_line, bool externally_stopped) const;
     void configure_workers();
     void worker_loop(int worker_index);
@@ -81,7 +85,7 @@ private:
 
     int thread_count_ = 1;
     ParallelOptions options_;
-    std::timed_mutex busy_mutex_;
+    std::mutex busy_mutex_;
 
     tsume_proof::SharedLemmaHub hub_;
     tsume_proof::CongestionTable congestion_;
@@ -94,6 +98,10 @@ private:
     std::vector<Result> results_;
     std::vector<std::thread> threads_;
 
+    // プール使用中の同時呼び出し・単スレッド時の再利用ソルバスロット（ProofTable バッファを再利用）
+    std::mutex fallback_mutex_;
+    std::vector<std::unique_ptr<TsumeDfpnSearch>> fallback_idle_;
+
     // 現在のジョブ引数（busy_mutex_ 保持中のみ更新）
     Position job_pos_;
     Color job_attacker_ = Color::Black;
@@ -102,6 +110,7 @@ private:
     bool job_want_line_ = false;
     bool job_use_learned_order_ = false;
     const std::atomic_bool* job_stop_ = nullptr;
+    const std::atomic_bool* job_also_stop_ = nullptr;
 
     std::mutex sync_mutex_;
     std::condition_variable cv_start_;

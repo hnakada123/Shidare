@@ -855,4 +855,194 @@ TEST_CASE(dfpn_parallel_cancel_and_contention) {
     CHECK(res_b.status == Status::Mate && res_b.exact && res_b.plies == 33);
 }
 
+// 最大手数 320・PathTable の backward-shift 削除・ProofTable の満杯退避（prune_proofs）
+TEST_CASE(dfpn_max_plies_path_table_and_proof_pruning) {
+    CHECK_EQ(TsumeDfpnSearch::kMaxPlies, 320);
+
+    // 1) PathTable: 衝突チェイン先頭とラップアラウンド位置からの削除で後続キーが失われない
+    tsume_proof::PathTable path;
+    path.clear();
+    const std::uint64_t k1 = 1023ULL;          // slot 1023
+    const std::uint64_t k2 = 1023ULL + 1024;   // slot 1023 -> 0
+    const std::uint64_t k3 = 1023ULL + 2048;   // slot 1023 -> 1
+    const std::uint64_t k4 = 1024ULL;          // slot 0 -> 2
+    path.push(k1, 1);
+    path.push(k2, 2);
+    path.push(k3, 3);
+    path.push(k4, 4);
+    path.pop(k1);
+    CHECK(path.find(k1) == nullptr);
+    CHECK(path.find(k2) != nullptr && *path.find(k2) == 2);
+    CHECK(path.find(k3) != nullptr && *path.find(k3) == 3);
+    CHECK(path.find(k4) != nullptr && *path.find(k4) == 4);
+    path.pop(k2);
+    CHECK(path.find(k2) == nullptr);
+    CHECK(path.find(k3) != nullptr && *path.find(k3) == 3);
+    CHECK(path.find(k4) != nullptr && *path.find(k4) == 4);
+
+    // 2) ProofTable: verdict_slots を小さくしても不詰優越表の満杯退避（prune_refutations）で破損しない
+    tsume_proof::ProofTable table(64);
+    table.begin_search();
+    tsume_proof::Hand h;
+    h.set(0, 1);
+    for (std::uint64_t i = 1; i <= 200; ++i) {
+        const tsume_proof::Site site{i * 0x9E3779B97F4A7C15ULL, h};
+        CHECK(table.store_refutation(site, h, false, tsume_proof::kUnlimited, i));
+    }
+    CHECK(table.discarded_verdicts() > 0);
+    // 退避後に新しく登録した反証・証明が正しく引けること
+    const tsume_proof::Site probe_site{0xABCDEF0123456789ULL, h};
+    CHECK(table.store_refutation(probe_site, h, true, 11, 500));
+    const tsume_proof::Refutation* ref = table.find_refutation(probe_site, 9);
+    CHECK(ref != nullptr && ref->valid_up_to == 11);
+    CHECK(table.store_proof(probe_site, h, 9));
+    const tsume_proof::Proof* found = table.find_proof(probe_site, 9);
+    CHECK(found != nullptr && found->length == 9);
+}
+
+// TsumeThreadBudget の取得・上限・返却と共有プール取得
+TEST_CASE(tsume_thread_budget_and_shared_pool) {
+    const int max_extra = TsumeThreadBudget::max_extra_threads();
+    CHECK(max_extra >= 0);
+
+    {
+        auto g1 = TsumeThreadBudget::acquire(4);
+        CHECK_EQ(g1.total_threads(), 1 + max_extra);
+        // 予算を使い切った後の同時取得は呼び出し元 1 本のみ
+        auto g2 = TsumeThreadBudget::acquire(4);
+        CHECK_EQ(g2.total_threads(), 1);
+        g1.release();
+        auto g3 = TsumeThreadBudget::acquire(4);
+        CHECK_EQ(g3.total_threads(), 1 + max_extra);
+    }
+    // スコープ終了で全額返却される
+    TsumeThreadBudget restored(4);
+    CHECK_EQ(restored.threads(), 1 + max_extra);
+
+    const auto pool = shared_tsume_dfpn_pool();
+    CHECK(pool != nullptr);
+    CHECK_EQ(pool.get(), shared_tsume_dfpn_pool().get());
+}
+
+// solve_tsume の TsumeDetailLevel（LengthOnly / FirstMove / FullLine）と自動スレッド予算
+TEST_CASE(tsume_solver_detail_levels) {
+    std::atomic_bool stop{false};
+    const auto pool = shared_tsume_dfpn_pool();
+
+    // 5 手詰: LengthOnly / FirstMove / FullLine のいずれも最短手数 5 を返す
+    const Position short_pos = load(kShortProblems[0].sfen);
+    const TsumeSolution s_len =
+        solve_tsume(short_pos, kAmpleMs, stop, 0, kAmpleMs, false, pool.get(), TsumeDetailLevel::LengthOnly);
+    CHECK_EQ(s_len.status, TsumeSolution::Status::Mate);
+    CHECK_EQ(s_len.plies, 5);
+    CHECK(s_len.line.empty());
+
+    const TsumeSolution s_first =
+        solve_tsume(short_pos, kAmpleMs, stop, 0, kAmpleMs, false, pool.get(), TsumeDetailLevel::FirstMove);
+    CHECK_EQ(s_first.status, TsumeSolution::Status::Mate);
+    CHECK_EQ(s_first.plies, 5);
+    CHECK_EQ(usi(short_pos, s_first.best_move), std::string("3c5c+"));
+    CHECK(s_first.line.empty());
+
+    const TsumeSolution s_full =
+        solve_tsume(short_pos, kAmpleMs, stop, 0, kAmpleMs, false, pool.get(), TsumeDetailLevel::FullLine);
+    CHECK_EQ(s_full.status, TsumeSolution::Status::Mate);
+    CHECK_EQ(s_full.plies, 5);
+    CHECK_EQ(usi(short_pos, s_full.best_move), std::string("3c5c+"));
+    CHECK_EQ(s_full.line.size(), std::size_t{5});
+    CHECK(valid_mate_line(short_pos, Color::Black, s_full.line));
+
+    // 31 手詰（df-pn 担当）: LengthOnly / FirstMove / FullLine のすべてで正確
+    const Position pos31 = load(kMate31.sfen);
+    const TsumeSolution l_len =
+        solve_tsume(pos31, kAmpleMs, stop, 0, kTsumeSolverGraceMs, false, pool.get(), TsumeDetailLevel::LengthOnly);
+    CHECK_EQ(l_len.status, TsumeSolution::Status::Mate);
+    CHECK_EQ(l_len.plies, 31);
+    CHECK(l_len.line.empty());
+
+    const TsumeSolution l_first =
+        solve_tsume(pos31, kAmpleMs, stop, 0, kTsumeSolverGraceMs, false, pool.get(), TsumeDetailLevel::FirstMove);
+    CHECK_EQ(l_first.status, TsumeSolution::Status::Mate);
+    CHECK_EQ(l_first.plies, 31);
+    CHECK_EQ(usi(pos31, l_first.best_move), std::string("2f3e"));
+    CHECK(l_first.line.empty());
+
+    const TsumeSolution l_full =
+        solve_tsume(pos31, kAmpleMs, stop, 0, kTsumeSolverGraceMs, false, pool.get(), TsumeDetailLevel::FullLine);
+    CHECK_EQ(l_full.status, TsumeSolution::Status::Mate);
+    CHECK_EQ(l_full.plies, 31);
+    CHECK_EQ(usi(pos31, l_full.best_move), std::string("2f3e"));
+    CHECK_EQ(l_full.line.size(), std::size_t{31});
+    CHECK(valid_mate_line(pos31, Color::Black, l_full.line));
+}
+
+// solve_tsume_defense: 短い問題・31 手詰・63 手超の上限・手数超過・中断・時間切れ
+TEST_CASE(tsume_solver_defense_search) {
+    std::atomic_bool stop{false};
+    const auto pool = shared_tsume_dfpn_pool();
+
+    // 1) 5 手詰の正解初手後（残 4 手）: Mate 4 手 + 最長抵抗応手
+    const Position after_short = load(kShortProblems[0].sfen, "3c5c+");
+    TsumeResult res = solve_tsume_defense(after_short, Color::Black, 4, kAmpleMs, stop, 0,
+                                          kTsumeSolverGraceMs, false, pool.get());
+    CHECK_EQ(res.status, TsumeStatus::Mate);
+    CHECK_EQ(res.plies, 4);
+    CHECK_EQ(usi(after_short, res.move), std::string("4d4e"));
+
+    // 2) 31 手詰の正解初手後（残 30 手）と誤った初手後（不詰）と短い上限（手数超過）
+    const Position after31_ok = load(kMate31.sfen, "2f3e");
+    res = solve_tsume_defense(after31_ok, Color::Black, 30, kAmpleMs, stop, 0,
+                              kTsumeSolverGraceMs, false, pool.get());
+    CHECK_EQ(res.status, TsumeStatus::Mate);
+    CHECK_EQ(res.plies, 30);
+    CHECK_EQ(usi(after31_ok, res.move), std::string("3d2c"));
+
+    res = solve_tsume_defense(after31_ok, Color::Black, 28, kAmpleMs, stop, 0,
+                              kTsumeSolverGraceMs, false, pool.get());
+    CHECK_EQ(res.status, TsumeStatus::Limit);
+    CHECK(res.move.is_valid());
+
+    // 誤った初手後: 詰まないことと逃れる応手
+    const Position root31 = load(kMate31.sfen);
+    Move wrong_first{};
+    for (const Move& mv : root31.generate_checking_moves()) {
+        if (root31.move_to_usi(mv) != "2f3e") {
+            wrong_first = mv;
+            break;
+        }
+    }
+    CHECK(wrong_first.is_valid());
+    Position after31_wrong = root31;
+    after31_wrong.do_move(wrong_first);
+    res = solve_tsume_defense(after31_wrong, Color::Black, 30, kAmpleMs, stop, 0,
+                              kTsumeSolverGraceMs, false, pool.get());
+    CHECK_EQ(res.status, TsumeStatus::NoMate);
+    Position after_escape = after31_wrong;
+    CHECK(res.move.is_valid() && after_escape.apply_usi_move(after31_wrong.move_to_usi(res.move)));
+
+    // 3) remaining_plies > TsumeSearch::kMaxPlies (63): 反復深化の Limit を無視し df-pn の NoMate を採用
+    const Position perp = load(kPerpetualCheck, "5i5b");
+    res = solve_tsume_defense(perp, Color::Black, 70, kAmpleMs, stop, 0,
+                              kTsumeSolverGraceMs, false, pool.get());
+    CHECK_EQ(res.status, TsumeStatus::NoMate);
+    CHECK(res.move.is_valid());
+
+    // 4) 中断と時間切れ
+    std::atomic_bool already_stopped{true};
+    res = solve_tsume_defense(after31_ok, Color::Black, 30, kAmpleMs, already_stopped, 0,
+                              kTsumeSolverGraceMs, false, pool.get());
+    CHECK_EQ(res.status, TsumeStatus::Cancelled);
+
+    const Position hard = load(kMate31Hard);
+    const auto hard_checks = hard.generate_checking_moves();
+    CHECK(!hard_checks.empty());
+    Position hard_after = hard;
+    hard_after.do_move(hard_checks.front());
+    // 1ms 制限でもクラッシュ・デッドロックせず、合法な終了状態（通常は Timeout）を返す
+    res = solve_tsume_defense(hard_after, Color::Black, 30, 1, stop, 0,
+                              kTsumeSolverGraceMs, false, pool.get());
+    CHECK(res.status == TsumeStatus::Timeout || res.status == TsumeStatus::Mate ||
+          res.status == TsumeStatus::NoMate || res.status == TsumeStatus::Limit);
+}
+
 }  // namespace

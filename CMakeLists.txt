@@ -128,6 +128,19 @@ if(SHIDARE_BOOK_SOURCE AND EXISTS "${SHIDARE_BOOK_SOURCE}")
         DEPENDS shidare "${SHIDARE_BOOK_SOURCE}"
         VERBATIM)
 endif()
+
+# 任意の NNUE 評価ファイル（未配置・空文字列なら HCE 既定のままビルドする）
+set(SHIDARE_EVAL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/eval/shidare.nnue" CACHE FILEPATH
+    "実行ファイル横の eval/shidare.nnue へコピーする NNUE モデル。空文字列または未配置ならコピーしない")
+if(SHIDARE_EVAL_SOURCE AND EXISTS "${SHIDARE_EVAL_SOURCE}")
+    add_custom_target(shidare_eval ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:shidare>/eval"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${SHIDARE_EVAL_SOURCE}"
+            "$<TARGET_FILE_DIR:shidare>/eval/shidare.nnue"
+        DEPENDS shidare "${SHIDARE_EVAL_SOURCE}"
+        VERBATIM)
+endif()
 if(SHIDARE_BUILD_TESTS)
     enable_testing()
     add_executable(shidare_tests

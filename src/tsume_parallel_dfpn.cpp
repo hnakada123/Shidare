@@ -4,13 +4,13 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include <utility>
 
 namespace shogi {
 
 namespace {
 
-constexpr int kBusyWaitMs = 15;
+constexpr std::size_t kMaxFallbackCache = 2;
 
 bool is_decisive(const TsumeDfpnSearch::Result& res, bool want_line) {
     using Status = TsumeDfpnSearch::Status;
@@ -128,25 +128,47 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::solve_line(
                       use_learned_order);
 }
 
-TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_single_fallback(
+TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_pooled_single(
     const Position& position, Color attacker, int max_plies, int time_limit_ms,
     const std::atomic_bool& stop, const std::atomic_bool* also_stop, bool want_line,
-    bool use_learned_order) const {
-    TsumeDfpnSearch single;
-    single.set_use_learned_order(use_learned_order);
-    return want_line ? single.solve_line(position, attacker, max_plies, time_limit_ms, stop, also_stop)
-                     : single.solve(position, attacker, max_plies, time_limit_ms, stop, also_stop);
+    bool use_learned_order) {
+    std::unique_ptr<TsumeDfpnSearch> solver;
+    {
+        std::lock_guard<std::mutex> lock(fallback_mutex_);
+        if (!fallback_idle_.empty()) {
+            solver = std::move(fallback_idle_.back());
+            fallback_idle_.pop_back();
+        }
+    }
+    if (!solver) solver = std::make_unique<TsumeDfpnSearch>();
+    solver->set_use_learned_order(use_learned_order);
+
+    const tsume_proof::StopGroup stops{{{&aborted_permanently_, &stop, also_stop}}};
+    const Result result =
+        solver->solve_with_stops(position, attacker, max_plies, time_limit_ms, stops, want_line);
+
+    {
+        std::lock_guard<std::mutex> lock(fallback_mutex_);
+        if (fallback_idle_.size() < kMaxFallbackCache) {
+            fallback_idle_.push_back(std::move(solver));
+        }
+    }
+    return result;
 }
 
 TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
     const Position& position, Color attacker, int max_plies, int time_limit_ms,
     const std::atomic_bool& stop, const std::atomic_bool* also_stop, bool want_line,
     bool use_learned_order) {
-    std::unique_lock<std::timed_mutex> busy_lock(busy_mutex_, std::chrono::milliseconds(kBusyWaitMs));
+    if (thread_count_ <= 1) {
+        return run_pooled_single(position, attacker, max_plies, time_limit_ms, stop, also_stop,
+                                 want_line, use_learned_order);
+    }
+    std::unique_lock<std::mutex> busy_lock(busy_mutex_, std::try_to_lock);
     if (!busy_lock.owns_lock()) {
-        // 別の重い探索がこのプールを使用中なら、競合待機やコア過負荷を避けて単スレッドへフォールバックする
-        return run_single_fallback(position, attacker, max_plies, time_limit_ms, stop, also_stop,
-                                   want_line, use_learned_order);
+        // 別の重い探索が常駐並列プールを使用中なら、再利用単一ソルバスロットで即座に処理する
+        return run_pooled_single(position, attacker, max_plies, time_limit_ms, stop, also_stop,
+                                 want_line, use_learned_order);
     }
     if (aborted_permanently_.load(std::memory_order_acquire) ||
         stop.load(std::memory_order_relaxed) ||
@@ -155,16 +177,17 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
         cancelled.status = Status::Cancelled;
         return cancelled;
     }
-    if (thread_count_ <= 1) {
-        solvers_[0].set_use_learned_order(use_learned_order);
-        return want_line ? solvers_[0].solve_line(position, attacker, max_plies, time_limit_ms, stop, also_stop)
-                         : solvers_[0].solve(position, attacker, max_plies, time_limit_ms, stop, also_stop);
-    }
 
     hub_.clear();
     congestion_.clear();
     shared_best_plies_.store(tsume_proof::kUnlimited, std::memory_order_relaxed);
-    local_stop_.store(false, std::memory_order_relaxed);
+    local_stop_.store(false, std::memory_order_release);
+    if (aborted_permanently_.load(std::memory_order_acquire)) {
+        local_stop_.store(true, std::memory_order_release);
+        Result cancelled;
+        cancelled.status = Status::Cancelled;
+        return cancelled;
+    }
     winner_.store(-1, std::memory_order_relaxed);
     job_pos_ = position;
     job_attacker_ = attacker;
@@ -173,6 +196,7 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
     job_want_line_ = want_line;
     job_use_learned_order_ = use_learned_order;
     job_stop_ = &stop;
+    job_also_stop_ = also_stop;
 
     {
         std::lock_guard<std::mutex> lock(sync_mutex_);
@@ -183,20 +207,11 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
 
     {
         std::unique_lock<std::mutex> lock(sync_mutex_);
-        if (also_stop == nullptr) {
-            cv_done_.wait(lock, [this]() { return active_workers_ == 0; });
-        } else {
-            while (active_workers_ > 0) {
-                if (also_stop->load(std::memory_order_relaxed)) {
-                    local_stop_.store(true, std::memory_order_release);
-                }
-                cv_done_.wait_for(lock, std::chrono::milliseconds(2),
-                                  [this]() { return active_workers_ == 0; });
-            }
-        }
+        cv_done_.wait(lock, [this]() { return active_workers_ == 0; });
     }
 
     const bool externally_stopped =
+        aborted_permanently_.load(std::memory_order_acquire) ||
         stop.load(std::memory_order_relaxed) ||
         (also_stop != nullptr && also_stop->load(std::memory_order_relaxed));
     return collect_result(want_line, externally_stopped);
@@ -248,11 +263,9 @@ void TsumeParallelDfpnSearch::worker_loop(int worker_index) {
         Result res;
         try {
             solvers_[idx].set_use_learned_order(job_use_learned_order_);
-            res = job_want_line_
-                      ? solvers_[idx].solve_line(job_pos_, job_attacker_, job_max_plies_,
-                                                 job_time_limit_ms_, local_stop_, job_stop_)
-                      : solvers_[idx].solve(job_pos_, job_attacker_, job_max_plies_,
-                                            job_time_limit_ms_, local_stop_, job_stop_);
+            const tsume_proof::StopGroup stops{{{&local_stop_, job_stop_, job_also_stop_}}};
+            res = solvers_[idx].solve_with_stops(job_pos_, job_attacker_, job_max_plies_,
+                                                 job_time_limit_ms_, stops, job_want_line_);
         } catch (...) {
             res = Result{};
         }

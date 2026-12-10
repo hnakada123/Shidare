@@ -12,7 +12,11 @@ namespace shogi {
 // 呼び出し側は作業ディレクトリ基準の解決に戻る。
 std::filesystem::path executable_directory();
 
-// 実行ファイル横の eval/shidare.nnue。なければ空のパス。
+// 実行ファイル横（または macOS バンドル内 Resources/Shidare）の eval/shidare.nnue の相対オプション値。
+// なければ空文字列。
+std::string default_bundled_eval_option_value();
+
+// 実行ファイル横（または macOS バンドル内 Resources/Shidare）の eval/shidare.nnue。なければ空のパス。
 std::filesystem::path default_bundled_eval_path();
 
 // EvalFile の値を解決する。絶対パスか作業ディレクトリにあればそのまま、

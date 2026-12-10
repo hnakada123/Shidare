@@ -1,33 +1,94 @@
 #pragma once
 
-// 詰将棋の解答: 反復深化の探索（TsumeSearch）と証明数探索（TsumeDfpnSearch）を同時に動かし、
-// 先に出た結論（詰みまでの手順か、不詰）を返す。USI の go mate が使う。
+// 詰将棋の解答・玉方応手判定: 反復深化の探索（TsumeSearch）と証明数探索（TsumeDfpnSearch /
+// TsumeParallelDfpnSearch）を同時に動かし、先に出た結論を返す。
+// USI の go mate および GUI（ShogiBoardQ など）の組み込み詰将棋探索が共有する。
 
 #include "position.h"
+#include "tsume.h"
 
 #include <atomic>
+#include <memory>
 #include <vector>
 
 namespace shogi {
 
 class TsumeParallelDfpnSearch;
 
+// 攻方手番の詰将棋解答（solve_tsume）で求める結果の詳しさ
+enum class TsumeDetailLevel {
+    LengthOnly,  // 最短手数のみ（手順の復元と反復深化への猶予待ちを省略）
+    FirstMove,   // 最短手数と初手のみ（手順全体の復元を省略）
+    FullLine,    // 最短手数と詰みまでの全手順
+};
+
 struct TsumeSolution {
     enum class Status {
-        Mate,       // 詰む。line が詰みまでの手順
+        Mate,       // 詰む。plies が最短手数、best_move が初手、FullLine 時は line が詰みまでの手順
         NoMate,     // 何手かけても詰まない
         Unknown,    // 時間内に、または探索の上限までに分からなかった
         Cancelled,  // 止められた
     };
 
     Status status = Status::Unknown;
-    // Mate: 詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）
+    // Mate: 最短の詰み手数
+    int plies = 0;
+    // Mate: 攻方の初手（plies == 0 や無効時は !is_valid()）
+    Move best_move{};
+    // Mate（FullLine 時）: 詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）
     std::vector<Move> line;
     // Mate・NoMate: 証明数探索の結論（false なら反復深化の探索の結論）
     bool by_proof_number = false;
     // Unknown: 時間を残して、どちらの探索も上限（反復深化の探索は TsumeSearch::kMaxPlies 手、
     // 証明数探索は表の大きさと TsumeDfpnSearch::kMaxPlies 手）で打ち切った。続けても結論は出ない
     bool exhausted = false;
+};
+
+// プロセス全体で共有する詰将棋探索の追加スレッド予算（RAII 取得・自動返却）。
+// 反復深化探索と並列 df-pn 探索が同じ予算カウンタを共有し、同時探索時の CPU 過負荷を防ぐ。
+class TsumeThreadBudget {
+public:
+    class Grant {
+    public:
+        Grant() = default;
+        explicit Grant(int extra) noexcept : extra_(extra) {}
+        ~Grant() { release(); }
+
+        Grant(const Grant&) = delete;
+        Grant& operator=(const Grant&) = delete;
+
+        Grant(Grant&& other) noexcept : extra_(other.extra_) { other.extra_ = 0; }
+        Grant& operator=(Grant&& other) noexcept {
+            if (this != &other) {
+                release();
+                extra_ = other.extra_;
+                other.extra_ = 0;
+            }
+            return *this;
+        }
+
+        int total_threads() const noexcept { return 1 + extra_; }
+        void release() noexcept;
+
+    private:
+        int extra_ = 0;
+    };
+
+    // 追加スレッド予算の上限（呼び出し元スレッド 1 本を除く）
+    static int max_extra_threads() noexcept;
+
+    // 最大 maximum 本（呼び出し元含む）までのスレッド予算を非ブロックで取得する
+    static Grant acquire(int maximum = 4) noexcept;
+
+    explicit TsumeThreadBudget(int maximum = 4) noexcept : grant_(acquire(maximum)) {}
+    ~TsumeThreadBudget() = default;
+    TsumeThreadBudget(const TsumeThreadBudget&) = delete;
+    TsumeThreadBudget& operator=(const TsumeThreadBudget&) = delete;
+
+    int threads() const noexcept { return grant_.total_threads(); }
+
+private:
+    Grant grant_;
 };
 
 // 証明数探索が詰みの手順を先に出しても、反復深化の探索の結論を、開始からこの時間（ミリ秒）までは待つ。
@@ -39,16 +100,31 @@ inline constexpr int kTsumeSolverGraceMs = 500;
 // threads == 1 では単スレッド、threads >= 2 では並列 df-pn（最大 8 スレッド）を使う。
 int tsume_dfpn_thread_count(int threads);
 
+// 組み込み用途（GUI など）向けのプロセス共有常駐並列 df-pn プールを取得する。
+std::shared_ptr<TsumeParallelDfpnSearch> shared_tsume_dfpn_pool();
+
+// 共有並列 df-pn プールを解放し、進行中の探索へ中断を要求する（アプリ終了時クリーンアップ用）。
+void abort_shared_tsume_dfpn_pool();
+
 // position の手番の側を攻方として、王手の連続による詰みを調べる。
 // time_limit_ms == 0 は時間無制限（stop による中断は可能）。
-// threads は使うスレッド数の目安。証明数探索が tsume_dfpn_thread_count(threads) 本、
-// 反復深化の探索が残り（少なくとも 1 本）を使う。
+// threads > 0 のときは証明数探索が tsume_dfpn_thread_count(threads) 本、反復深化が残りの本数を使う。
+// threads <= 0 のときは TsumeThreadBudget でプロセス全体のスレッド予算を自動調整する。
 // grace_ms は上の待ち時間（テストでは、処理の遅い環境でも結果が変わらないように長くする）。
 // use_learned_order は証明数探索で学習済みの王手順序を使う。
 // dfpn_pool を渡すと常駐ワーカープールと ProofTable バッファを再利用する。
 TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std::atomic_bool& stop,
                           int threads = 1, int grace_ms = kTsumeSolverGraceMs,
                           bool use_learned_order = false,
-                          TsumeParallelDfpnSearch* dfpn_pool = nullptr);
+                          TsumeParallelDfpnSearch* dfpn_pool = nullptr,
+                          TsumeDetailLevel detail_level = TsumeDetailLevel::FullLine);
+
+// 攻方の手後の局面から remaining_plies 手以内の詰み・不詰・手数超過と玉方の最長抵抗応手を調べる。
+// 反復深化の探索と証明数探索を同時に動かし、短い問題は反復深化、長手数・不詰は証明数探索が担う。
+// threads <= 0 のときは TsumeThreadBudget でプロセス全体のスレッド予算を自動調整する。
+TsumeResult solve_tsume_defense(const Position& position, Color attacker, int remaining_plies,
+                                int time_limit_ms, const std::atomic_bool& stop, int threads = 0,
+                                int grace_ms = kTsumeSolverGraceMs, bool use_learned_order = false,
+                                TsumeParallelDfpnSearch* dfpn_pool = nullptr);
 
 }  // namespace shogi

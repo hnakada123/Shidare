@@ -7,7 +7,6 @@
 #include "tsume_proof_table.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -16,10 +15,9 @@ namespace shogi {
 
 // 王手の連続で詰むか・詰まないかを、証明数探索（df-pn）で調べる。
 //
-// 深さを延ばしながら全部の手を調べる探索（TsumeSearch）は、長手数の局面を時間内に調べきれず、
-// 「何手かけても詰まない」ことも王手が尽きる局面でしか確かめられない。
-// この探索は結論に近い手から調べるので、長手数の詰み・不詰を短い時間で確かめられる
-// （盤の空いた短手数の局面のように、合駒の多い局面は TsumeSearch のほうが速いことがある）。
+// 永続データ（tsume_proof::ProofTable と再利用スクラッチ領域）のみをインスタンスが保持し、
+// 1 回の探索ごとの局面・手数上限・停止フラグ・統計は実行コンテキストへ分離する。
+// seed_main_line_proofs() や最短手順復元がインスタンスの探索状態を破壊することはない。
 //
 // 1 つのインスタンスを同時に複数スレッドから使ってはならない。探索は 1 スレッドで行う。
 class TsumeDfpnSearch {
@@ -71,7 +69,7 @@ public:
         // 並列 df-pn ワーカー向け（ポートフォリオ多様化・空間ピグー混雑課金・獲得免疫共有）
         int margin_div = 2;
         std::uint64_t tie_break_seed = 0;
-        int attack_pn_variant = 0;
+        int attack_pn_variant = 0;  // 0: Standard, 1: NearKing, 2: Tactical, 3: Uniform
         tsume_proof::SharedLemmaHub* lemma_hub = nullptr;
         std::uint16_t worker_id = 0;
         std::uint32_t min_share_work = 16;
@@ -81,6 +79,25 @@ public:
         int pigou_depth_limit = 12;
         std::uint32_t pigou_mult = 2;
         std::uint32_t pigou_add = 4;
+    };
+
+    // 探索深さごとの再利用スクラッチ領域（探索間でのメモリ確保を避ける）
+    struct ChildSlot {
+        std::uint64_t key = 0;
+        tsume_proof::Site site;
+        tsume_proof::Numbers numbers;
+        int length = 0;
+        std::int16_t check_priority = 0;
+        bool unvisited_check = false;  // 表に値がなく、初期証明数を付ける王手
+        tsume_proof::Hand proof_hand;
+        tsume_proof::Hand disproof_hand;
+        tsume_proof::Disproof disproof;
+    };
+
+    struct Workspace {
+        std::vector<std::vector<Move>> moves;
+        std::vector<std::vector<ChildSlot>> children;
+        tsume_proof::WorkerSyncState sync_state;
     };
 
     TsumeDfpnSearch() = default;
@@ -118,127 +135,17 @@ public:
                               const std::atomic_bool& stop, const std::atomic_bool* also_stop = nullptr,
                               int known_no_mate_plies = 0);
 
+    // 複数中断フラグ（最大 3 本）をポーリングなしで直接監視する探索入口
+    Result solve_with_stops(const Position& position, Color attacker, int max_plies, int time_limit_ms,
+                            const tsume_proof::StopGroup& stops, bool want_line,
+                            bool direct_bounded = false, int known_no_mate_plies = 0);
+
 private:
-    using Numbers = tsume_proof::Numbers;
-    using Hand = tsume_proof::Hand;
-    using Site = tsume_proof::Site;
-    using Proof = tsume_proof::Proof;
-    using Verdict = tsume_proof::Verdict;
-    using Dependencies = tsume_proof::Dependencies;
-    using Disproof = tsume_proof::Disproof;
-    using TimePoint = std::chrono::steady_clock::time_point;
-
-    // 玉方の合駒の、見積もり（反証数）の初期値の重み。攻方に渡して困らない安い駒（歩）から調べる
-    static constexpr std::uint32_t kDropWeight = 4;
-    // 攻方の最後の王手がこの数以上ある局面は、余裕（反証数のしきい値）が無くても、その場で全部の王手を確かめる
-    static constexpr std::size_t kEagerLastChecks = 8;
-    // 手数を限らない探索に使う時間（全体をこの数で割った長さ。ただし kUnlimitedMinMs 以上かつ全体の半分以下）
-    static constexpr int kUnlimitedShare = 4;
-    static constexpr int kUnlimitedMinMs = 100;
-
-    struct Visit {
-        Numbers numbers;
-        int length = 0;     // 詰み（pn == 0）: 証明した手順の長さ
-        Hand proof_hand;    // 詰み（pn == 0）: その証明に要る攻方の持駒
-        Hand disproof_hand; // 不詰（dn == 0）: 不詰が保たれる攻方の持駒上限（反証駒）
-        Disproof disproof;  // 不詰（dn == 0）が頼っているもの
-    };
-
-    struct Child {
-        std::uint64_t key = 0;
-        Site site;
-        Numbers numbers;
-        int length = 0;
-        std::int16_t check_priority = 0;
-        bool unvisited_check = false;  // 表に値がなく、初期証明数を付ける王手
-        Hand proof_hand;
-        Hand disproof_hand;
-        Disproof disproof;
-    };
-
-    // 子の局面の見積もりをまとめたもの
-    struct Tally {
-        Numbers numbers;
-        std::size_t best = 0;  // 次に調べる子
-        Numbers best_numbers;
-        std::uint32_t second = 0;  // 2 番目に小さい見積もり
-        int length = 0;
-        std::size_t shortest = 0;  // 詰みの子のうち、手数のいちばん短いもの
-        std::size_t longest = 0;   // 詰みの子のうち、手数のいちばん長いもの
-        std::size_t refuter = 0;   // 玉方手番: 詰みを防ぐ応手
-        Hand disproof_hand;
-        Disproof disproof;
-    };
-
-    enum class Settled {
-        Exact,       // 最短の手数と最初の手を確かめた
-        Unverified,  // 時間などの上限で確かめられなかった
-        Cancelled,
-    };
-
-    Result search(const Position& position, Color attacker, int max_plies, int time_limit_ms,
-                  const std::atomic_bool& stop, const std::atomic_bool* also_stop, bool want_line,
-                  bool direct_bounded = false, int known_no_mate_plies = 0);
-    Result run(int max_plies, TimePoint deadline, bool from_settle);
-    Settled settle(int& plies, Move& move, TimePoint deadline, int known_no_mate_plies);
-    Settled settle_attack(int& plies, Move& move, TimePoint deadline, int known_no_mate_plies);
-    Settled settle_defense(int& plies, Move& move, TimePoint deadline);
-    bool find_mating_move(int plies, Move& move);
-    void follow_line(Result& result, TimePoint deadline);
-
-    Visit visit(Numbers limit, int depth, const Site& site, Move prev_move);
-    void prepare_children(const Site& site, int depth, bool attack, bool last_check, Move prev_move,
-                          const std::vector<Move>& moves, std::vector<Child>& children);
-    Tally search_children(std::uint64_t key, int depth, bool attack, Numbers limit,
-                          const std::vector<Move>& moves, std::vector<Child>& children);
-    bool judge_after_last_check(Child& child);
-    Tally tally(const std::vector<Child>& children, bool attack, int depth, Numbers limit) const;
-    void select_pigou_best_child(const std::vector<Child>& children, bool attack, Numbers limit,
-                                 Tally& result) const;
-    bool look_up(Child& child, bool child_attacks, int child_depth, bool& prev_est_used) const;
-    bool concluded(std::uint64_t key, const Site& site, int remaining, Visit& result) const;
-    Visit conclude(std::uint64_t key, const Site& site, int depth, bool attack, const Tally& totals,
-                   std::uint64_t work);
-    Hand compute_attack_leaf_disproof_hand(const Site& site) const;
-    Hand compute_attack_node_disproof_hand(const Site& site, int depth) const;
-    Hand compute_defense_disproof_hand(const Site& site, int depth, const Tally& totals) const;
-    std::uint32_t attack_initial_pn(const Move& move, int king_row, int king_col,
-                                    const Move& prev_move, bool prev_was_non_king) const;
-    int total_hand_count(int kind) const;
-
-    Site site_of(const Position& position) const;
-    Site site_after(const Site& site, const Move& move, int captured, bool attack) const;
-    int proven_length(const Position& position) const;
-    Hand with_defender_limits(Hand proof_hand, Hand attacker_hand) const;
-    void store_proof(const Site& site, Hand proof_hand, int length, std::uint64_t work);
-    void store_assumed_mate(std::uint64_t key, std::uint64_t work);
-    void store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
-                          std::uint64_t work);
-    void publish_best_plies(int plies);
-    void check_limits();
-    int remaining_at(int depth) const { return max_plies_ - depth; }
-    int estimate_depth(int depth) const { return max_plies_ == tsume_proof::kUnlimited ? 0 : depth; }
-
     SearchOptions options_;
-    Position position_;
-    Color attacker_ = Color::Black;
-    int max_plies_ = tsume_proof::kUnlimited;
-    int prev_run_max_plies_ = -1;
-    bool use_prev_est_ = false;
     tsume_proof::ProofTable table_;
-    std::vector<std::vector<Move>> moves_;      // 深さごとの手
-    std::vector<std::vector<Child>> children_;  // 深さごとの子の局面
-    std::uint64_t nodes_ = 0;
+    Workspace workspace_;
     std::uint64_t node_limit_ = 0;
     bool use_learned_order_ = false;
-    bool aborted_ = false;              // 時間・表の上限・停止で打ち切った
-    bool cancelled_ = false;            // 停止で打ち切った
-    bool root_bound_tightened_ = false; // 並列ワーカーによる暫定最短手数共有で Phase-1 を切り上げた
-    Move root_reply_{};
-    TimePoint deadline_;
-    const std::atomic_bool* stop_ = nullptr;
-    const std::atomic_bool* also_stop_ = nullptr;
-    tsume_proof::WorkerSyncState sync_state_;
 };
 
 }  // namespace shogi

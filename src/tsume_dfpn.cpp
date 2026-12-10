@@ -1,4 +1,4 @@
-// 証明数探索（df-pn）による、王手の連続で詰むか・詰まないかの判定。
+// 証明数探索（df-pn）コア・最短手順確定リゾルバの実装。
 //
 // 結論の根拠:
 // - 詰みは、玉方の全部の応手に攻方の詰む手があること。証明した手順の長さを一緒に覚え、
@@ -13,46 +13,1035 @@
 #include "tsume_ordering.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 namespace shogi {
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+using Child = TsumeDfpnSearch::ChildSlot;
+using Result = TsumeDfpnSearch::Result;
+using SearchOptions = TsumeDfpnSearch::SearchOptions;
+using Status = TsumeDfpnSearch::Status;
+using Workspace = TsumeDfpnSearch::Workspace;
+
+using tsume_proof::Dependencies;
+using tsume_proof::Disproof;
+using tsume_proof::Hand;
 using tsume_proof::kAssumedLength;
 using tsume_proof::kInfinite;
+using tsume_proof::kMaxDepth;
 using tsume_proof::kNoLength;
 using tsume_proof::kRefutedAlways;
 using tsume_proof::kUnlimited;
+using tsume_proof::Numbers;
+using tsume_proof::Proof;
+using tsume_proof::ProofTable;
+using tsume_proof::Refutation;
+using tsume_proof::saturated;
+using tsume_proof::Site;
+using tsume_proof::StopGroup;
+using tsume_proof::Verdict;
 
-// 表は鍵 0 を空きに使うので、0 は 1 に読み替える
-std::uint64_t key_of(const Position& position) {
-    const std::uint64_t key = position.position_key();
-    return key == 0 ? 1 : key;
-}
+// 玉方の合駒の、見積もり（反証数）の初期値の重み。攻方に渡して困らない安い駒（歩）から調べる
+constexpr std::uint32_t kDropWeight = 4;
+// 攻方の最後の王手がこの数以上ある局面は、余裕（反証数のしきい値）が無くても、その場で全部の王手を確かめる
+constexpr std::size_t kEagerLastChecks = 8;
+// 手数を限らない探索に使う時間（全体をこの数で割った長さ。ただし kUnlimitedMinMs 以上かつ全体の半分以下）
+constexpr int kUnlimitedShare = 4;
+constexpr int kUnlimitedMinMs = 100;
 
-std::uint32_t saturated(std::uint64_t value, std::uint32_t infinite) {
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(value, infinite));
-}
-
-// 持駒の種類の番号（歩 0 … 飛 6）。成駒は元の駒に戻して数える
-int hand_kind(PieceType type) {
-    return static_cast<int>(unpromote(type)) - 1;
-}
-
-PieceType hand_piece(int kind) {
-    return static_cast<PieceType>(kind + 1);
-}
-
-std::uint64_t tie_hash(std::uint64_t key, std::uint64_t seed) {
+std::uint64_t tie_hash(std::uint64_t key, std::uint64_t seed) noexcept {
     std::uint64_t x = key ^ seed;
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
     x ^= x >> 33;
     return x;
 }
+
+// 証明駒・反証駒・Site 計算を局面への読み取り専用参照だけで行う純粋ヘルパ群
+namespace dom {
+
+inline std::uint64_t key_of(const Position& pos) noexcept {
+    const std::uint64_t k = pos.position_key();
+    return k == 0 ? 1 : k;
+}
+
+inline int hand_kind(PieceType type) noexcept {
+    return static_cast<int>(unpromote(type)) - 1;
+}
+
+inline PieceType hand_piece(int kind) noexcept {
+    return static_cast<PieceType>(kind + 1);
+}
+
+inline int total_hand_count(const Position& pos, Color attacker, int kind) noexcept {
+    const PieceType pt = hand_piece(kind);
+    return pos.hand_count(attacker, pt) + pos.hand_count(opposite(attacker), pt);
+}
+
+inline Site site_of(const Position& pos, Color attacker) noexcept {
+    Site site;
+    const std::uint64_t board = pos.board_key();
+    site.board = board == 0 ? 1 : board;
+    for (int kind = 0; kind < Hand::kKinds; ++kind) {
+        site.hand.set(kind, pos.hand_count(attacker, hand_piece(kind)));
+    }
+    return site;
+}
+
+inline Site site_after(const Position& child_pos, const Site& parent_site,
+                       const Move& move, int captured, bool attack) noexcept {
+    Site next = parent_site;
+    const std::uint64_t board = child_pos.board_key();
+    next.board = board == 0 ? 1 : board;
+    if (attack) {
+        if (move.drop) next.hand.remove(hand_kind(move.piece));
+        else if (captured != 0) next.hand.add(hand_kind(piece_type(captured)));
+    }
+    return next;
+}
+
+// 玉方が 1 枚も持っていない種類の駒は、攻方が今の枚数を持ち続けることを証明駒に入れる
+// （盤が同じなら、攻方の持駒が減った分は玉方が持っていて、合駒に使える）
+inline Hand with_defender_limits(const Position& pos, Color attacker,
+                                 Hand proof_hand, Hand attacker_hand) noexcept {
+    const Color defender = opposite(attacker);
+    for (int kind = 0; kind < Hand::kKinds; ++kind) {
+        if (pos.hand_count(defender, hand_piece(kind)) == 0 &&
+            attacker_hand.count(kind) > proof_hand.count(kind)) {
+            proof_hand.set(kind, attacker_hand.count(kind));
+        }
+    }
+    return proof_hand;
+}
+
+inline Hand compute_attack_leaf_disproof_hand(const Position& pos, Color attacker,
+                                              const Site& site) noexcept {
+    Hand dh = site.hand;
+    const int def_king_sq = pos.find_king(opposite(attacker));
+    if (def_king_sq < 0) return dh;
+    const Bitboard empty = ~pos.occupied();
+    for (int k = 0; k < Hand::kKinds; ++k) {
+        if (site.hand.count(k) != 0) continue;
+        const int tot = total_hand_count(pos, attacker, k);
+        if (tot == 0) continue;
+        const PieceType pt = hand_piece(k);
+        if ((pos.check_targets(pt, attacker, def_king_sq, pos.occupied()) & empty).none()) {
+            dh.set(k, tot);
+        }
+    }
+    return dh;
+}
+
+inline Hand compute_attack_node_disproof_hand(const Position& pos, Color attacker,
+                                              const Site& site,
+                                              const std::vector<Move>& moves,
+                                              const std::vector<Child>& children) noexcept {
+    const int def_king_sq = pos.find_king(opposite(attacker));
+    const Bitboard empty = ~pos.occupied();
+
+    Hand dh;
+    for (int k = 0; k < Hand::kKinds; ++k) {
+        const int cur = site.hand.count(k);
+        const int max_total = total_hand_count(pos, attacker, k);
+        int limit_k = max_total;
+        if (limit_k > cur) {
+            for (std::size_t j = 0; j < children.size(); ++j) {
+                int child_allowed = children[j].disproof_hand.count(k);
+                const Move& mv = moves[j];
+                if (mv.drop) {
+                    if (hand_kind(mv.piece) == k) child_allowed = std::min(max_total, child_allowed + 1);
+                } else {
+                    const int cap = pos.piece_at(mv.to);
+                    if (cap != 0 && hand_kind(piece_type(cap)) == k) {
+                        child_allowed = std::max(0, child_allowed - 1);
+                    }
+                }
+                if (child_allowed < limit_k) limit_k = child_allowed;
+                if (limit_k <= cur) {
+                    limit_k = cur;
+                    break;
+                }
+            }
+        }
+        if (cur == 0 && limit_k > 0 && def_king_sq >= 0) {
+            const PieceType pt = hand_piece(k);
+            if ((pos.check_targets(pt, attacker, def_king_sq, pos.occupied()) & empty).any()) {
+                limit_k = 0;
+            }
+        }
+        dh.set(k, std::clamp(limit_k, cur, max_total));
+    }
+    return dh;
+}
+
+inline Hand compute_defense_disproof_hand(const Position& pos, Color attacker,
+                                          const Site& site, const Move& refuter_move,
+                                          Hand refuter_disproof_hand) noexcept {
+    Hand dh = refuter_disproof_hand;
+    if (refuter_move.drop) {
+        const int dk = hand_kind(refuter_move.piece);
+        const int cap = std::max(0, total_hand_count(pos, attacker, dk) - 1);
+        if (dh.count(dk) > cap) dh.set(dk, cap);
+    }
+    for (int k = 0; k < Hand::kKinds; ++k) {
+        const int max_t = total_hand_count(pos, attacker, k);
+        const int cur = site.hand.count(k);
+        dh.set(k, std::clamp(dh.count(k), cur, max_t));
+    }
+    return dh;
+}
+
+}  // namespace dom
+
+// 子ノード選択の有効コスト評価戦略（通常 df-pn と空間ピグー混雑課金を単一関数に統一）
+std::uint64_t child_selection_cost(const Child& child, bool attack, Numbers limit,
+                                   const SearchOptions& options, bool use_pigou) {
+    const std::uint32_t value = attack ? child.numbers.pn : child.numbers.dn;
+    if (!use_pigou) return value;
+    const std::uint32_t limit_val = attack ? limit.pn : limit.dn;
+    if (value >= limit_val) {
+        // 閾値到達済みの子は選ばない（停止性保証）
+        return std::uint64_t{kInfinite} * 8ULL + value;
+    }
+    if (value > 0 && value < kInfinite) {
+        if (const std::uint32_t active = options.congestion->load(child.key); active > 0) {
+            return std::uint64_t{value} * (1ULL + std::uint64_t{active} * options.pigou_mult) +
+                   std::uint64_t{active} * options.pigou_add;
+        }
+    }
+    return value;
+}
+
+struct Visit {
+    Numbers numbers;
+    int length = 0;     // 詰み（pn == 0）: 証明した手順の長さ
+    Hand proof_hand;    // 詰み（pn == 0）: その証明に要る攻方の持駒
+    Hand disproof_hand; // 不詰（dn == 0）: 不詰が保たれる攻方の持駒上限（反証駒）
+    Disproof disproof;  // 不詰（dn == 0）が頼っているもの
+};
+
+// 子の局面の見積もりをまとめたもの
+struct Tally {
+    Numbers numbers;
+    std::size_t best = 0;  // 次に調べる子
+    Numbers best_numbers;
+    std::uint32_t second = 0;  // 2 番目に小さい見積もり
+    int length = 0;
+    std::size_t shortest = 0;  // 詰みの子のうち、手数のいちばん短いもの
+    std::size_t longest = 0;   // 詰みの子のうち、手数のいちばん長いもの
+    std::size_t refuter = 0;   // 玉方手番: 詰みを防ぐ応手
+    Hand disproof_hand;
+    Disproof disproof;
+};
+
+enum class Settled {
+    Exact,       // 最短の手数と最初の手を確かめた
+    Unverified,  // 時間などの上限で確かめられなかった
+    Cancelled,
+};
+
+// 1 回の探索呼び出しに閉じた df-pn 実行コンテキスト（永続 ProofTable とスクラッチを借用）
+class DfpnCore {
+public:
+    DfpnCore(ProofTable& table, Workspace& workspace, const SearchOptions& options,
+             const Position& root_pos, Color attacker, const StopGroup& stops,
+             std::uint64_t node_limit, bool use_learned_order)
+        : table_(table),
+          ws_(workspace),
+          options_(options),
+          pos_(root_pos),
+          attacker_(attacker),
+          stops_(stops),
+          node_limit_(node_limit),
+          use_learned_order_(use_learned_order) {
+        table_.begin_search(options_.keep_conclusions_across_solves);
+        ws_.moves.resize(static_cast<std::size_t>(kMaxDepth) + 1);
+        ws_.children.resize(static_cast<std::size_t>(kMaxDepth) + 1);
+        ws_.sync_state.reset();
+    }
+
+    Result run_at(const Position& start_pos, int max_plies, Clock::time_point deadline, bool from_settle) {
+        const bool prev_bounded = prev_run_max_plies_ >= 0 && prev_run_max_plies_ < kUnlimited;
+        const bool now_bounded = max_plies >= 0 && max_plies < kUnlimited;
+        const bool keep_prev = options_.use_settle_prev_pn_prior && from_settle && prev_bounded && now_bounded;
+
+        pos_ = start_pos;
+        max_plies_ = max_plies;
+        deadline_ = deadline;
+        use_prev_est_ = keep_prev;
+        table_.begin_run(keep_prev);
+        aborted_ = false;
+        cancelled_ = false;
+        root_bound_tightened_ = false;
+        root_reply_ = Move{};
+        if (options_.lemma_hub) {
+            ws_.sync_state.sync_into(*options_.lemma_hub, options_.worker_id, table_);
+        }
+
+        Result result;
+        check_limits();
+        const Visit root =
+            aborted_ ? Visit{} : visit({kInfinite, kInfinite}, 0, dom::site_of(pos_, attacker_), Move{});
+        prev_run_max_plies_ = max_plies;
+        if (cancelled_) {
+            result.status = Status::Cancelled;
+        } else if (aborted_) {
+            result.status = Status::Unknown;
+        } else if (root.numbers.dn == 0 && root.disproof.dependencies.none()) {
+            result.status = root.disproof.limited ? Status::TooLong : Status::NoMate;
+            result.move = root_reply_;
+            if (!result.move.is_valid() && pos_.side_to_move() != attacker_) {
+                std::vector<Move> replies;
+                pos_.generate_legal_moves(replies);
+                if (!replies.empty()) result.move = replies.front();
+            }
+        } else if (root.numbers.pn == 0 && root.length < kAssumedLength) {
+            result.status = Status::Mate;
+            result.plies = root.length;
+            result.move = root_reply_;
+        }
+        return result;
+    }
+
+    int proven_length(const Position& position) const {
+        const Proof* proof = table_.find_proof(dom::site_of(position, attacker_), kUnlimited);
+        return proof ? proof->length : kNoLength;
+    }
+
+    void publish_best_plies(int plies) {
+        if (!options_.shared_best_plies) return;
+        int prev = options_.shared_best_plies->load(std::memory_order_relaxed);
+        while (plies < prev &&
+               !options_.shared_best_plies->compare_exchange_weak(prev, plies, std::memory_order_release)) {
+        }
+    }
+
+    const SearchOptions& options() const { return options_; }
+    Color attacker() const { return attacker_; }
+    bool aborted() const { return aborted_; }
+    bool root_bound_tightened() const { return root_bound_tightened_; }
+    std::uint64_t nodes() const { return nodes_; }
+    std::uint64_t discarded_verdicts() const { return table_.discarded_verdicts(); }
+
+private:
+    int remaining_at(int depth) const { return max_plies_ - depth; }
+    int estimate_depth(int depth) const { return max_plies_ == kUnlimited ? 0 : depth; }
+
+    void check_limits() {
+        if (stops_.is_stopped()) {
+            aborted_ = true;
+            cancelled_ = true;
+        } else if ((node_limit_ > 0 && nodes_ >= node_limit_) || Clock::now() >= deadline_) {
+            aborted_ = true;
+        } else if (options_.shared_best_plies && max_plies_ == kUnlimited) {
+            const int best = options_.shared_best_plies->load(std::memory_order_relaxed);
+            if (best > 0 && best < kUnlimited) {
+                aborted_ = true;
+                root_bound_tightened_ = true;
+            }
+        }
+    }
+
+    std::uint32_t attack_initial_pn(const Move& move, int king_row, int king_col,
+                                    const Move& prev_move, bool prev_was_non_king) const {
+        if (options_.attack_pn_variant == 3) return 1;
+        const int cheb = std::max(std::abs(square_row(move.to) - king_row),
+                                  std::abs(square_col(move.to) - king_col));
+        int score = 0;
+        if (cheb <= 1) score -= (options_.attack_pn_variant == 1 ? 6 : 4);
+        else if (move.drop && cheb >= 2) score += 4 + (cheb - 2);
+        else score += cheb;
+
+        // 非玉因果鎖: 直前の玉方手（玉移動以外）が関与したマスを消費する王手を最優先
+        if (prev_was_non_king) {
+            if (move.to == prev_move.to) score -= 4;
+            else if (!prev_move.drop &&
+                     (move.to == prev_move.from || (!move.drop && move.from == prev_move.from))) {
+                score -= 2;
+            }
+        }
+        // 成り王手・捕獲王手を優先
+        if (!move.drop) {
+            const int tactical_bonus = (options_.attack_pn_variant == 2 ? 3 : 2);
+            if (move.promote) score -= tactical_bonus;
+            if (pos_.piece_at(move.to) != 0) score -= tactical_bonus;
+        }
+        if (score >= 5) return 3;
+        if (score >= 1) return 2;
+        return 1;
+    }
+
+    Visit visit(Numbers limit, int depth, const Site& site, Move prev_move) {
+        const std::uint64_t start_nodes = nodes_;
+        ++nodes_;
+        if (node_limit_ > 0 && nodes_ >= node_limit_) {
+            aborted_ = true;
+            return {};
+        }
+        if ((nodes_ & 1023) == 0) check_limits();
+        if (options_.lemma_hub && (nodes_ & options_.sync_interval_mask) == 0) {
+            ws_.sync_state.sync_into(*options_.lemma_hub, options_.worker_id, table_);
+        }
+        if (aborted_) return {};
+
+        const bool attack = pos_.side_to_move() == attacker_;
+        const int remaining = remaining_at(depth);
+        Visit out_of_plies;
+        out_of_plies.numbers = {kInfinite, 0};
+        out_of_plies.disproof.limited = true;
+        out_of_plies.disproof_hand = site.hand;
+        if (attack && remaining <= 0) return out_of_plies;
+
+        const std::uint64_t key = dom::key_of(pos_);
+        Visit known;
+        if (depth > 0 && concluded(key, site, remaining, known)) return known;
+
+        // 玉方手番で残り手数 <= 1: 合法手が 1 つでもあれば次手残り 0 で即不詰、無ければ 0 手詰み
+        if (!attack && depth > 0 && remaining <= 1) {
+            if (!pos_.has_legal_move()) return make_leaf_verdict(site, false, remaining);
+            store_refutation(site, site.hand, true, remaining, 1);
+            return out_of_plies;
+        }
+
+        std::vector<Move>& moves = ws_.moves[static_cast<std::size_t>(depth)];
+        if (attack) pos_.generate_checking_moves(moves);
+        else pos_.generate_legal_moves(moves);
+
+        if (moves.empty()) return make_leaf_verdict(site, attack, remaining);
+        if (remaining <= 0) {
+            store_refutation(site, site.hand, true, 0, 1);
+            return out_of_plies;
+        }
+        if (depth >= kMaxDepth) {
+            // 深さの上限: 詰みと仮定する（手数は分からない。手数を限らない探索の間だけ使う）
+            table_.store_estimate(key, estimate_depth(depth), {0, kInfinite});
+            Visit assumed;
+            assumed.numbers = {0, kInfinite};
+            assumed.length = kAssumedLength;
+            return assumed;
+        }
+
+        // 攻方の最後の王手（玉方が応じた後は指せない）の後の局面は、訪ねずに、ここで詰みかどうかだけを確かめる
+        const bool last_check = attack && remaining <= 2;
+        if (last_check && moves.size() < kEagerLastChecks && moves.size() >= limit.dn) {
+            const Numbers estimate{1, static_cast<std::uint32_t>(moves.size())};
+            table_.store_estimate(key, estimate_depth(depth), estimate);
+            Visit unresolved;
+            unresolved.numbers = estimate;
+            return unresolved;
+        }
+
+        std::vector<Child>& children = ws_.children[static_cast<std::size_t>(depth)];
+        prepare_children(site, depth, attack, last_check, prev_move, moves, children);
+        const Tally current = search_children(key, depth, attack, limit, moves, children);
+        if (aborted_) return {};
+        return conclude(key, site, depth, attack, current, nodes_ - start_nodes);
+    }
+
+    Visit make_leaf_verdict(const Site& site, bool attack, int remaining) {
+        Visit leaf;
+        if (!attack && pos_.is_in_check(pos_.side_to_move())) {
+            leaf.numbers = {0, kInfinite};
+            leaf.proof_hand = dom::with_defender_limits(pos_, attacker_, Hand{}, site.hand);
+            store_proof(site, leaf.proof_hand, 0, 1);
+        } else {
+            leaf.disproof_hand =
+                attack ? dom::compute_attack_leaf_disproof_hand(pos_, attacker_, site) : site.hand;
+            store_refutation(site, leaf.disproof_hand, false, remaining, 1);
+            leaf.numbers = {kInfinite, 0};
+        }
+        return leaf;
+    }
+
+    void prepare_children(const Site& site, int depth, bool attack, bool last_check, Move prev_move,
+                          const std::vector<Move>& moves, std::vector<Child>& children) {
+        children.assign(moves.size(), Child{});
+        const Color defender = opposite(attacker_);
+        const int def_king_sq = pos_.find_king(defender);
+        const int king_row = def_king_sq >= 0 ? square_row(def_king_sq) : 0;
+        const int king_col = def_king_sq >= 0 ? square_col(def_king_sq) : 0;
+        const bool prev_was_non_king =
+            prev_move.is_valid() && (prev_move.drop || prev_move.to != def_king_sq);
+        const bool rank_checks = use_learned_order_ && options_.attack_pn_variant == 0 &&
+                                 attack && !last_check && moves.size() > 1 && def_king_sq >= 0;
+        int highest_priority = std::numeric_limits<int>::min();
+
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            const Move& move = moves[i];
+            const int captured = pos_.piece_at(move.to);
+            MoveUndo undo;
+            pos_.make_move(move, undo);
+            children[i].key = dom::key_of(pos_);
+            children[i].site = dom::site_after(pos_, site, move, captured, attack);
+            if (last_check) {
+                const bool mated = judge_after_last_check(children[i]);
+                pos_.unmake_move(move, undo);
+                if (mated) {
+                    children.resize(i + 1);
+                    break;
+                }
+                continue;
+            }
+            if (rank_checks) {
+                const int priority = tsume_ordering::score(move, captured, def_king_sq, attacker_);
+                children[i].check_priority =
+                    static_cast<std::int16_t>(std::clamp(priority, -32767, 32767));
+            }
+            bool prev_est_used = false;
+            if (look_up(children[i], !attack, depth + 1, prev_est_used)) {
+                pos_.unmake_move(move, undo);
+                // 攻方は即詰み（length == 0）のみ即打ち切り（より短い既知証明の見逃しや仮定詰み短絡を防ぐ）。
+                // 玉方は無条件・手数無制限の不詰が見つかれば残りの応手展開を省ける。
+                if ((attack && children[i].numbers.pn == 0 && children[i].length == 0) ||
+                    (!attack && children[i].numbers.dn == 0 &&
+                     children[i].disproof.dependencies.none() && !children[i].disproof.limited)) {
+                    children.resize(i + 1);
+                    break;
+                }
+                continue;
+            }
+            pos_.unmake_move(move, undo);
+
+            if (!prev_est_used) {
+                if (!attack) {
+                    if (move.drop) {
+                        std::uint32_t dn =
+                            1 + kDropWeight * static_cast<std::uint32_t>(dom::hand_kind(move.piece));
+                        if (options_.unguarded_drop_penalty > 0 &&
+                            !pos_.is_square_attacked(move.to, defender)) {
+                            dn += options_.unguarded_drop_penalty;
+                        }
+                        children[i].numbers.dn = dn;
+                    } else if (captured == 0 && def_king_sq >= 0 && move.from != def_king_sq) {
+                        children[i].numbers.dn = 2;
+                    }
+                } else if (rank_checks) {
+                    children[i].unvisited_check = true;
+                    highest_priority = std::max<int>(highest_priority, children[i].check_priority);
+                } else if (def_king_sq >= 0) {
+                    children[i].numbers.pn =
+                        attack_initial_pn(move, king_row, king_col, prev_move, prev_was_non_king);
+                }
+            }
+        }
+        // 新規の王手で最も有望なものの証明数を 1 とする。学習スコアは対数尤度を
+        // 64 倍した整数で、1 単位離れるごとに証明数を足す（最大 4）。表から得た値は優先する。
+        if (rank_checks) {
+            for (Child& child : children) {
+                if (child.unvisited_check) {
+                    const int gap = (highest_priority - child.check_priority) / 64;
+                    child.numbers.pn = static_cast<std::uint32_t>(1 + std::min(3, gap));
+                }
+            }
+        }
+    }
+
+    Tally search_children(std::uint64_t key, int depth, bool attack, Numbers limit,
+                          const std::vector<Move>& moves, std::vector<Child>& children) {
+        table_.on_path().push(key, depth);
+        Tally current;
+        const bool use_pigou = (options_.congestion != nullptr && depth <= options_.pigou_depth_limit);
+        while (true) {
+            current = tally(children, attack, depth, limit);
+            const Numbers numbers = current.numbers;
+            if (numbers.pn == 0 || numbers.dn == 0 || numbers.pn >= limit.pn || numbers.dn >= limit.dn) {
+                break;
+            }
+
+            // 次に調べる子には、2 番目の子の見積もりを少し超えるまでの余裕を渡す
+            std::uint32_t until_second = kInfinite;
+            if (current.second < kInfinite) {
+                const std::uint64_t bonus =
+                    options_.margin_div > 0
+                        ? static_cast<std::uint64_t>(current.second) /
+                              static_cast<std::uint64_t>(options_.margin_div)
+                        : 0;
+                until_second = saturated(std::uint64_t{current.second} + 1 + bonus, kInfinite);
+            }
+            Numbers child_limit;
+            if (attack) {
+                const std::uint32_t min_prog = saturated(
+                    std::uint64_t{current.best_numbers.pn} + 1 + current.best_numbers.pn / 2, kInfinite);
+                child_limit.pn = std::min(limit.pn, use_pigou ? std::max(until_second, min_prog) : until_second);
+                child_limit.dn =
+                    saturated(std::uint64_t{limit.dn} - numbers.dn + current.best_numbers.dn, kInfinite);
+            } else {
+                const std::uint32_t min_prog = saturated(
+                    std::uint64_t{current.best_numbers.dn} + 1 + current.best_numbers.dn / 2, kInfinite);
+                child_limit.pn =
+                    saturated(std::uint64_t{limit.pn} - numbers.pn + current.best_numbers.pn, kInfinite);
+                child_limit.dn = std::min(limit.dn, use_pigou ? std::max(until_second, min_prog) : until_second);
+            }
+            const Move move = moves[current.best];
+            const std::uint64_t child_key = children[current.best].key;
+            if (use_pigou) options_.congestion->enter(child_key);
+            MoveUndo undo;
+            pos_.make_move(move, undo);
+            const Visit child = visit(child_limit, depth + 1, children[current.best].site, move);
+            pos_.unmake_move(move, undo);
+            if (use_pigou) options_.congestion->leave(child_key);
+            if (aborted_) break;
+            Child& visited = children[current.best];
+            visited.numbers = child.numbers;
+            visited.length = child.length;
+            visited.proof_hand = child.proof_hand;
+            visited.disproof_hand = child.disproof_hand;
+            visited.disproof = child.disproof;
+        }
+        table_.on_path().pop(key);
+        return current;
+    }
+
+    // 攻方の最後の王手の後の局面（pos_ はその局面）。詰んでいれば true
+    bool judge_after_last_check(Child& child) {
+        const bool no_legal = !pos_.has_legal_move();
+        if (no_legal && pos_.is_in_check(pos_.side_to_move())) {
+            child.numbers = {0, kInfinite};
+            child.length = 0;
+            child.proof_hand = dom::with_defender_limits(pos_, attacker_, Hand{}, child.site.hand);
+            store_proof(child.site, child.proof_hand, 0, 1);
+            return true;
+        }
+        child.numbers = {kInfinite, 0};
+        child.disproof.limited = !no_legal;
+        child.disproof_hand = child.site.hand;
+        return false;
+    }
+
+    // 局面の結論（詰み・不詰）がもう分かっていれば true
+    bool concluded(std::uint64_t key, const Site& site, int remaining, Visit& result) const {
+        if (const Proof* proof = table_.find_proof(site, remaining)) {
+            result.numbers = {0, kInfinite};
+            result.length = proof->length;
+            result.proof_hand = proof->hand;
+            return true;
+        }
+        if (const Refutation* ref = table_.find_refutation(site, remaining)) {
+            result.numbers = {kInfinite, 0};
+            result.disproof.limited = (ref->valid_up_to != kRefutedAlways);
+            result.disproof_hand = ref->hand;
+            return true;
+        }
+        if (max_plies_ == kUnlimited) {
+            if (const Verdict* verdict = table_.find_verdict(key); verdict && verdict->assumed_mate) {
+                result.numbers = {0, kInfinite};
+                result.length = kAssumedLength;
+                result.proof_hand = site.hand;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 子の局面の結論か見積もりを表から引く。どちらも無ければ false（見積もりは初期値のまま）
+    bool look_up(Child& child, bool child_attacks, int child_depth, bool& prev_est_used) const {
+        prev_est_used = false;
+        const int remaining = remaining_at(child_depth);
+        Visit known;
+        if (concluded(child.key, child.site, remaining, known)) {
+            child.numbers = known.numbers;
+            child.length = known.length;
+            child.proof_hand = known.proof_hand;
+            child.disproof_hand = known.disproof_hand;
+            child.disproof = known.disproof;
+            return true;
+        }
+        child.numbers = {kInfinite, 0};
+        child.disproof_hand = child.site.hand;
+        if (child_attacks && remaining <= 0) {
+            child.disproof.limited = true;
+            return true;
+        }
+        if (const int* on_path = table_.on_path().find(child.key)) {
+            // 手順の途中の局面に戻る: 局面の繰り返しとして不詰に数える
+            child.disproof.dependencies.add(child.key, *on_path);
+            return true;
+        }
+        if (table_.recall_path_disproof(child.key, remaining, child.disproof)) return true;
+        child.numbers = {};
+        const int ed = estimate_depth(child_depth);
+        if (use_prev_est_) {
+            bool is_prev = false;
+            if (const Numbers* est = table_.find_estimate_or_prev(child.key, ed, is_prev)) {
+                if (!is_prev) {
+                    child.numbers = *est;
+                    if (est->pn == 0) child.length = kAssumedLength;
+                    return true;
+                }
+                if (est->pn > 0 && est->pn < kInfinite) {
+                    child.numbers = Numbers{std::max<std::uint32_t>(1, (est->pn + 1) / 2), 1};
+                    prev_est_used = true;
+                    return false;
+                }
+            }
+            return false;
+        }
+        if (const Numbers* estimate = table_.find_estimate(child.key, ed)) {
+            child.numbers = *estimate;
+            if (estimate->pn == 0) child.length = kAssumedLength;
+            return true;
+        }
+        return false;
+    }
+
+    Tally tally(const std::vector<Child>& children, bool attack, int depth, Numbers limit) const {
+        Tally result;
+        std::uint64_t sum_pn = 0;
+        std::uint64_t sum_dn = 0;
+        std::uint32_t min_pn = kInfinite;
+        std::uint32_t min_dn = kInfinite;
+        std::uint64_t best_cost = std::uint64_t{kInfinite} * 16ULL + 1;
+        std::uint64_t second_cost = best_cost;
+        std::uint64_t best_tie = 0;
+        bool any_proven = false;
+        bool any_disproven = false;
+        int shortest = 0;
+        int longest = 0;
+        const bool use_tie = (options_.tie_break_seed != 0);
+        const bool rank_checks = use_learned_order_ && options_.attack_pn_variant == 0 && attack;
+        const bool use_pigou = (options_.congestion != nullptr && depth <= options_.pigou_depth_limit);
+
+        for (std::size_t i = 0; i < children.size(); ++i) {
+            const Numbers numbers = children[i].numbers;
+            const int length = children[i].length;
+            const Disproof& disproof = children[i].disproof;
+            sum_pn += numbers.pn;
+            sum_dn += numbers.dn;
+            min_pn = std::min(min_pn, numbers.pn);
+            min_dn = std::min(min_dn, numbers.dn);
+            if (numbers.pn == 0) {
+                if (!any_proven || length < shortest) {
+                    shortest = length;
+                    result.shortest = i;
+                }
+                if (!any_proven || length > longest) {
+                    longest = length;
+                    result.longest = i;
+                }
+                any_proven = true;
+            }
+            if (numbers.dn == 0) {
+                if (attack) {
+                    // 攻方手番の不詰は、全部の王手の不詰に頼る
+                    result.disproof.dependencies.merge(disproof.dependencies);
+                    result.disproof.limited |= disproof.limited;
+                } else {
+                    // 玉方手番の不詰は、1 つの応手に頼る。頼るものの少ない応手を選ぶ
+                    const Disproof& chosen = result.disproof;
+                    const bool independent = disproof.dependencies.none();
+                    const bool chosen_independent = chosen.dependencies.none();
+                    bool better = !any_disproven;
+                    if (!better && independent != chosen_independent) better = independent;
+                    else if (!better && disproof.limited != chosen.limited) better = !disproof.limited;
+                    else if (!better && !independent) {
+                        better = disproof.dependencies.shallowest > chosen.dependencies.shallowest;
+                    }
+                    if (better) {
+                        result.disproof = disproof;
+                        result.refuter = i;
+                        result.disproof_hand = children[i].disproof_hand;
+                    }
+                }
+                any_disproven = true;
+            }
+
+            const std::uint64_t cost = child_selection_cost(children[i], attack, limit, options_, use_pigou);
+            if (cost < best_cost) {
+                second_cost = best_cost;
+                best_cost = cost;
+                result.best = i;
+                result.best_numbers = numbers;
+                if (use_tie) best_tie = tie_hash(children[i].key, options_.tie_break_seed);
+            } else if (cost == best_cost && use_tie) {
+                second_cost = best_cost;
+                if (const std::uint64_t h = tie_hash(children[i].key, options_.tie_break_seed); h < best_tie) {
+                    best_tie = h;
+                    result.best = i;
+                    result.best_numbers = numbers;
+                }
+            } else if (cost == best_cost && rank_checks) {
+                second_cost = best_cost;
+                if (children[i].check_priority > children[result.best].check_priority) {
+                    result.best = i;
+                    result.best_numbers = numbers;
+                }
+            } else if (cost < second_cost) {
+                second_cost = cost;
+            }
+        }
+        result.second = static_cast<std::uint32_t>(std::min<std::uint64_t>(second_cost, kInfinite + 1));
+        result.numbers = attack ? Numbers{min_pn, saturated(sum_dn, kInfinite)}
+                                : Numbers{saturated(sum_pn, kInfinite), min_dn};
+        result.length = std::min<int>(kAssumedLength, 1 + (attack ? shortest : longest));
+        return result;
+    }
+
+    // 子の局面を調べ終えた局面の結論を表に覚え、親に返す値を作る
+    Visit conclude(std::uint64_t key, const Site& site, int depth, bool attack,
+                   const Tally& totals, std::uint64_t work) {
+        Visit result;
+        result.numbers = totals.numbers;
+        if (totals.numbers.pn == 0) {
+            if (depth == 0 && !attack) root_reply_ = ws_.moves[0][totals.longest];
+            result.length = totals.length;
+            if (totals.length >= kAssumedLength) {
+                result.proof_hand = site.hand;
+                store_assumed_mate(key, work);
+                return result;
+            }
+            const std::vector<Child>& children = ws_.children[static_cast<std::size_t>(depth)];
+            if (attack) {
+                // 詰ませる手の後の証明駒に、打った駒を足し、取った駒を引く
+                const Move& move = ws_.moves[static_cast<std::size_t>(depth)][totals.shortest];
+                result.proof_hand = children[totals.shortest].proof_hand;
+                if (move.drop) {
+                    result.proof_hand.add(dom::hand_kind(move.piece));
+                } else if (const int captured = pos_.piece_at(move.to); captured != 0) {
+                    result.proof_hand.remove(dom::hand_kind(piece_type(captured)));
+                }
+            } else {
+                // 全部の応手の証明駒を満たす持駒
+                for (const Child& child : children) result.proof_hand.raise(child.proof_hand);
+                result.proof_hand = dom::with_defender_limits(pos_, attacker_, result.proof_hand, site.hand);
+            }
+            store_proof(site, result.proof_hand, totals.length, work);
+            return result;
+        }
+        if (totals.numbers.dn != 0) {
+            table_.store_estimate(key, estimate_depth(depth), totals.numbers);
+            return result;
+        }
+        if (depth == 0 && !attack) root_reply_ = ws_.moves[0][totals.refuter];
+
+        // 不詰: 頼っている局面のうち、この局面より上（今の手順の上）にあるものを親に伝える
+        const Dependencies& all = totals.disproof.dependencies;
+        Dependencies above;
+        bool lost = false;
+        for (int i = 0; i < all.count; ++i) {
+            const std::uint64_t dependency = all.keys[static_cast<std::size_t>(i)];
+            if (dependency == key) continue;
+            const int* on_path = table_.on_path().find(dependency);
+            if (!on_path) lost = true;
+            else above.add(dependency, *on_path);
+        }
+        if (lost) {
+            above.incomplete = true;
+            above.shallowest = 0;
+        } else if (all.incomplete && all.shallowest < depth) {
+            above.incomplete = true;
+            above.shallowest = std::min(above.shallowest, all.shallowest);
+        }
+        const bool limited = totals.disproof.limited;
+        const int remaining = remaining_at(depth);
+        result.disproof.limited = limited;
+        result.disproof_hand = site.hand;
+        if (above.none()) {
+            const auto d = static_cast<std::size_t>(depth);
+            result.disproof_hand =
+                attack ? dom::compute_attack_node_disproof_hand(pos_, attacker_, site, ws_.moves[d], ws_.children[d])
+                       : dom::compute_defense_disproof_hand(pos_, attacker_, site,
+                                                            ws_.moves[d][totals.refuter], totals.disproof_hand);
+            store_refutation(site, result.disproof_hand, limited, remaining, work);
+            return result;
+        }
+        if (!above.incomplete) {
+            table_.remember_path_disproof(key, above, limited ? remaining : kUnlimited);
+        }
+        result.disproof.dependencies = above;
+        return result;
+    }
+
+    void store_proof(const Site& site, Hand proof_hand, int length, std::uint64_t work) {
+        bool stored_new = false;
+        if (!table_.store_proof(site, proof_hand, length, &stored_new)) {
+            aborted_ = true;
+            return;
+        }
+        if (options_.lemma_hub && stored_new && work >= options_.min_share_work && length < kAssumedLength) {
+            ws_.sync_state.out_proofs.push_back(tsume_proof::SharedLemmaHub::SharedProof{
+                site.board, proof_hand, static_cast<std::uint16_t>(length), options_.worker_id});
+        }
+    }
+
+    void store_assumed_mate(std::uint64_t key, std::uint64_t work) {
+        if (!table_.store_assumed_mate(key, work)) aborted_ = true;
+    }
+
+    void store_refutation(const Site& site, Hand disproof_hand, bool limited,
+                          int remaining, std::uint64_t work) {
+        bool stored_new = false;
+        if (!table_.store_refutation(site, disproof_hand, limited, remaining, work, &stored_new)) {
+            aborted_ = true;
+            return;
+        }
+        if (options_.lemma_hub && stored_new && work >= options_.min_share_work) {
+            const std::uint16_t valid =
+                limited ? static_cast<std::uint16_t>(
+                              std::clamp(remaining, 0, static_cast<int>(kRefutedAlways) - 1))
+                        : kRefutedAlways;
+            ws_.sync_state.out_refs.push_back(tsume_proof::SharedLemmaHub::SharedRefutation{
+                site.board, disproof_hand, valid, options_.worker_id, saturated(work, kInfinite)});
+        }
+    }
+
+    ProofTable& table_;
+    Workspace& ws_;
+    const SearchOptions& options_;
+    Position pos_;
+    Color attacker_ = Color::Black;
+    StopGroup stops_;
+    std::uint64_t node_limit_ = 0;
+    bool use_learned_order_ = false;
+    int max_plies_ = kUnlimited;
+    int prev_run_max_plies_ = -1;
+    bool use_prev_est_ = false;
+    std::uint64_t nodes_ = 0;
+    bool aborted_ = false;
+    bool cancelled_ = false;
+    bool root_bound_tightened_ = false;
+    Move root_reply_{};
+    Clock::time_point deadline_;
+};
+
+// 証明された詰みから最短手数（攻方最短・玉方最長）と手順を非破壊に復元するリゾルバ
+class ShortestLineResolver {
+public:
+    explicit ShortestLineResolver(DfpnCore& core) : core_(core) {}
+
+    Settled settle(const Position& root_pos, int& plies, Move& move,
+                   Clock::time_point deadline, int known_no_mate_plies) {
+        return root_pos.side_to_move() == core_.attacker()
+                   ? settle_attack(root_pos, plies, move, deadline, known_no_mate_plies)
+                   : settle_defense(root_pos, plies, move, deadline);
+    }
+
+    void follow_line(const Position& root_pos, Result& result, Clock::time_point deadline) {
+        Position cur = root_pos;
+        std::vector<Move> line;
+        int plies = result.plies;
+        Move move = result.move;
+        while (true) {
+            if (!move.is_valid()) return;
+            line.push_back(move);
+            cur.do_move(move);
+            if (--plies <= 0) break;
+            if (cur.side_to_move() == core_.attacker()) {
+                const Settled found = ensure_mating_move(cur, plies, move, deadline);
+                if (found == Settled::Cancelled) result.status = Status::Cancelled;
+                if (found != Settled::Exact) return;
+                continue;
+            }
+            int length = plies;
+            const Settled settled = settle_defense(cur, length, move, deadline);
+            if (settled == Settled::Cancelled) result.status = Status::Cancelled;
+            if (settled != Settled::Exact || length != plies) return;
+        }
+        result.line = std::move(line);
+    }
+
+private:
+    // 攻方手番の局面: 証明した手数より 2 手短い手数では詰まないことを確かめ、詰んだらその手数からやり直す
+    Settled settle_attack(const Position& pos, int& plies, Move& move,
+                          Clock::time_point deadline, int known_no_mate_plies) {
+        Settled settled = Settled::Exact;
+        while (plies > 1 && plies - 2 > known_no_mate_plies) {
+            const Result shorter = core_.run_at(pos, plies - 2, deadline, true);
+            if (shorter.status == Status::TooLong || shorter.status == Status::NoMate) break;
+            if (shorter.status != Status::Mate) {
+                settled = shorter.status == Status::Cancelled ? Settled::Cancelled : Settled::Unverified;
+                break;
+            }
+            plies = shorter.plies;
+            core_.publish_best_plies(plies);
+        }
+        if (settled == Settled::Exact) settled = ensure_mating_move(pos, plies, move, deadline);
+        return settled;
+    }
+
+    // 玉方手番の局面: 証明した手順がいちばん長い応手を選び、その後の局面がそれより 2 手短くは詰まないことを確かめる。
+    // 短く詰んだら、その応手の長さを直して選び直す
+    Settled settle_defense(const Position& pos, int& plies, Move& move, Clock::time_point deadline) {
+        Position cur = pos;
+        std::vector<Move> replies;
+        cur.generate_legal_moves(replies);
+        if (replies.empty()) {
+            plies = 0;
+            return Settled::Exact;
+        }
+        std::vector<int> lengths;
+        lengths.reserve(replies.size());
+        for (const Move& reply : replies) {
+            MoveUndo undo;
+            cur.make_move(reply, undo);
+            int length = core_.proven_length(cur);
+            bool cancelled = false;
+            if (length == kNoLength && plies > 0) {
+                // 並列共有証明で子展開を省いた局面は、残手数上限 plies - 1 で子の証明を補完する
+                const Result proved = core_.run_at(cur, plies - 1, deadline, false);
+                cancelled = (proved.status == Status::Cancelled);
+                if (proved.status == Status::Mate) length = proved.plies;
+            }
+            cur.unmake_move(reply, undo);
+            if (cancelled) return Settled::Cancelled;
+            if (length == kNoLength) return Settled::Unverified;
+            lengths.push_back(length);
+        }
+        while (true) {
+            const std::size_t longest = static_cast<std::size_t>(
+                std::max_element(lengths.begin(), lengths.end()) - lengths.begin());
+            move = replies[longest];
+            plies = 1 + lengths[longest];
+            if (lengths[longest] <= 1) return Settled::Exact;
+            MoveUndo undo;
+            cur.make_move(replies[longest], undo);
+            const Result shorter = core_.run_at(cur, lengths[longest] - 2, deadline, false);
+            cur.unmake_move(replies[longest], undo);
+            if (shorter.status == Status::TooLong || shorter.status == Status::NoMate) return Settled::Exact;
+            if (shorter.status == Status::Cancelled) return Settled::Cancelled;
+            if (shorter.status != Status::Mate) return Settled::Unverified;
+            lengths[longest] = shorter.plies;
+        }
+    }
+
+    // 攻方手番の局面で、plies 手より短く詰む王手のうち、後の局面の詰みがいちばん短いもの
+    bool find_mating_move(const Position& pos, int plies, Move& move) const {
+        Position cur = pos;
+        std::vector<Move> checks;
+        cur.generate_checking_moves(checks);
+        int shortest = plies;
+        bool found = false;
+        for (const Move& check : checks) {
+            MoveUndo undo;
+            cur.make_move(check, undo);
+            const int length = core_.proven_length(cur);
+            cur.unmake_move(check, undo);
+            if (length >= shortest) continue;
+            shortest = length;
+            move = check;
+            found = true;
+        }
+        return found;
+    }
+
+    Settled ensure_mating_move(const Position& pos, int plies, Move& move, Clock::time_point deadline) {
+        if (find_mating_move(pos, plies, move)) return Settled::Exact;
+        // 並列共有証明で子展開を省いた攻方局面は、残手数上限 plies で詰み手を補完する
+        const Result proved = core_.run_at(pos, plies, deadline, false);
+        if (proved.status == Status::Cancelled) return Settled::Cancelled;
+        return (proved.status == Status::Mate && find_mating_move(pos, plies, move))
+                   ? Settled::Exact
+                   : Settled::Unverified;
+    }
+
+    DfpnCore& core_;
+};
 
 }  // namespace
 
@@ -67,17 +1056,15 @@ void TsumeDfpnSearch::reset_conclusions() {
 int TsumeDfpnSearch::seed_main_line_proofs(const Position& start_pos, Color attacker,
                                            const std::vector<Move>& pv) {
     if (!table_.is_initialized()) table_.begin_search(false);
-    attacker_ = attacker;
     Position cur = start_pos;
     const int total_plies = static_cast<int>(pv.size());
     int seeded = 0;
     for (int t = 0; t <= total_plies; ++t) {
-        const Site site = site_of(cur);
+        const Site site = dom::site_of(cur, attacker);
         const int rem = total_plies - t;
         Hand proof_hand = site.hand;
         if (t == total_plies && !cur.has_legal_move() && cur.is_in_check(cur.side_to_move())) {
-            position_ = cur;
-            proof_hand = with_defender_limits(Hand{}, site.hand);
+            proof_hand = dom::with_defender_limits(cur, attacker, Hand{}, site.hand);
         }
         bool stored_new = false;
         if (table_.store_proof(site, proof_hand, rem, &stored_new) && stored_new) ++seeded;
@@ -86,61 +1073,55 @@ int TsumeDfpnSearch::seed_main_line_proofs(const Position& start_pos, Color atta
     return seeded;
 }
 
-TsumeDfpnSearch::Result TsumeDfpnSearch::solve(const Position& position, Color attacker, int max_plies,
-                                               int time_limit_ms, const std::atomic_bool& stop,
-                                               const std::atomic_bool* also_stop) {
-    return search(position, attacker, max_plies, time_limit_ms, stop, also_stop, false);
+Result TsumeDfpnSearch::solve(const Position& position, Color attacker, int max_plies,
+                              int time_limit_ms, const std::atomic_bool& stop,
+                              const std::atomic_bool* also_stop) {
+    return solve_with_stops(position, attacker, max_plies, time_limit_ms,
+                            StopGroup{{{&stop, also_stop, nullptr}}}, false);
 }
 
-TsumeDfpnSearch::Result TsumeDfpnSearch::solve_line(const Position& position, Color attacker,
-                                                    int max_plies, int time_limit_ms,
-                                                    const std::atomic_bool& stop,
-                                                    const std::atomic_bool* also_stop) {
-    return search(position, attacker, max_plies, time_limit_ms, stop, also_stop, true);
+Result TsumeDfpnSearch::solve_line(const Position& position, Color attacker, int max_plies,
+                                   int time_limit_ms, const std::atomic_bool& stop,
+                                   const std::atomic_bool* also_stop) {
+    return solve_with_stops(position, attacker, max_plies, time_limit_ms,
+                            StopGroup{{{&stop, also_stop, nullptr}}}, true);
 }
 
-TsumeDfpnSearch::Result TsumeDfpnSearch::solve_bounded_line(const Position& position, Color attacker,
-                                                            int max_plies, int time_limit_ms,
-                                                            const std::atomic_bool& stop,
-                                                            const std::atomic_bool* also_stop,
-                                                            int known_no_mate_plies) {
-    return search(position, attacker, max_plies, time_limit_ms, stop, also_stop, true, true,
-                  known_no_mate_plies);
+Result TsumeDfpnSearch::solve_bounded_line(const Position& position, Color attacker, int max_plies,
+                                           int time_limit_ms, const std::atomic_bool& stop,
+                                           const std::atomic_bool* also_stop,
+                                           int known_no_mate_plies) {
+    return solve_with_stops(position, attacker, max_plies, time_limit_ms,
+                            StopGroup{{{&stop, also_stop, nullptr}}}, true, true, known_no_mate_plies);
 }
 
-TsumeDfpnSearch::Result TsumeDfpnSearch::search(const Position& position, Color attacker, int max_plies,
-                                                int time_limit_ms, const std::atomic_bool& stop,
-                                                const std::atomic_bool* also_stop, bool want_line,
-                                                bool direct_bounded, int known_no_mate_plies) {
-    using Clock = std::chrono::steady_clock;
-    position_ = position;
-    attacker_ = attacker;
-    stop_ = &stop;
-    also_stop_ = also_stop;
-    table_.begin_search(options_.keep_conclusions_across_solves);
-    moves_.resize(static_cast<std::size_t>(kMaxPlies) + 1);
-    children_.resize(static_cast<std::size_t>(kMaxPlies) + 1);
-    nodes_ = 0;
-    prev_run_max_plies_ = -1;
-    sync_state_.reset();
+Result TsumeDfpnSearch::solve_with_stops(const Position& position, Color attacker, int max_plies,
+                                         int time_limit_ms, const StopGroup& stops, bool want_line,
+                                         bool direct_bounded, int known_no_mate_plies) {
+    if (stops.is_stopped()) {
+        Result cancelled;
+        cancelled.status = Status::Cancelled;
+        return cancelled;
+    }
+    DfpnCore core(table_, workspace_, options_, position, attacker, stops, node_limit_, use_learned_order_);
 
-    const TimePoint start = Clock::now();
-    const TimePoint deadline = time_limit_ms > 0 ? start + std::chrono::milliseconds(time_limit_ms)
-                                                 : TimePoint::max();
-    const bool bounded = max_plies >= 0 && max_plies <= kMaxPlies;
+    const Clock::time_point start = Clock::now();
+    const Clock::time_point deadline =
+        time_limit_ms > 0 ? start + std::chrono::milliseconds(time_limit_ms) : Clock::time_point::max();
+    const bool bounded = max_plies >= 0 && max_plies <= tsume_proof::kMaxDepth;
 
     Result result;
     if (bounded && max_plies == 0) {
-        result = run(0, deadline, false);
+        result = core.run_at(position, 0, deadline, false);
     } else if (bounded && direct_bounded) {
         // 短予算・手数制限付き探索: 既知不詰手数 + 2 から 2 手刻みで段階的に上限を引き上げ、
         // 同一 ProofTable の証明駒・反証駒優越表を引き継ぎながら最短詰みを直接確定する。
-        const bool attack_root = position_.side_to_move() == attacker_;
+        const bool attack_root = position.side_to_move() == attacker;
         int start_plies = known_no_mate_plies > 0 ? known_no_mate_plies + 2 : (attack_root ? 1 : 0);
         if ((start_plies % 2) != (attack_root ? 1 : 0)) ++start_plies;
         int proven_no_mate = known_no_mate_plies;
         for (int bound = start_plies; bound <= max_plies; bound += 2) {
-            result = run(bound, deadline, false);
+            result = core.run_at(position, bound, deadline, false);
             if (result.status != Status::TooLong) break;
             proven_no_mate = bound;
         }
@@ -148,949 +1129,49 @@ TsumeDfpnSearch::Result TsumeDfpnSearch::search(const Position& position, Color 
     } else {
         // 1) 手数を限らずに調べる（何手かけても詰まないことは、こちらが早く分かる）。
         //    手数を限るときは、短い時間（100ms 以下）でも 2) に時間を残すため、全体の半分までに抑える。
-        TimePoint first_deadline = deadline;
+        Clock::time_point first_deadline = deadline;
         if (bounded && time_limit_ms > 0) {
             const int half_budget = std::max(1, time_limit_ms / 2);
             const int share =
                 std::min(half_budget, std::max(time_limit_ms / kUnlimitedShare, kUnlimitedMinMs));
             first_deadline = std::min(deadline, start + std::chrono::milliseconds(share));
         }
-        result = run(kUnlimited, first_deadline, false);
-        if (root_bound_tightened_ && options_.shared_best_plies) {
+        result = core.run_at(position, kUnlimited, first_deadline, false);
+        if (core.root_bound_tightened() && options_.shared_best_plies) {
             const int best = options_.shared_best_plies->load(std::memory_order_acquire);
             if (best > 0 && best < kUnlimited) {
                 const int target = bounded ? std::min(max_plies, best) : best;
-                result = run(target, deadline, false);
+                result = core.run_at(position, target, deadline, false);
             }
         }
         const bool too_long_proof =
             result.status == Status::Mate && max_plies >= 0 && result.plies > max_plies;
         if (bounded && (too_long_proof || result.status == Status::Unknown)) {
             // 2) 手数の上限までに詰むかを調べる。1) の詰み・不詰の結論は引き継ぐ。
-            result = run(max_plies, deadline, false);
+            result = core.run_at(position, max_plies, deadline, false);
         } else if (too_long_proof) {
             result = Result{};
-        } else if (result.status == Status::Unknown && !aborted_) {
+        } else if (result.status == Status::Unknown && !core.aborted()) {
             // 時間は残っているのに結論が出なかった（深さの上限で詰みと仮定した局面に頼った）:
             // 深さの上限までの手数で調べ直す。
-            result = run(kMaxPlies, deadline, false);
+            result = core.run_at(position, tsume_proof::kMaxDepth, deadline, false);
             if (result.status == Status::TooLong) result = Result{};
         }
     }
+
     if (result.status == Status::Mate) {
-        publish_best_plies(result.plies);
+        core.publish_best_plies(result.plies);
         // 3) 最短の手数と、最初の手を確かめる。
-        const Settled settled = settle(result.plies, result.move, deadline, known_no_mate_plies);
+        ShortestLineResolver resolver(core);
+        const Settled settled =
+            resolver.settle(position, result.plies, result.move, deadline, known_no_mate_plies);
         if (settled == Settled::Cancelled) result.status = Status::Cancelled;
-        result.exact = settled == Settled::Exact;
-        if (want_line && result.exact) follow_line(result, deadline);
+        result.exact = (settled == Settled::Exact);
+        if (want_line && result.exact) resolver.follow_line(position, result, deadline);
     }
-    result.nodes = nodes_;
-    result.discarded_verdicts = table_.discarded_verdicts();
+    result.nodes = core.nodes();
+    result.discarded_verdicts = core.discarded_verdicts();
     return result;
-}
-
-TsumeDfpnSearch::Result TsumeDfpnSearch::run(int max_plies, TimePoint deadline, bool from_settle) {
-    const bool prev_bounded = prev_run_max_plies_ >= 0 && prev_run_max_plies_ < kUnlimited;
-    const bool now_bounded = max_plies >= 0 && max_plies < kUnlimited;
-    const bool keep_prev = options_.use_settle_prev_pn_prior && from_settle && prev_bounded && now_bounded;
-
-    max_plies_ = max_plies;
-    deadline_ = deadline;
-    use_prev_est_ = keep_prev;
-    table_.begin_run(keep_prev);
-    aborted_ = false;
-    cancelled_ = false;
-    root_bound_tightened_ = false;
-    root_reply_ = Move{};
-    if (options_.lemma_hub) {
-        sync_state_.sync_into(*options_.lemma_hub, options_.worker_id, table_);
-    }
-
-    Result result;
-    check_limits();
-    const Visit root = aborted_ ? Visit{} : visit({kInfinite, kInfinite}, 0, site_of(position_), Move{});
-    prev_run_max_plies_ = max_plies;
-    if (cancelled_) {
-        result.status = Status::Cancelled;
-    } else if (aborted_) {
-        result.status = Status::Unknown;
-    } else if (root.numbers.dn == 0 && root.disproof.dependencies.none()) {
-        result.status = root.disproof.limited ? Status::TooLong : Status::NoMate;
-        result.move = root_reply_;
-        if (!result.move.is_valid() && position_.side_to_move() != attacker_) {
-            std::vector<Move> replies;
-            position_.generate_legal_moves(replies);
-            if (!replies.empty()) result.move = replies.front();
-        }
-    } else if (root.numbers.pn == 0 && root.length < kAssumedLength) {
-        result.status = Status::Mate;
-        result.plies = root.length;
-        result.move = root_reply_;
-    }
-    return result;
-}
-
-TsumeDfpnSearch::Settled TsumeDfpnSearch::settle(int& plies, Move& move, TimePoint deadline,
-                                                 int known_no_mate_plies) {
-    return position_.side_to_move() == attacker_ ? settle_attack(plies, move, deadline, known_no_mate_plies)
-                                                 : settle_defense(plies, move, deadline);
-}
-
-// 攻方手番の局面: 証明した手数より 2 手短い手数では詰まないことを確かめ、詰んだらその手数からやり直す
-TsumeDfpnSearch::Settled TsumeDfpnSearch::settle_attack(int& plies, Move& move, TimePoint deadline,
-                                                        int known_no_mate_plies) {
-    Settled settled = Settled::Exact;
-    while (plies > 1 && plies - 2 > known_no_mate_plies) {
-        const Result shorter = run(plies - 2, deadline, true);
-        if (shorter.status == Status::TooLong || shorter.status == Status::NoMate) break;
-        if (shorter.status != Status::Mate) {
-            settled = shorter.status == Status::Cancelled ? Settled::Cancelled : Settled::Unverified;
-            break;
-        }
-        plies = shorter.plies;
-        publish_best_plies(plies);
-    }
-    if (!find_mating_move(plies, move) && settled == Settled::Exact) settled = Settled::Unverified;
-    return settled;
-}
-
-// 玉方手番の局面: 証明した手順がいちばん長い応手を選び、その後の局面がそれより 2 手短くは詰まないことを確かめる。
-// 短く詰んだら、その応手の長さを直して選び直す
-TsumeDfpnSearch::Settled TsumeDfpnSearch::settle_defense(int& plies, Move& move, TimePoint deadline) {
-    std::vector<Move> replies;
-    position_.generate_legal_moves(replies);
-    if (replies.empty()) {
-        plies = 0;
-        return Settled::Exact;
-    }
-    std::vector<int> lengths;
-    lengths.reserve(replies.size());
-    for (const Move& reply : replies) {
-        MoveUndo undo;
-        position_.make_move(reply, undo);
-        int length = proven_length(position_);
-        if (length == kNoLength && plies > 0) {
-            // 並列共有証明で子展開を省いた局面は、残手数上限 plies - 1 で子の証明を補完する
-            const Result sub = run(plies - 1, deadline, false);
-            if (sub.status == Status::Cancelled) {
-                position_.unmake_move(reply, undo);
-                return Settled::Cancelled;
-            }
-            if (sub.status == Status::Mate) length = proven_length(position_);
-        }
-        position_.unmake_move(reply, undo);
-        if (length == kNoLength) return Settled::Unverified;
-        lengths.push_back(length);
-    }
-    while (true) {
-        const std::size_t longest = static_cast<std::size_t>(
-            std::max_element(lengths.begin(), lengths.end()) - lengths.begin());
-        move = replies[longest];
-        plies = 1 + lengths[longest];
-        if (lengths[longest] <= 1) return Settled::Exact;
-        MoveUndo undo;
-        position_.make_move(replies[longest], undo);
-        const Result shorter = run(lengths[longest] - 2, deadline, false);
-        position_.unmake_move(replies[longest], undo);
-        if (shorter.status == Status::TooLong || shorter.status == Status::NoMate) return Settled::Exact;
-        if (shorter.status == Status::Cancelled) return Settled::Cancelled;
-        if (shorter.status != Status::Mate) return Settled::Unverified;
-        lengths[longest] = shorter.plies;
-    }
-}
-
-// 攻方手番の局面で、plies 手より短く詰む王手のうち、後の局面の詰みがいちばん短いもの
-bool TsumeDfpnSearch::find_mating_move(int plies, Move& move) {
-    std::vector<Move> checks;
-    position_.generate_checking_moves(checks);
-    int shortest = plies;
-    bool found = false;
-    for (const Move& check : checks) {
-        MoveUndo undo;
-        position_.make_move(check, undo);
-        const int length = proven_length(position_);
-        position_.unmake_move(check, undo);
-        if (length >= shortest) continue;
-        shortest = length;
-        move = check;
-        found = true;
-    }
-    return found;
-}
-
-// 最短の手数を確かめた詰みの、詰みまでの手順をたどる。position_ は手順の先へ進めたままにする
-void TsumeDfpnSearch::follow_line(Result& result, TimePoint deadline) {
-    std::vector<Move> line;
-    int plies = result.plies;
-    Move move = result.move;
-    while (true) {
-        if (!move.is_valid()) return;
-        line.push_back(move);
-        position_.do_move(move);
-        if (--plies <= 0) break;
-        if (position_.side_to_move() == attacker_) {
-            if (!find_mating_move(plies, move)) {
-                // 並列共有証明で子展開を省いた攻方局面は、残手数上限 plies で詰み手を補完する
-                const Result sub = run(plies, deadline, false);
-                if (sub.status == Status::Cancelled) result.status = Status::Cancelled;
-                if (sub.status != Status::Mate || !find_mating_move(plies, move)) return;
-            }
-            continue;
-        }
-        int length = plies;
-        const Settled settled = settle_defense(length, move, deadline);
-        if (settled == Settled::Cancelled) result.status = Status::Cancelled;
-        if (settled != Settled::Exact || length != plies) return;
-    }
-    result.line = std::move(line);
-}
-
-void TsumeDfpnSearch::publish_best_plies(int plies) {
-    if (!options_.shared_best_plies) return;
-    int prev = options_.shared_best_plies->load(std::memory_order_relaxed);
-    while (plies < prev &&
-           !options_.shared_best_plies->compare_exchange_weak(prev, plies, std::memory_order_release)) {
-    }
-}
-
-void TsumeDfpnSearch::check_limits() {
-    if (stop_->load(std::memory_order_relaxed) ||
-        (also_stop_ != nullptr && also_stop_->load(std::memory_order_relaxed))) {
-        aborted_ = true;
-        cancelled_ = true;
-    } else if ((node_limit_ > 0 && nodes_ >= node_limit_) ||
-               std::chrono::steady_clock::now() >= deadline_) {
-        aborted_ = true;
-    } else if (options_.shared_best_plies && max_plies_ == kUnlimited) {
-        const int best = options_.shared_best_plies->load(std::memory_order_relaxed);
-        if (best > 0 && best < kUnlimited) {
-            aborted_ = true;
-            root_bound_tightened_ = true;
-        }
-    }
-}
-
-int TsumeDfpnSearch::total_hand_count(int kind) const {
-    const PieceType pt = hand_piece(kind);
-    return position_.hand_count(attacker_, pt) + position_.hand_count(opposite(attacker_), pt);
-}
-
-TsumeDfpnSearch::Hand TsumeDfpnSearch::compute_attack_leaf_disproof_hand(const Site& site) const {
-    Hand dh = site.hand;
-    const int def_king_sq = position_.find_king(opposite(attacker_));
-    if (def_king_sq < 0) return dh;
-    const Bitboard empty = ~position_.occupied();
-    for (int k = 0; k < Hand::kKinds; ++k) {
-        if (site.hand.count(k) != 0) continue;
-        const int tot = total_hand_count(k);
-        if (tot == 0) continue;
-        const PieceType pt = hand_piece(k);
-        if ((position_.check_targets(pt, attacker_, def_king_sq, position_.occupied()) & empty).none()) {
-            dh.set(k, tot);
-        }
-    }
-    return dh;
-}
-
-TsumeDfpnSearch::Hand TsumeDfpnSearch::compute_attack_node_disproof_hand(const Site& site, int depth) const {
-    const auto& moves = moves_[static_cast<std::size_t>(depth)];
-    const auto& children = children_[static_cast<std::size_t>(depth)];
-    const int def_king_sq = position_.find_king(opposite(attacker_));
-    const Bitboard empty = ~position_.occupied();
-
-    Hand dh;
-    for (int k = 0; k < Hand::kKinds; ++k) {
-        const int cur = site.hand.count(k);
-        const int max_total = total_hand_count(k);
-        int limit_k = max_total;
-        if (limit_k > cur) {
-            for (std::size_t j = 0; j < children.size(); ++j) {
-                int child_allowed = children[j].disproof_hand.count(k);
-                const Move& mv = moves[j];
-                if (mv.drop) {
-                    if (hand_kind(mv.piece) == k) child_allowed = std::min(max_total, child_allowed + 1);
-                } else {
-                    const int cap = position_.piece_at(mv.to);
-                    if (cap != 0 && hand_kind(piece_type(cap)) == k) {
-                        child_allowed = std::max(0, child_allowed - 1);
-                    }
-                }
-                if (child_allowed < limit_k) limit_k = child_allowed;
-                if (limit_k <= cur) {
-                    limit_k = cur;
-                    break;
-                }
-            }
-        }
-        if (cur == 0 && limit_k > 0 && def_king_sq >= 0) {
-            const PieceType pt = hand_piece(k);
-            if ((position_.check_targets(pt, attacker_, def_king_sq, position_.occupied()) & empty).any()) {
-                limit_k = 0;
-            }
-        }
-        dh.set(k, std::clamp(limit_k, cur, max_total));
-    }
-    return dh;
-}
-
-TsumeDfpnSearch::Hand TsumeDfpnSearch::compute_defense_disproof_hand(const Site& site, int depth,
-                                                                     const Tally& totals) const {
-    const Move& ref_mv = moves_[static_cast<std::size_t>(depth)][totals.refuter];
-    Hand dh = totals.disproof_hand;
-    if (ref_mv.drop) {
-        const int dk = hand_kind(ref_mv.piece);
-        const int cap = std::max(0, total_hand_count(dk) - 1);
-        if (dh.count(dk) > cap) dh.set(dk, cap);
-    }
-    for (int k = 0; k < Hand::kKinds; ++k) {
-        const int max_t = total_hand_count(k);
-        const int cur = site.hand.count(k);
-        dh.set(k, std::clamp(dh.count(k), cur, max_t));
-    }
-    return dh;
-}
-
-std::uint32_t TsumeDfpnSearch::attack_initial_pn(const Move& move, int king_row, int king_col,
-                                                 const Move& prev_move, bool prev_was_non_king) const {
-    if (options_.attack_pn_variant == 3) return 1;
-    const int cheb = std::max(std::abs(square_row(move.to) - king_row),
-                              std::abs(square_col(move.to) - king_col));
-    int score = 0;
-    if (cheb <= 1) score -= (options_.attack_pn_variant == 1 ? 6 : 4);
-    else if (move.drop && cheb >= 2) score += 4 + (cheb - 2);
-    else score += cheb;
-
-    // 非玉因果鎖: 直前の玉方手（玉移動以外）が関与したマスを消費する王手を最優先
-    if (prev_was_non_king) {
-        if (move.to == prev_move.to) score -= 4;
-        else if (!prev_move.drop &&
-                 (move.to == prev_move.from || (!move.drop && move.from == prev_move.from))) {
-            score -= 2;
-        }
-    }
-    // 成り王手・捕獲王手を優先
-    if (!move.drop) {
-        const int tactical_bonus = (options_.attack_pn_variant == 2 ? 3 : 2);
-        if (move.promote) score -= tactical_bonus;
-        if (position_.piece_at(move.to) != 0) score -= tactical_bonus;
-    }
-    if (score >= 5) return 3;
-    if (score >= 1) return 2;
-    return 1;
-}
-
-TsumeDfpnSearch::Visit TsumeDfpnSearch::visit(Numbers limit, int depth, const Site& site, Move prev_move) {
-    const std::uint64_t start_nodes = nodes_;
-    ++nodes_;
-    if (node_limit_ > 0 && nodes_ >= node_limit_) {
-        aborted_ = true;
-        return {};
-    }
-    if ((nodes_ & 1023) == 0) check_limits();
-    if (options_.lemma_hub && (nodes_ & options_.sync_interval_mask) == 0) {
-        sync_state_.sync_into(*options_.lemma_hub, options_.worker_id, table_);
-    }
-    if (aborted_) return {};
-
-    const bool attack = position_.side_to_move() == attacker_;
-    const int remaining = remaining_at(depth);
-    Visit out_of_plies;
-    out_of_plies.numbers = {kInfinite, 0};
-    out_of_plies.disproof.limited = true;
-    out_of_plies.disproof_hand = site.hand;
-    if (attack && remaining <= 0) return out_of_plies;
-
-    const std::uint64_t key = key_of(position_);
-    Visit known;
-    if (depth > 0 && concluded(key, site, remaining, known)) return known;
-
-    // 玉方手番で残り手数 <= 1: 合法手が 1 つでもあれば次手残り 0 で即不詰、無ければ 0 手詰み
-    if (!attack && depth > 0 && remaining <= 1) {
-        if (!position_.has_legal_move()) {
-            Visit leaf;
-            if (position_.is_in_check(position_.side_to_move())) {
-                leaf.numbers = {0, kInfinite};
-                leaf.proof_hand = with_defender_limits(Hand{}, site.hand);
-                store_proof(site, leaf.proof_hand, 0, 1);
-            } else {
-                store_refutation(site, site.hand, false, remaining, 1);
-                leaf.numbers = {kInfinite, 0};
-                leaf.disproof_hand = site.hand;
-            }
-            return leaf;
-        }
-        store_refutation(site, site.hand, true, remaining, 1);
-        return out_of_plies;
-    }
-
-    std::vector<Move>& moves = moves_[static_cast<std::size_t>(depth)];
-    if (attack) {
-        position_.generate_checking_moves(moves);
-    } else {
-        position_.generate_legal_moves(moves);
-    }
-
-    if (moves.empty()) {
-        Visit leaf;
-        if (!attack && position_.is_in_check(position_.side_to_move())) {
-            leaf.numbers = {0, kInfinite};
-            leaf.proof_hand = with_defender_limits(Hand{}, site.hand);
-            store_proof(site, leaf.proof_hand, 0, 1);
-        } else {
-            leaf.disproof_hand = attack ? compute_attack_leaf_disproof_hand(site) : site.hand;
-            store_refutation(site, leaf.disproof_hand, false, remaining, 1);
-            leaf.numbers = {kInfinite, 0};
-        }
-        return leaf;
-    }
-    if (remaining <= 0) {
-        store_refutation(site, site.hand, true, 0, 1);
-        return out_of_plies;
-    }
-    if (depth >= kMaxPlies) {
-        // 深さの上限: 詰みと仮定する（手数は分からない。手数を限らない探索の間だけ使う）
-        table_.store_estimate(key, estimate_depth(depth), {0, kInfinite});
-        Visit assumed;
-        assumed.numbers = {0, kInfinite};
-        assumed.length = kAssumedLength;
-        return assumed;
-    }
-
-    // 攻方の最後の王手（玉方が応じた後は指せない）の後の局面は、訪ねずに、ここで詰みかどうかだけを確かめる
-    const bool last_check = attack && remaining <= 2;
-    if (last_check && moves.size() < kEagerLastChecks && moves.size() >= limit.dn) {
-        const Numbers estimate{1, static_cast<std::uint32_t>(moves.size())};
-        table_.store_estimate(key, estimate_depth(depth), estimate);
-        Visit unresolved;
-        unresolved.numbers = estimate;
-        return unresolved;
-    }
-
-    std::vector<Child>& children = children_[static_cast<std::size_t>(depth)];
-    prepare_children(site, depth, attack, last_check, prev_move, moves, children);
-    const Tally current = search_children(key, depth, attack, limit, moves, children);
-    if (aborted_) return {};
-    return conclude(key, site, depth, attack, current, nodes_ - start_nodes);
-}
-
-void TsumeDfpnSearch::prepare_children(const Site& site, int depth, bool attack, bool last_check,
-                                       Move prev_move, const std::vector<Move>& moves,
-                                       std::vector<Child>& children) {
-    children.assign(moves.size(), Child{});
-    const Color defender = opposite(attacker_);
-    const int def_king_sq = position_.find_king(defender);
-    const int king_row = def_king_sq >= 0 ? square_row(def_king_sq) : 0;
-    const int king_col = def_king_sq >= 0 ? square_col(def_king_sq) : 0;
-    const bool prev_was_non_king =
-        prev_move.is_valid() && (prev_move.drop || prev_move.to != def_king_sq);
-    const bool rank_checks = use_learned_order_ && options_.attack_pn_variant == 0 &&
-                             attack && !last_check && moves.size() > 1 && def_king_sq >= 0;
-    int highest_priority = std::numeric_limits<int>::min();
-    for (std::size_t i = 0; i < moves.size(); ++i) {
-        const Move& move = moves[i];
-        const int captured = position_.piece_at(move.to);
-        MoveUndo undo;
-        position_.make_move(move, undo);
-        children[i].key = key_of(position_);
-        children[i].site = site_after(site, move, captured, attack);
-        const bool mated = last_check && judge_after_last_check(children[i]);
-        position_.unmake_move(move, undo);
-        if (mated) {
-            children.resize(i + 1);
-            break;
-        }
-        if (last_check) continue;
-        if (rank_checks) {
-            const int priority = tsume_ordering::score(move, captured, def_king_sq, attacker_);
-            children[i].check_priority = static_cast<std::int16_t>(std::clamp(priority, -32767, 32767));
-        }
-        bool prev_est_used = false;
-        if (look_up(children[i], !attack, depth + 1, prev_est_used)) {
-            // 攻方は即詰み（length == 0）のみ即打ち切り（より短い既知証明の見逃しや仮定詰み短絡を防ぐ）。
-            // 玉方は無条件・手数無制限の不詰が見つかれば残りの応手展開を省ける。
-            if ((attack && children[i].numbers.pn == 0 && children[i].length == 0) ||
-                (!attack && children[i].numbers.dn == 0 &&
-                 children[i].disproof.dependencies.none() && !children[i].disproof.limited)) {
-                children.resize(i + 1);
-                break;
-            }
-            continue;
-        }
-        if (!prev_est_used) {
-            if (!attack) {
-                if (move.drop) {
-                    std::uint32_t dn = 1 + kDropWeight * static_cast<std::uint32_t>(hand_kind(move.piece));
-                    if (options_.unguarded_drop_penalty > 0 &&
-                        !position_.is_square_attacked(move.to, defender)) {
-                        dn += options_.unguarded_drop_penalty;
-                    }
-                    children[i].numbers.dn = dn;
-                } else if (captured == 0 && def_king_sq >= 0 && move.from != def_king_sq) {
-                    children[i].numbers.dn = 2;
-                }
-            } else if (rank_checks) {
-                children[i].unvisited_check = true;
-                highest_priority = std::max<int>(highest_priority, children[i].check_priority);
-            } else if (def_king_sq >= 0) {
-                children[i].numbers.pn =
-                    attack_initial_pn(move, king_row, king_col, prev_move, prev_was_non_king);
-            }
-        }
-    }
-    // 新規の王手で最も有望なものの証明数を 1 とする。学習スコアは対数尤度を
-    // 64 倍した整数で、1 単位離れるごとに証明数を足す（最大 4）。表から得た値は優先する。
-    if (rank_checks) {
-        for (Child& child : children) {
-            if (child.unvisited_check) {
-                const int gap = (highest_priority - child.check_priority) / 64;
-                child.numbers.pn = static_cast<std::uint32_t>(1 + std::min(3, gap));
-            }
-        }
-    }
-}
-
-TsumeDfpnSearch::Tally TsumeDfpnSearch::search_children(std::uint64_t key, int depth, bool attack,
-                                                        Numbers limit, const std::vector<Move>& moves,
-                                                        std::vector<Child>& children) {
-    table_.on_path().push(key, depth);
-    Tally current;
-    const bool use_pigou = (options_.congestion != nullptr && depth <= options_.pigou_depth_limit);
-    while (true) {
-        current = tally(children, attack, depth, limit);
-        const Numbers numbers = current.numbers;
-        if (numbers.pn == 0 || numbers.dn == 0 || numbers.pn >= limit.pn || numbers.dn >= limit.dn) break;
-
-        // 次に調べる子には、2 番目の子の見積もりを少し超えるまでの余裕を渡す
-        std::uint32_t until_second = kInfinite;
-        if (current.second < kInfinite) {
-            const std::uint64_t bonus =
-                options_.margin_div > 0
-                    ? static_cast<std::uint64_t>(current.second) / static_cast<std::uint64_t>(options_.margin_div)
-                    : 0;
-            until_second = saturated(std::uint64_t{current.second} + 1 + bonus, kInfinite);
-        }
-        Numbers child_limit;
-        if (attack) {
-            const std::uint32_t min_prog = saturated(
-                std::uint64_t{current.best_numbers.pn} + 1 + current.best_numbers.pn / 2, kInfinite);
-            child_limit.pn = std::min(limit.pn, use_pigou ? std::max(until_second, min_prog) : until_second);
-            child_limit.dn =
-                saturated(std::uint64_t{limit.dn} - numbers.dn + current.best_numbers.dn, kInfinite);
-        } else {
-            const std::uint32_t min_prog = saturated(
-                std::uint64_t{current.best_numbers.dn} + 1 + current.best_numbers.dn / 2, kInfinite);
-            child_limit.pn =
-                saturated(std::uint64_t{limit.pn} - numbers.pn + current.best_numbers.pn, kInfinite);
-            child_limit.dn = std::min(limit.dn, use_pigou ? std::max(until_second, min_prog) : until_second);
-        }
-        const Move move = moves[current.best];
-        const std::uint64_t child_key = children[current.best].key;
-        if (use_pigou) options_.congestion->enter(child_key);
-        MoveUndo undo;
-        position_.make_move(move, undo);
-        const Visit child = visit(child_limit, depth + 1, children[current.best].site, move);
-        position_.unmake_move(move, undo);
-        if (use_pigou) options_.congestion->leave(child_key);
-        if (aborted_) break;
-        Child& visited = children[current.best];
-        visited.numbers = child.numbers;
-        visited.length = child.length;
-        visited.proof_hand = child.proof_hand;
-        visited.disproof_hand = child.disproof_hand;
-        visited.disproof = child.disproof;
-    }
-    table_.on_path().pop(key);
-    return current;
-}
-
-// 攻方の最後の王手の後の局面（position_ はその局面）。詰んでいれば true
-bool TsumeDfpnSearch::judge_after_last_check(Child& child) {
-    const bool has_reply = position_.has_legal_move();
-    if (!has_reply && position_.is_in_check(position_.side_to_move())) {
-        child.numbers = {0, kInfinite};
-        child.length = 0;
-        child.proof_hand = with_defender_limits(Hand{}, child.site.hand);
-        store_proof(child.site, child.proof_hand, 0, 1);
-        return true;
-    }
-    child.numbers = {kInfinite, 0};
-    child.disproof.limited = has_reply;
-    child.disproof_hand = child.site.hand;
-    return false;
-}
-
-// 局面の結論（詰み・不詰）がもう分かっていれば true
-bool TsumeDfpnSearch::concluded(std::uint64_t key, const Site& site, int remaining, Visit& result) const {
-    if (const Proof* proof = table_.find_proof(site, remaining)) {
-        result.numbers = {0, kInfinite};
-        result.length = proof->length;
-        result.proof_hand = proof->hand;
-        return true;
-    }
-    if (const tsume_proof::Refutation* ref = table_.find_refutation(site, remaining)) {
-        result.numbers = {kInfinite, 0};
-        result.disproof.limited = (ref->valid_up_to != kRefutedAlways);
-        result.disproof_hand = ref->hand;
-        return true;
-    }
-    if (max_plies_ == kUnlimited) {
-        if (const Verdict* verdict = table_.find_verdict(key); verdict && verdict->assumed_mate) {
-            result.numbers = {0, kInfinite};
-            result.length = kAssumedLength;
-            result.proof_hand = site.hand;
-            return true;
-        }
-    }
-    return false;
-}
-
-// 子の局面の結論か見積もりを表から引く。どちらも無ければ false（見積もりは初期値のまま）
-bool TsumeDfpnSearch::look_up(Child& child, bool child_attacks, int child_depth, bool& prev_est_used) const {
-    prev_est_used = false;
-    const int remaining = remaining_at(child_depth);
-    Visit known;
-    if (concluded(child.key, child.site, remaining, known)) {
-        child.numbers = known.numbers;
-        child.length = known.length;
-        child.proof_hand = known.proof_hand;
-        child.disproof_hand = known.disproof_hand;
-        child.disproof = known.disproof;
-        return true;
-    }
-    child.numbers = {kInfinite, 0};
-    child.disproof_hand = child.site.hand;
-    if (child_attacks && remaining <= 0) {
-        child.disproof.limited = true;
-        return true;
-    }
-    if (const int* on_path = table_.on_path().find(child.key)) {
-        // 手順の途中の局面に戻る: 局面の繰り返しとして不詰に数える
-        child.disproof.dependencies.add(child.key, *on_path);
-        return true;
-    }
-    if (table_.recall_path_disproof(child.key, remaining, child.disproof)) return true;
-    child.numbers = {};
-    const int ed = estimate_depth(child_depth);
-    if (use_prev_est_) {
-        bool is_prev = false;
-        if (const Numbers* est = table_.find_estimate_or_prev(child.key, ed, is_prev)) {
-            if (!is_prev) {
-                child.numbers = *est;
-                if (est->pn == 0) child.length = kAssumedLength;
-                return true;
-            }
-            if (est->pn > 0 && est->pn < kInfinite) {
-                child.numbers = Numbers{std::max<std::uint32_t>(1, (est->pn + 1) / 2), 1};
-                prev_est_used = true;
-                return false;
-            }
-        }
-        return false;
-    }
-    if (const Numbers* estimate = table_.find_estimate(child.key, ed)) {
-        child.numbers = *estimate;
-        if (estimate->pn == 0) child.length = kAssumedLength;
-        return true;
-    }
-    return false;
-}
-
-void TsumeDfpnSearch::select_pigou_best_child(const std::vector<Child>& children, bool attack,
-                                              Numbers limit, Tally& result) const {
-    const std::uint32_t limit_val = attack ? limit.pn : limit.dn;
-    const bool use_tie = (options_.tie_break_seed != 0);
-    const bool rank_checks = use_learned_order_ && options_.attack_pn_variant == 0 && attack;
-    std::uint64_t best_eff = std::uint64_t{kInfinite} * 16ULL + 1;
-    std::uint64_t second_eff = best_eff;
-    std::uint64_t best_tie = 0;
-
-    for (std::size_t i = 0; i < children.size(); ++i) {
-        const Numbers numbers = children[i].numbers;
-        const std::uint32_t value = attack ? numbers.pn : numbers.dn;
-        std::uint64_t eff = value;
-        if (value >= limit_val) {
-            // 閾値到達済みの子は選ばない（停止性保証）
-            eff = std::uint64_t{kInfinite} * 8ULL + value;
-        } else if (value > 0 && value < kInfinite) {
-            if (const std::uint32_t active = options_.congestion->load(children[i].key); active > 0) {
-                eff = std::uint64_t{value} * (1ULL + std::uint64_t{active} * options_.pigou_mult) +
-                      std::uint64_t{active} * options_.pigou_add;
-            }
-        }
-        if (eff < best_eff) {
-            second_eff = best_eff;
-            best_eff = eff;
-            result.best = i;
-            result.best_numbers = numbers;
-            if (use_tie) best_tie = tie_hash(children[i].key, options_.tie_break_seed);
-        } else if (eff == best_eff && use_tie) {
-            second_eff = best_eff;
-            if (const std::uint64_t h = tie_hash(children[i].key, options_.tie_break_seed); h < best_tie) {
-                best_tie = h;
-                result.best = i;
-                result.best_numbers = numbers;
-            }
-        } else if (eff == best_eff && rank_checks) {
-            second_eff = best_eff;
-            if (children[i].check_priority > children[result.best].check_priority) {
-                result.best = i;
-                result.best_numbers = numbers;
-            }
-        } else if (eff < second_eff) {
-            second_eff = eff;
-        }
-    }
-    result.second = static_cast<std::uint32_t>(std::min<std::uint64_t>(second_eff, kInfinite + 1));
-}
-
-TsumeDfpnSearch::Tally TsumeDfpnSearch::tally(const std::vector<Child>& children, bool attack,
-                                              int depth, Numbers limit) const {
-    Tally result;
-    result.second = kInfinite + 1;
-    std::uint64_t sum_pn = 0;
-    std::uint64_t sum_dn = 0;
-    std::uint32_t min_pn = kInfinite;
-    std::uint32_t min_dn = kInfinite;
-    std::uint32_t best = kInfinite + 1;
-    std::uint64_t best_tie = 0;
-    const bool use_tie = (options_.tie_break_seed != 0);
-    const bool rank_checks = use_learned_order_ && options_.attack_pn_variant == 0 && attack;
-    const bool use_pigou = (options_.congestion != nullptr && depth <= options_.pigou_depth_limit);
-    bool any_proven = false;
-    bool any_disproven = false;
-    int shortest = 0;
-    int longest = 0;
-    for (std::size_t i = 0; i < children.size(); ++i) {
-        const Numbers numbers = children[i].numbers;
-        const int length = children[i].length;
-        const Disproof& disproof = children[i].disproof;
-        sum_pn += numbers.pn;
-        sum_dn += numbers.dn;
-        min_pn = std::min(min_pn, numbers.pn);
-        min_dn = std::min(min_dn, numbers.dn);
-        if (numbers.pn == 0) {
-            if (!any_proven || length < shortest) {
-                shortest = length;
-                result.shortest = i;
-            }
-            if (!any_proven || length > longest) {
-                longest = length;
-                result.longest = i;
-            }
-            any_proven = true;
-        }
-        if (numbers.dn == 0) {
-            if (attack) {
-                // 攻方手番の不詰は、全部の王手の不詰に頼る
-                result.disproof.dependencies.merge(disproof.dependencies);
-                result.disproof.limited |= disproof.limited;
-            } else {
-                // 玉方手番の不詰は、1 つの応手に頼る。頼るものの少ない応手を選ぶ
-                const Disproof& chosen = result.disproof;
-                const bool independent = disproof.dependencies.none();
-                const bool chosen_independent = chosen.dependencies.none();
-                bool better = !any_disproven;
-                if (!better && independent != chosen_independent) {
-                    better = independent;
-                } else if (!better && disproof.limited != chosen.limited) {
-                    better = !disproof.limited;
-                } else if (!better && !independent) {
-                    better = disproof.dependencies.shallowest > chosen.dependencies.shallowest;
-                }
-                if (better) {
-                    result.disproof = disproof;
-                    result.refuter = i;
-                    result.disproof_hand = children[i].disproof_hand;
-                }
-            }
-            any_disproven = true;
-        }
-        if (!use_pigou) {
-            const std::uint32_t value = attack ? numbers.pn : numbers.dn;
-            if (value < best) {
-                result.second = best;
-                best = value;
-                result.best = i;
-                result.best_numbers = numbers;
-                if (use_tie) best_tie = tie_hash(children[i].key, options_.tie_break_seed);
-            } else if (value == best && use_tie) {
-                const std::uint64_t h = tie_hash(children[i].key, options_.tie_break_seed);
-                result.second = best;
-                if (h < best_tie) {
-                    best_tie = h;
-                    result.best = i;
-                    result.best_numbers = numbers;
-                }
-            } else if (value == best && rank_checks) {
-                result.second = best;
-                if (children[i].check_priority > children[result.best].check_priority) {
-                    result.best = i;
-                    result.best_numbers = numbers;
-                }
-            } else if (value < result.second) {
-                result.second = value;
-            }
-        }
-    }
-    if (use_pigou) select_pigou_best_child(children, attack, limit, result);
-    result.numbers = attack ? Numbers{min_pn, saturated(sum_dn, kInfinite)}
-                            : Numbers{saturated(sum_pn, kInfinite), min_dn};
-    result.length = std::min<int>(kAssumedLength, 1 + (attack ? shortest : longest));
-    return result;
-}
-
-// 子の局面を調べ終えた局面の結論を表に覚え、親に返す値を作る
-TsumeDfpnSearch::Visit TsumeDfpnSearch::conclude(std::uint64_t key, const Site& site, int depth,
-                                                 bool attack, const Tally& totals, std::uint64_t work) {
-    Visit result;
-    result.numbers = totals.numbers;
-    if (totals.numbers.pn == 0) {
-        if (depth == 0 && !attack) root_reply_ = moves_[0][totals.longest];
-        result.length = totals.length;
-        if (totals.length >= kAssumedLength) {
-            result.proof_hand = site.hand;
-            store_assumed_mate(key, work);
-            return result;
-        }
-        const std::vector<Child>& children = children_[static_cast<std::size_t>(depth)];
-        if (attack) {
-            // 詰ませる手の後の証明駒に、打った駒を足し、取った駒を引く
-            const Move& move = moves_[static_cast<std::size_t>(depth)][totals.shortest];
-            result.proof_hand = children[totals.shortest].proof_hand;
-            if (move.drop) {
-                result.proof_hand.add(hand_kind(move.piece));
-            } else if (const int captured = position_.piece_at(move.to); captured != 0) {
-                result.proof_hand.remove(hand_kind(piece_type(captured)));
-            }
-        } else {
-            // 全部の応手の証明駒を満たす持駒
-            for (const Child& child : children) result.proof_hand.raise(child.proof_hand);
-            result.proof_hand = with_defender_limits(result.proof_hand, site.hand);
-        }
-        store_proof(site, result.proof_hand, totals.length, work);
-        return result;
-    }
-    if (totals.numbers.dn != 0) {
-        table_.store_estimate(key, estimate_depth(depth), totals.numbers);
-        return result;
-    }
-    if (depth == 0 && !attack) root_reply_ = moves_[0][totals.refuter];
-
-    // 不詰: 頼っている局面のうち、この局面より上（今の手順の上）にあるものを親に伝える
-    const Dependencies& all = totals.disproof.dependencies;
-    Dependencies above;
-    bool lost = false;
-    for (int i = 0; i < all.count; ++i) {
-        const std::uint64_t dependency = all.keys[static_cast<std::size_t>(i)];
-        if (dependency == key) continue;
-        const int* on_path = table_.on_path().find(dependency);
-        if (!on_path) {
-            lost = true;
-        } else {
-            above.add(dependency, *on_path);
-        }
-    }
-    if (lost) {
-        above.incomplete = true;
-        above.shallowest = 0;
-    } else if (all.incomplete && all.shallowest < depth) {
-        above.incomplete = true;
-        above.shallowest = std::min(above.shallowest, all.shallowest);
-    }
-    const bool limited = totals.disproof.limited;
-    const int remaining = remaining_at(depth);
-    result.disproof.limited = limited;
-    result.disproof_hand = site.hand;
-    if (above.none()) {
-        result.disproof_hand = attack ? compute_attack_node_disproof_hand(site, depth)
-                                      : compute_defense_disproof_hand(site, depth, totals);
-        store_refutation(site, result.disproof_hand, limited, remaining, work);
-        return result;
-    }
-    if (!above.incomplete) {
-        table_.remember_path_disproof(key, above, limited ? remaining : kUnlimited);
-    }
-    result.disproof.dependencies = above;
-    return result;
-}
-
-TsumeDfpnSearch::Site TsumeDfpnSearch::site_of(const Position& position) const {
-    Site site;
-    const std::uint64_t board = position.board_key();
-    site.board = board == 0 ? 1 : board;
-    for (int kind = 0; kind < Hand::kKinds; ++kind) {
-        site.hand.set(kind, position.hand_count(attacker_, hand_piece(kind)));
-    }
-    return site;
-}
-
-// site の局面で move を指した後の局面（position_ はその局面）の見方。captured は取った駒（無ければ 0）
-TsumeDfpnSearch::Site TsumeDfpnSearch::site_after(const Site& site, const Move& move, int captured,
-                                                  bool attack) const {
-    Site next = site;
-    const std::uint64_t board = position_.board_key();
-    next.board = board == 0 ? 1 : board;
-    if (attack) {
-        if (move.drop) {
-            next.hand.remove(hand_kind(move.piece));
-        } else if (captured != 0) {
-            next.hand.add(hand_kind(piece_type(captured)));
-        }
-    }
-    return next;
-}
-
-int TsumeDfpnSearch::proven_length(const Position& position) const {
-    const Proof* proof = table_.find_proof(site_of(position), kUnlimited);
-    return proof ? proof->length : kNoLength;
-}
-
-// 玉方が 1 枚も持っていない種類の駒は、攻方が今の枚数を持ち続けることを証明駒に入れる
-// （盤が同じなら、攻方の持駒が減った分は玉方が持っていて、合駒に使える）
-TsumeDfpnSearch::Hand TsumeDfpnSearch::with_defender_limits(Hand proof_hand, Hand attacker_hand) const {
-    const Color defender = opposite(attacker_);
-    for (int kind = 0; kind < Hand::kKinds; ++kind) {
-        if (position_.hand_count(defender, hand_piece(kind)) == 0 &&
-            attacker_hand.count(kind) > proof_hand.count(kind)) {
-            proof_hand.set(kind, attacker_hand.count(kind));
-        }
-    }
-    return proof_hand;
-}
-
-// 詰みの結論は手順をたどるのに要るので、表に入らなければ打ち切る
-void TsumeDfpnSearch::store_proof(const Site& site, Hand proof_hand, int length, std::uint64_t work) {
-    bool stored_new = false;
-    if (!table_.store_proof(site, proof_hand, length, &stored_new)) {
-        aborted_ = true;
-        return;
-    }
-    if (options_.lemma_hub && stored_new && work >= options_.min_share_work && length < kAssumedLength) {
-        sync_state_.out_proofs.push_back(tsume_proof::SharedLemmaHub::SharedProof{
-            site.board, proof_hand, static_cast<std::uint16_t>(length), options_.worker_id});
-    }
-}
-
-void TsumeDfpnSearch::store_assumed_mate(std::uint64_t key, std::uint64_t work) {
-    if (!table_.store_assumed_mate(key, work)) aborted_ = true;
-}
-
-void TsumeDfpnSearch::store_refutation(const Site& site, Hand disproof_hand, bool limited,
-                                       int remaining, std::uint64_t work) {
-    bool stored_new = false;
-    if (!table_.store_refutation(site, disproof_hand, limited, remaining, work, &stored_new)) {
-        aborted_ = true;
-        return;
-    }
-    if (options_.lemma_hub && stored_new && work >= options_.min_share_work) {
-        const std::uint16_t valid =
-            limited ? static_cast<std::uint16_t>(
-                          std::clamp(remaining, 0, static_cast<int>(kRefutedAlways) - 1))
-                    : kRefutedAlways;
-        sync_state_.out_refs.push_back(tsume_proof::SharedLemmaHub::SharedRefutation{
-            site.board, disproof_hand, valid, options_.worker_id, saturated(work, kInfinite)});
-    }
 }
 
 }  // namespace shogi

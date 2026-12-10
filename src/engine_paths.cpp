@@ -71,16 +71,25 @@ std::filesystem::path executable_directory() {
     return resolved.parent_path();
 }
 
-std::filesystem::path default_bundled_eval_path() {
+std::string default_bundled_eval_option_value() {
     namespace fs = std::filesystem;
     const fs::path exe_dir = executable_directory();
     if (exe_dir.empty()) return {};
     std::error_code ec;
-    const fs::path candidate = exe_dir / "eval" / "shidare.nnue";
-    if (fs::is_regular_file(candidate, ec) && !ec) {
-        return candidate;
+    if (fs::is_regular_file(exe_dir / "eval" / "shidare.nnue", ec) && !ec) {
+        return "eval/shidare.nnue";
+    }
+    ec.clear();
+    if (fs::is_regular_file(exe_dir / ".." / "Resources" / "Shidare" / "eval" / "shidare.nnue", ec) && !ec) {
+        return "../Resources/Shidare/eval/shidare.nnue";
     }
     return {};
+}
+
+std::filesystem::path default_bundled_eval_path() {
+    const std::string rel = default_bundled_eval_option_value();
+    if (rel.empty()) return {};
+    return executable_directory() / rel;
 }
 
 std::filesystem::path resolve_eval_file_path(const std::string& raw) {

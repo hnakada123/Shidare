@@ -4,14 +4,11 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace shogi::tsume_proof {
 
 namespace {
-
-std::uint32_t saturated(std::uint64_t value, std::uint32_t infinite) {
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(value, infinite));
-}
 
 std::size_t floor_power_of_two(std::size_t value, std::size_t min_slots) {
     std::size_t slots = min_slots;
@@ -19,13 +16,66 @@ std::size_t floor_power_of_two(std::size_t value, std::size_t min_slots) {
     return slots;
 }
 
-}  // namespace
-
-void Hand::raise(Hand other) {
-    for (int kind = 0; kind < kKinds; ++kind) {
-        if (other.count(kind) > count(kind)) set(kind, other.count(kind));
+// 盤鍵チェイン付き結論配列（Proof / Refutation）の共通退避テンプレート
+template <typename Entry, typename Meta, typename ScoreFn, typename KeepFn, typename BoardFn>
+std::size_t prune_chained_entries(HashTable<std::uint32_t>& heads,
+                                  std::vector<Entry>& entries,
+                                  std::vector<Meta>& metas,
+                                  std::size_t max_entries,
+                                  std::size_t max_head_slots,
+                                  ScoreFn score_of,
+                                  KeepFn should_keep,
+                                  BoardFn board_of) {
+    if (entries.empty()) {
+        heads.clear();
+        metas.clear();
+        return 0;
     }
+    using Score = decltype(score_of(entries[0], metas[0]));
+    std::vector<Score> scores;
+    scores.reserve(entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        scores.push_back(score_of(entries[i], metas[i]));
+    }
+    const auto middle = scores.begin() + static_cast<std::ptrdiff_t>(scores.size() / 2);
+    std::nth_element(scores.begin(), middle, scores.end());
+    const Score threshold = *middle;
+
+    const std::size_t before = entries.size();
+    std::vector<Entry> kept;
+    std::vector<Meta> kept_metas;
+    kept.reserve(before / 2 + 1);
+    kept_metas.reserve(before / 2 + 1);
+    for (std::size_t i = 0; i < before; ++i) {
+        if (should_keep(entries[i], metas[i], threshold)) {
+            kept.push_back(entries[i]);
+            kept_metas.push_back(metas[i]);
+        }
+    }
+    if (kept.empty() && before > 1) {
+        // すべて同一スコアだった場合は新しい側を一部だけ残して確実に空きを作る
+        const std::size_t keep_count = std::max<std::size_t>(1, before / 4);
+        const std::size_t start = before - keep_count;
+        kept.insert(kept.end(), entries.begin() + static_cast<std::ptrdiff_t>(start), entries.end());
+        kept_metas.insert(kept_metas.end(), metas.begin() + static_cast<std::ptrdiff_t>(start), metas.end());
+    }
+
+    heads.clear();
+    entries.clear();
+    metas.clear();
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        if (entries.size() >= max_entries) break;
+        std::uint32_t* head = heads.obtain(board_of(kept_metas[i]), max_head_slots);
+        if (!head) break;
+        kept[i].next = *head;
+        entries.push_back(kept[i]);
+        metas.push_back(kept_metas[i]);
+        *head = static_cast<std::uint32_t>(entries.size());
+    }
+    return before - entries.size();
 }
+
+}  // namespace
 
 void Dependencies::add(std::uint64_t key, int depth) {
     shallowest = std::min(shallowest, depth);
@@ -279,6 +329,7 @@ void ProofTable::begin_search(bool keep_conclusions) {
         discarded_verdicts_ = 0;
         proof_heads_.reset(std::min(initial_slots_, kMaxProofSlots));
         proofs_.clear();
+        proof_boards_.clear();
         refutation_heads_.reset(init_verdicts);
         refutations_.clear();
         refutation_meta_.clear();
@@ -318,10 +369,23 @@ const Proof* ProofTable::find_proof(const Site& site, int remaining) const {
     return best;
 }
 
+void ProofTable::prune_proofs() {
+    // 手数の短い証明は高頻度で再利用されるため優先的に残し、長い証明の半分を退避する
+    discarded_verdicts_ += prune_chained_entries(
+        proof_heads_, proofs_, proof_boards_, kMaxProofs, kMaxProofSlots,
+        [](const Proof& proof, std::uint64_t) { return proof.length; },
+        [](const Proof& proof, std::uint64_t, std::uint16_t threshold) { return proof.length < threshold; },
+        [](std::uint64_t board) { return board; });
+}
+
 bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length, bool* stored_new) {
     if (stored_new) *stored_new = false;
     std::uint32_t* head = proof_heads_.obtain(site.board, kMaxProofSlots);
-    if (!head) return false;
+    if (!head) {
+        prune_proofs();
+        head = proof_heads_.obtain(site.board, kMaxProofSlots);
+        if (!head) return false;
+    }
     const auto value = static_cast<std::uint16_t>(length);
     for (std::uint32_t index = *head; index != 0;) {
         Proof& proof = proofs_[index - 1];
@@ -336,8 +400,13 @@ bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length, bool
         }
         index = proof.next;
     }
-    if (proofs_.size() >= kMaxProofs) return false;
+    if (proofs_.size() >= kMaxProofs) {
+        prune_proofs();
+        head = proof_heads_.obtain(site.board, kMaxProofSlots);
+        if (!head || proofs_.size() >= kMaxProofs) return false;
+    }
     proofs_.push_back(Proof{proof_hand, value, *head});
+    proof_boards_.push_back(site.board);
     *head = static_cast<std::uint32_t>(proofs_.size());
     if (stored_new) *stored_new = true;
     return true;
@@ -362,61 +431,20 @@ const Refutation* ProofTable::find_refutation(const Site& site, int remaining) c
 }
 
 void ProofTable::prune_refutations() {
-    if (refutations_.empty()) {
-        refutation_heads_.clear();
-        refutation_meta_.clear();
-        return;
-    }
-    std::vector<std::uint32_t> works;
-    works.reserve(refutation_meta_.size());
-    for (const RefutationMeta& meta : refutation_meta_) works.push_back(meta.work);
-    const auto middle = works.begin() + static_cast<std::ptrdiff_t>(works.size() / 2);
-    std::nth_element(works.begin(), middle, works.end());
-    const std::uint32_t threshold = *middle;
-
-    const std::size_t before = refutations_.size();
-    std::vector<Refutation> kept;
-    std::vector<RefutationMeta> kept_meta;
-    kept.reserve(before / 2 + 1);
-    kept_meta.reserve(before / 2 + 1);
-    for (std::size_t i = 0; i < before; ++i) {
-        if (refutation_meta_[i].work > threshold) {
-            kept.push_back(refutations_[i]);
-            kept_meta.push_back(refutation_meta_[i]);
-        }
-    }
-    if (kept.empty() && before > 1) {
-        // すべて同じ仕事量だった場合は新しい側を一部だけ残して確実に空きを作る
-        const std::size_t keep_count = std::max<std::size_t>(1, before / 4);
-        const std::size_t start = before - keep_count;
-        kept.insert(kept.end(), refutations_.begin() + static_cast<std::ptrdiff_t>(start),
-                    refutations_.end());
-        kept_meta.insert(kept_meta.end(),
-                         refutation_meta_.begin() + static_cast<std::ptrdiff_t>(start),
-                         refutation_meta_.end());
-    }
-
-    refutation_heads_.clear();
-    refutations_.clear();
-    refutation_meta_.clear();
     const std::size_t max_entries = std::max<std::size_t>(kMinSlots, verdict_slots_);
-    for (std::size_t i = 0; i < kept.size(); ++i) {
-        if (refutations_.size() >= max_entries) break;
-        std::uint32_t* head = refutation_heads_.obtain(kept_meta[i].board, verdict_slots_);
-        if (!head) break;
-        kept[i].next = *head;
-        refutations_.push_back(kept[i]);
-        refutation_meta_.push_back(kept_meta[i]);
-        *head = static_cast<std::uint32_t>(refutations_.size());
-    }
-    discarded_verdicts_ += before - refutations_.size();
+    discarded_verdicts_ += prune_chained_entries(
+        refutation_heads_, refutations_, refutation_meta_, max_entries, verdict_slots_,
+        [](const Refutation&, const RefutationMeta& meta) { return meta.work; },
+        [](const Refutation&, const RefutationMeta& meta, std::uint32_t threshold) { return meta.work > threshold; },
+        [](const RefutationMeta& meta) { return meta.board; });
 }
 
 bool ProofTable::store_refutation(const Site& site, Hand disproof_hand, bool limited, int remaining,
                                   std::uint64_t work, bool* stored_new) {
     if (stored_new) *stored_new = false;
     const std::uint16_t valid =
-        limited ? static_cast<std::uint16_t>(std::clamp(remaining, 0, static_cast<int>(kRefutedAlways) - 1))
+        limited ? static_cast<std::uint16_t>(
+                      std::clamp(remaining, 0, static_cast<int>(kRefutedAlways) - 1))
                 : kRefutedAlways;
     const std::uint32_t work_sat = saturated(work, kInfinite);
 
@@ -508,12 +536,6 @@ bool ProofTable::recall_path_disproof(std::uint64_t key, int remaining, Disproof
 void ProofTable::remember_path_disproof(std::uint64_t key, const Dependencies& dependencies,
                                         int valid_up_to) {
     path_disproofs_.store(key, PathDisproof{dependencies, valid_up_to});
-}
-
-std::size_t floor_power_of_two(std::size_t value, std::size_t min_slots) {
-    std::size_t slots = min_slots;
-    while (slots * 2 <= value) slots *= 2;
-    return slots;
 }
 
 }  // namespace shogi::tsume_proof
