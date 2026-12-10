@@ -8,6 +8,8 @@
 #include "tsume.h"
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -22,21 +24,67 @@ enum class TsumeDetailLevel {
     FullLine,    // 最短手数と詰みまでの全手順
 };
 
+// 詰み発見後の最短手数確認レベル（KomoringHeights の PostSearchLevel 互換）
+enum class TsumePostSearchLevel {
+    None,       // 最初に見つかった詰み手順をそのまま返す（最短化を省略）
+    MinLength,  // 最短手数であることを確認してから返す（標準）
+};
+
+// 1 つの詰み解（MultiPV の各候補解）
+struct TsumeAlternative {
+    int plies = 0;
+    Move best_move{};
+    std::vector<Move> line;
+};
+
+// 詰み探索中の途中経過・確定解の通知（USI info 出力用）
+struct TsumeProgressInfo {
+    int depth = 0;
+    int seldepth = 0;
+    int multipv = 1;
+    bool show_multipv = false;
+    bool has_mate = false;
+    int mate_plies = 0;
+    bool upperbound = false;
+    std::uint64_t nodes = 0;
+    std::int64_t elapsed_ms = 0;
+    int hashfull_permille = 0;
+    Move currmove{};
+    std::vector<Move> pv;
+};
+
+// solve_tsume_ex() の拡張設定
+struct TsumeSolveOptions {
+    TsumePostSearchLevel post_search_level = TsumePostSearchLevel::MinLength;
+    bool root_is_and_if_checked = false;
+    std::uint64_t node_limit = 0;
+    int multi_pv = 1;
+    int grace_ms = 500;
+    bool use_learned_order = false;
+    TsumeDetailLevel detail_level = TsumeDetailLevel::FullLine;
+    int progress_interval_ms = 250;
+    std::function<void(const TsumeProgressInfo&)> progress_cb;
+};
+
 struct TsumeSolution {
     enum class Status {
-        Mate,       // 詰む。plies が最短手数、best_move が初手、FullLine 時は line が詰みまでの手順
+        Mate,       // 詰む。plies が手数（MinLength 時は最短手数）、best_move が初手、FullLine 時は line が詰みまでの手順
         NoMate,     // 何手かけても詰まない
         Unknown,    // 時間内に、または探索の上限までに分からなかった
         Cancelled,  // 止められた
     };
 
     Status status = Status::Unknown;
-    // Mate: 最短の詰み手数
+    // Mate: 詰み手数（MinLength 時は最短手数）
     int plies = 0;
-    // Mate: 攻方の初手（plies == 0 や無効時は !is_valid()）
+    // Mate: 攻方（AND ノード時は玉方）の初手（plies == 0 や無効時は !is_valid()）
     Move best_move{};
-    // Mate（FullLine 時）: 詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）
+    // Mate（FullLine 時）: 詰みまでの手順（攻方は詰ませる手、玉方は最長抵抗の応手）
     std::vector<Move> line;
+    // Mate: MultiPV 探索で見つかった全解（手数昇順。第 1 要素が主解）
+    std::vector<TsumeAlternative> alternatives;
+    // 探索した合計ノード数
+    std::uint64_t nodes = 0;
     // Mate・NoMate: 証明数探索の結論（false なら反復深化の探索の結論）
     bool by_proof_number = false;
     // Unknown: 時間を残して、どちらの探索も上限（反復深化の探索は TsumeSearch::kMaxPlies 手、
@@ -118,6 +166,11 @@ TsumeSolution solve_tsume(const Position& position, int time_limit_ms, const std
                           bool use_learned_order = false,
                           TsumeParallelDfpnSearch* dfpn_pool = nullptr,
                           TsumeDetailLevel detail_level = TsumeDetailLevel::FullLine);
+
+// PostSearchLevel / RootIsAndNodeIfChecked / NodesLimit / MultiPV / 途中経過通知に対応した詰将棋解答。
+TsumeSolution solve_tsume_ex(const Position& position, int time_limit_ms, const std::atomic_bool& stop,
+                             int threads, const TsumeSolveOptions& options,
+                             TsumeParallelDfpnSearch* dfpn_pool = nullptr);
 
 // 攻方の手後の局面から remaining_plies 手以内の詰み・不詰・手数超過と玉方の最長抵抗応手を調べる。
 // 反復深化の探索と証明数探索を同時に動かし、短い問題は反復深化、長手数・不詰は証明数探索が担う。

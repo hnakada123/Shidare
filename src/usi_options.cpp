@@ -31,6 +31,27 @@ Option spin_option(std::string name, int default_value, int min, int max, std::f
     return option;
 }
 
+Option spin_option_i64(std::string name, long long default_value, long long min, long long max,
+                       std::function<void(long long)> apply) {
+    Option option;
+    option.name = std::move(name);
+    option.type = OptionType::Spin;
+    option.default_value = std::to_string(default_value);
+    option.min = min;
+    option.max = max;
+    option.apply = [default_value, min, max, apply = std::move(apply)](const std::string& value) {
+        long long parsed = default_value;
+        try {
+            std::size_t used = 0;
+            const long long v = std::stoll(value, &used);
+            if (used == value.size()) parsed = v;
+        } catch (...) {
+        }
+        apply(std::clamp(parsed, min, max));
+    };
+    return option;
+}
+
 Option combo_option(std::string name, std::string default_value, std::vector<std::string> vars,
                     std::function<void(const std::string&)> apply) {
     Option option;

@@ -9,6 +9,7 @@
 
 #include "book.h"
 #include "search.h"
+#include "tsume_solver.h"
 #include "usi_options.h"
 
 namespace shogi {
@@ -26,6 +27,9 @@ private:
     Position position_;
     bool tsume_mode_ = false;
     bool use_learned_tsume_order_ = false;
+    TsumePostSearchLevel post_search_level_ = TsumePostSearchLevel::MinLength;
+    bool root_is_and_if_checked_ = true;
+    std::uint64_t nodes_limit_ = 0;
     bool position_valid_ = true;
     bool mate_position_valid_ = true;
     void start_tsume(const std::string& line);
@@ -52,6 +56,7 @@ private:
     bool ponderhit_ = false;
     std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time_;
     bool suppress_bestmove_ = false;
+    std::atomic_bool suppress_info_{false};
     TimeSettings time_settings_{};
     int resign_value_ = usi::kDefaultResignValue;
     bool limit_strength_ = false;
@@ -99,6 +104,8 @@ private:
     void report_bestmove(const SearchResult& result, const Position& snapshot,
                          int resign_value, bool show_ponder) const;
     void print_info(const SearchInfo& info) const;
+    void print_mate_info(const TsumeProgressInfo& info, const Position& snapshot,
+                         bool root_is_and) const;
 };
 
 }  // namespace shogi

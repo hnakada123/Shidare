@@ -538,4 +538,16 @@ void ProofTable::remember_path_disproof(std::uint64_t key, const Dependencies& d
     path_disproofs_.store(key, PathDisproof{dependencies, valid_up_to});
 }
 
+int ProofTable::hashfull_permille() const {
+    auto ratio = [](std::size_t used, std::size_t cap) -> int {
+        if (cap == 0) return 0;
+        const std::size_t permille = (used * 1000ULL) / cap;
+        return static_cast<int>(std::min<std::size_t>(permille, 1000));
+    };
+    const int proof_load = ratio(proofs_.size(), kMaxProofs);
+    const int ref_load = ratio(refutations_.size(), verdict_slots_);
+    const int est_load = ratio(estimates_.used(), EstimateTable::max_capacity());
+    return std::max({proof_load, ref_load, est_load});
+}
+
 }  // namespace shogi::tsume_proof

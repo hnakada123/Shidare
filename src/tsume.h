@@ -31,6 +31,23 @@ public:
 
     TsumeSearch();
 
+    // 1 回の探索で調べるノード数の上限（0 は無制限）。
+    void set_node_limit(std::uint64_t limit) { node_limit_ = limit; }
+    // ルート（ply == 0）で除外する初手の一覧（MultiPV 用の複数解探索で使う。nullptr で無効）。
+    void set_excluded_root_moves(const std::vector<Move>* excluded) { excluded_root_moves_ = excluded; }
+    // 探索中の進捗（合算ノード数・共有ノード上限・現在深さ・探索中のルート手）を原子変数へ書き出す。
+    void set_live_stats(std::atomic<std::uint64_t>* shared_nodes, std::uint64_t shared_node_limit = 0,
+                        std::atomic<int>* progress_depth = nullptr,
+                        std::atomic<std::uint16_t>* current_move_packed = nullptr) {
+        shared_nodes_ = shared_nodes;
+        shared_node_limit_ = shared_node_limit;
+        progress_depth_ = progress_depth;
+        current_move_packed_ = current_move_packed;
+    }
+    static Move unpack_root_move(std::uint16_t packed, const Position& position) {
+        return unpack_move(packed, position);
+    }
+
     // position から attacker が王手を続けて max_plies 手以内に詰むかを調べる。
     // 深さ 1,3,5,…（玉方手番なら 0,2,4,…）と延ばし、最初に確定した結果を返す。
     // time_limit_ms == 0 は時間無制限（stop による中断は可能）。
@@ -73,11 +90,16 @@ private:
                         const std::atomic_bool* also_stop,
                         std::chrono::steady_clock::time_point deadline,
                         AtomicEntry* shared_table, std::size_t table_size,
-                        std::uint16_t generation);
+                        std::uint16_t generation, std::uint64_t node_limit,
+                        std::atomic<std::uint64_t>* shared_nodes,
+                        std::uint64_t shared_node_limit);
     bool stop_requested() const {
         return stop_->load(std::memory_order_relaxed) ||
                (also_stop_ != nullptr && also_stop_->load(std::memory_order_relaxed));
     }
+    void flush_live_nodes();
+    bool node_limit_reached() const;
+    bool is_excluded_root_move(const Move& move) const;
     bool probe(std::uint64_t key, int remaining, TsumeResult& result) const;
     void store(std::uint64_t key, int remaining, const TsumeResult& result);
     void insert_entry(const Entry& entry);
@@ -95,6 +117,13 @@ private:
     const std::atomic_bool* also_stop_ = nullptr;
     std::chrono::steady_clock::time_point deadline_;
     std::uint64_t nodes_ = 0;
+    std::uint64_t reported_nodes_ = 0;
+    std::uint64_t node_limit_ = 0;
+    std::atomic<std::uint64_t>* shared_nodes_ = nullptr;
+    std::uint64_t shared_node_limit_ = 0;
+    std::atomic<int>* progress_depth_ = nullptr;
+    std::atomic<std::uint16_t>* current_move_packed_ = nullptr;
+    const std::vector<Move>* excluded_root_moves_ = nullptr;
     std::array<std::vector<Move>, kMaxPlies + 1> move_stack_;
     std::unique_ptr<AtomicEntry[]> owned_table_;
     AtomicEntry* table_ = nullptr;

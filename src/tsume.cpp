@@ -300,6 +300,7 @@ void TsumeSearch::prepare(Color attacker, const std::atomic_bool& stop,
     stop_ = &stop;
     also_stop_ = also_stop;
     nodes_ = 0;
+    reported_nodes_ = 0;
     added_entries_ = 0;
     deadline_ = deadline;
     root_cutoff_ = nullptr;
@@ -324,11 +325,20 @@ void TsumeSearch::prepare_worker(Color attacker, const std::atomic_bool& stop,
                                  const std::atomic_bool* also_stop,
                                  std::chrono::steady_clock::time_point deadline,
                                  AtomicEntry* shared_table, std::size_t table_size,
-                                 std::uint16_t generation) {
+                                 std::uint16_t generation, std::uint64_t node_limit,
+                                 std::atomic<std::uint64_t>* shared_nodes,
+                                 std::uint64_t shared_node_limit) {
     attacker_ = attacker;
     stop_ = &stop;
     also_stop_ = also_stop;
     nodes_ = 0;
+    reported_nodes_ = 0;
+    node_limit_ = node_limit;
+    shared_nodes_ = shared_nodes;
+    shared_node_limit_ = shared_node_limit;
+    progress_depth_ = nullptr;
+    current_move_packed_ = nullptr;
+    excluded_root_moves_ = nullptr;
     added_entries_ = 0;
     deadline_ = deadline;
     root_cutoff_ = nullptr;
@@ -337,6 +347,32 @@ void TsumeSearch::prepare_worker(Color attacker, const std::atomic_bool& stop,
     generation_ = generation;
     shared_table_ = true;
     threads_ = 1;
+}
+
+void TsumeSearch::flush_live_nodes() {
+    if (!shared_nodes_) return;
+    if (nodes_ > reported_nodes_) {
+        shared_nodes_->fetch_add(nodes_ - reported_nodes_, std::memory_order_relaxed);
+        reported_nodes_ = nodes_;
+    }
+}
+
+bool TsumeSearch::node_limit_reached() const {
+    if (node_limit_ > 0 && nodes_ >= node_limit_) return true;
+    if (shared_nodes_ != nullptr && shared_node_limit_ > 0 &&
+        shared_nodes_->load(std::memory_order_relaxed) >= shared_node_limit_) {
+        return true;
+    }
+    return false;
+}
+
+bool TsumeSearch::is_excluded_root_move(const Move& move) const {
+    if (!excluded_root_moves_ || excluded_root_moves_->empty()) return false;
+    const std::uint16_t packed = pack_move(move);
+    for (const Move& ex : *excluded_root_moves_) {
+        if (pack_move(ex) == packed) return true;
+    }
+    return false;
 }
 
 TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max_plies,
@@ -353,9 +389,11 @@ TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max
     TsumeResult result;
     const int first = position_.side_to_move() == attacker ? 1 : 0;
     for (int depth = first; depth <= max_plies; depth += 2) {
+        if (progress_depth_) progress_depth_->store(depth, std::memory_order_relaxed);
         result = visit(depth, 0);
         if (result.status != TsumeStatus::Limit) break;
     }
+    flush_live_nodes();
     result.nodes = nodes_;
     return result;
 }
@@ -405,7 +443,7 @@ TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vecto
         std::atomic_size_t cutoff{pending.size()};
         for (TsumeSearch& worker : workers_) {
             worker.prepare_worker(attacker_, *stop_, also_stop_, deadline_, table_, table_size_,
-                                  generation_);
+                                  generation_, node_limit_, shared_nodes_, shared_node_limit_);
         }
         team_->run(pending.size(), [&](std::size_t p_idx, std::size_t worker_index) {
             if (p_idx > cutoff.load(std::memory_order_relaxed)) return;
@@ -417,6 +455,7 @@ TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vecto
             MoveUndo undo;
             worker.position_.make_move(moves[move_idx], undo);
             replies[move_idx] = worker.visit(remaining - 1, ply + 1);
+            worker.flush_live_nodes();
             if (is_decisive_reply(attack, replies[move_idx].status)) {
                 std::size_t previous = cutoff.load(std::memory_order_relaxed);
                 while (p_idx < previous && !cutoff.compare_exchange_weak(
@@ -425,6 +464,7 @@ TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vecto
         });
         for (TsumeSearch& worker : workers_) {
             nodes_ += worker.nodes_;
+            reported_nodes_ += worker.reported_nodes_;
             live_entries_ += worker.added_entries_;
             worker.root_cutoff_ = nullptr;
             worker.table_ = nullptr;
@@ -476,7 +516,13 @@ TsumeResult TsumeSearch::visit(int remaining, int ply) {
     if (root_cutoff_ != nullptr && root_index_ > root_cutoff_->load(std::memory_order_relaxed)) {
         return TsumeResult{TsumeStatus::Cancelled, {}, 0, 0};
     }
-    if ((nodes_ & 127) == 0 && std::chrono::steady_clock::now() >= deadline_) {
+    if ((nodes_ & 127) == 0) {
+        flush_live_nodes();
+        if (node_limit_reached() || std::chrono::steady_clock::now() >= deadline_) {
+            return TsumeResult{TsumeStatus::Timeout, {}, 0, 0};
+        }
+    } else if (node_limit_ > 0 && nodes_ >= node_limit_) {
+        flush_live_nodes();
         return TsumeResult{TsumeStatus::Timeout, {}, 0, 0};
     }
 
@@ -492,9 +538,11 @@ TsumeResult TsumeSearch::visit(int remaining, int ply) {
         }
     }
 
+    const bool has_root_exclusions =
+        ply == 0 && excluded_root_moves_ != nullptr && !excluded_root_moves_->empty();
     const std::uint64_t key = position_.position_key();
     TsumeResult cached;
-    if (probe(key, remaining, cached)) {
+    if (!has_root_exclusions && probe(key, remaining, cached)) {
         return cached;
     }
 
@@ -504,9 +552,14 @@ TsumeResult TsumeSearch::visit(int remaining, int ply) {
     } else {
         position_.generate_legal_moves(moves);
     }
+    if (has_root_exclusions) {
+        moves.erase(std::remove_if(moves.begin(), moves.end(),
+                                   [this](const Move& move) { return is_excluded_root_move(move); }),
+                    moves.end());
+    }
     if (moves.empty()) {
         const TsumeResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0, 0};
-        store(key, remaining, result);
+        if (!has_root_exclusions) store(key, remaining, result);
         return result;
     }
     if (remaining == 0) {
@@ -523,19 +576,22 @@ TsumeResult TsumeSearch::visit(int remaining, int ply) {
     if (threads_ > 1 && (ply == 0 || (ply == 1 && attack)) && remaining >= 3 &&
         moves.size() >= (attack ? 2U : 4U) && (nodes_ >= 512 || moves.size() >= 24)) {
         const TsumeResult result = visit_parallel(remaining, ply, moves);
-        if (!is_abort(result.status)) store(key, remaining, result);
+        if (!has_root_exclusions && !is_abort(result.status)) store(key, remaining, result);
         return result;
     }
 
     TsumeResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0, 0};
     for (const Move& move : moves) {
+        if (ply == 0 && current_move_packed_) {
+            current_move_packed_->store(pack_move(move), std::memory_order_relaxed);
+        }
         MoveUndo undo;
         position_.make_move(move, undo);
         const TsumeResult reply = visit(remaining - 1, ply + 1);
         position_.unmake_move(move, undo);
         if (accumulate_reply(attack, move, reply, result)) break;
     }
-    if (!is_abort(result.status)) store(key, remaining, result);
+    if (!has_root_exclusions && !is_abort(result.status)) store(key, remaining, result);
     return result;
 }
 

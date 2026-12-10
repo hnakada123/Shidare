@@ -376,6 +376,20 @@ std::vector<Option> UsiEngine::options() {
     table.push_back(check_option("UseLearnedTsumeOrder", false, [this](bool value) {
         use_learned_tsume_order_ = value;
     }));
+    table.push_back(combo_option("PostSearchLevel", "MinLength", {"None", "MinLength"},
+                                 [this](const std::string& value) {
+                                     if (value == "None") {
+                                         post_search_level_ = TsumePostSearchLevel::None;
+                                     } else if (value == "MinLength") {
+                                         post_search_level_ = TsumePostSearchLevel::MinLength;
+                                     }
+                                 }));
+    table.push_back(check_option("RootIsAndNodeIfChecked", true, [this](bool value) {
+        root_is_and_if_checked_ = value;
+    }));
+    table.push_back(spin_option_i64("NodesLimit", 0, 0, kMaxNodesLimit, [this](long long value) {
+        nodes_limit_ = static_cast<std::uint64_t>(std::max(0LL, value));
+    }));
     table.push_back(check_option("TsumeMode", false, [this](bool value) {
         stop_search();
         tsume_mode_ = value;
@@ -402,6 +416,7 @@ void UsiEngine::stop_search(bool report_bestmove) {
     {
         std::lock_guard<std::mutex> lock(search_state_mutex_);
         suppress_bestmove_ = !report_bestmove;
+        suppress_info_.store(!report_bestmove, std::memory_order_release);
     }
     stop_requested_.store(true);
     search_state_cv_.notify_all();
@@ -412,6 +427,7 @@ void UsiEngine::stop_search(bool report_bestmove) {
     pondering_ = false;
     ponderhit_ = false;
     suppress_bestmove_ = false;
+    suppress_info_.store(false, std::memory_order_release);
 }
 
 void UsiEngine::start_search(const std::string& line) {
@@ -499,8 +515,12 @@ void UsiEngine::start_mate(const std::string& line) {
     const auto tokens = split_tokens(line);
     const bool infinite = tokens.size() == 3 && tokens[2] == "infinite";
     const int millis = tokens.size() == 3 ? parse_int(tokens[2], -1) : -1;
-    if (!mate_position_valid_ || position_.find_king(opposite(position_.side_to_move())) < 0 ||
-        (!infinite && millis < 0)) {
+    const bool root_is_and =
+        root_is_and_if_checked_ && position_.is_in_check(position_.side_to_move());
+    const bool target_king_ok = root_is_and
+                                    ? (position_.find_king(position_.side_to_move()) >= 0)
+                                    : (position_.find_king(opposite(position_.side_to_move())) >= 0);
+    if (!mate_position_valid_ || !target_king_ok || (!infinite && millis < 0)) {
         ProtocolOutput{} << "info string invalid go mate or position" << std::endl;
         ProtocolOutput{} << "checkmate timeout" << std::endl;
         return;
@@ -516,24 +536,43 @@ void UsiEngine::start_mate(const std::string& line) {
         mate_dfpn_pool_ = std::make_unique<TsumeParallelDfpnSearch>(dfpn_threads);
     }
     TsumeParallelDfpnSearch* dfpn_pool = mate_dfpn_pool_.get();
+    const TsumePostSearchLevel post_level = post_search_level_;
+    const bool root_and_opt = root_is_and_if_checked_;
+    const std::uint64_t node_limit = nodes_limit_;
+    const int multi_pv = std::clamp(multi_pv_.load(), 1, kMaxMultiPv);
+    const bool learned = use_learned_tsume_order_;
+
     stop_requested_.store(false);
+    suppress_info_.store(false, std::memory_order_release);
     search_thread_ = std::thread([this, snapshot, threads, dfpn_pool, deadline, infinite,
-                                  learned = use_learned_tsume_order_]() {
+                                  post_level, root_and_opt, root_is_and, node_limit, multi_pv,
+                                  learned]() {
         // 反復深化の探索と証明数探索を同時に動かし、先に出た結論を使う（tsume_solver.h）。
         // 0 ミリ秒の指定は、探索せずに時間切れにする。
         TsumeSolution solution;
         const int remaining = infinite ? 0 : static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
         if (infinite || remaining > 0) {
-            solution = solve_tsume(snapshot, remaining, stop_requested_, threads, kTsumeSolverGraceMs,
-                                   learned, dfpn_pool);
+            TsumeSolveOptions solve_opts;
+            solve_opts.post_search_level = post_level;
+            solve_opts.root_is_and_if_checked = root_and_opt;
+            solve_opts.node_limit = node_limit;
+            solve_opts.multi_pv = multi_pv;
+            solve_opts.grace_ms = kTsumeSolverGraceMs;
+            solve_opts.use_learned_order = learned;
+            solve_opts.detail_level = TsumeDetailLevel::FullLine;
+            solve_opts.progress_cb = [this, &snapshot, root_is_and](const TsumeProgressInfo& info) {
+                print_mate_info(info, snapshot, root_is_and);
+            };
+            solution = solve_tsume_ex(snapshot, remaining, stop_requested_, threads, solve_opts,
+                                      dfpn_pool);
         }
 
         std::string response = "timeout";
         if (solution.status == TsumeSolution::Status::NoMate) {
             response = "nomate";
         } else if (solution.status == TsumeSolution::Status::Mate) {
-            // 手順は solve_tsume が合法性と最後の詰みを確かめている。
+            // 手順は solve_tsume_ex が合法性と最後の詰みを確かめている。
             Position work = snapshot;
             std::string pv;
             for (const Move& move : solution.line) {
@@ -554,7 +593,13 @@ void UsiEngine::start_mate(const std::string& line) {
             if (infinite) search_state_cv_.wait(lock, stopped);
             else search_state_cv_.wait_until(lock, deadline, stopped);
         }
-        if (!suppress_bestmove_) ProtocolOutput{} << "checkmate " << response << std::endl;
+        if (!suppress_bestmove_) {
+            if (response.empty()) {
+                ProtocolOutput{} << "checkmate" << std::endl;
+            } else {
+                ProtocolOutput{} << "checkmate " << response << std::endl;
+            }
+        }
         search_state_cv_.notify_all();
     });
 }
@@ -738,6 +783,11 @@ SearchOptions UsiEngine::parse_go_options(const std::string& line) const {
         options.byoyomi_only = allocation.byoyomi_only;
     }
 
+    if (nodes_limit_ > 0) {
+        options.node_limit =
+            options.node_limit > 0 ? std::min(options.node_limit, nodes_limit_) : nodes_limit_;
+    }
+
     options.apply_strength_limit();
     return options;
 }
@@ -773,6 +823,40 @@ void UsiEngine::print_info(const SearchInfo& info) const {
     for (const auto& line : info.refutations) {
         if (!line.empty()) out << "info refutation " << line << '\n';
     }
+}
+
+void UsiEngine::print_mate_info(const TsumeProgressInfo& info, const Position& snapshot,
+                                bool root_is_and) const {
+    if (suppress_info_.load(std::memory_order_acquire)) return;
+    ProtocolOutput out;
+    out << "info depth " << info.depth << " seldepth " << info.seldepth;
+    if (info.show_multipv) {
+        out << " multipv " << info.multipv;
+    }
+    if (info.has_mate) {
+        if (root_is_and) {
+            if (info.mate_plies == 0) out << " score mate -0";
+            else out << " score mate -" << info.mate_plies;
+        } else {
+            out << " score mate " << info.mate_plies;
+        }
+        if (info.upperbound) out << " upperbound";
+    }
+    out << " nodes " << info.nodes << " time " << info.elapsed_ms
+        << " nps " << compute_nps(info.nodes, info.elapsed_ms)
+        << " hashfull " << info.hashfull_permille;
+    if (info.currmove.is_valid()) {
+        out << " currmove " << snapshot.move_to_usi(info.currmove);
+    }
+    if (!info.pv.empty()) {
+        Position work = snapshot;
+        out << " pv";
+        for (const Move& move : info.pv) {
+            out << ' ' << work.move_to_usi(move);
+            work.do_move(move);
+        }
+    }
+    out << std::endl;
 }
 
 }  // namespace shogi

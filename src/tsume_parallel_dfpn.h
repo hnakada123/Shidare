@@ -45,6 +45,17 @@ public:
         std::uint32_t pigou_add = 4;
     };
 
+    struct RunOptions {
+        bool use_learned_order = false;
+        bool verify_min_length = true;
+        std::uint64_t node_limit = 0;
+        const std::vector<Move>* excluded_root_moves = nullptr;
+        std::atomic<std::uint64_t>* shared_nodes = nullptr;
+        std::atomic<int>* progress_depth = nullptr;
+        std::atomic<int>* progress_hashfull = nullptr;
+        std::atomic<int>* progress_best_plies = nullptr;
+    };
+
     // 既定スレッド数（論理スレッド数の半分を [1, 4] に収める）
     static int default_thread_count();
 
@@ -71,14 +82,19 @@ public:
                       const std::atomic_bool& stop, const std::atomic_bool* also_stop = nullptr,
                       bool use_learned_order = false);
 
+    // 拡張オプション付き探索（PostSearchLevel / NodesLimit / MultiPV 除外 / 進捗報告対応）
+    Result solve_ex(const Position& position, Color attacker, int max_plies, int time_limit_ms,
+                    const std::atomic_bool& stop, const std::atomic_bool* also_stop,
+                    bool want_line, const RunOptions& run_options);
+
 private:
     Result run_search(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                       const std::atomic_bool& stop, const std::atomic_bool* also_stop,
-                      bool want_line, bool use_learned_order);
+                      bool want_line, const RunOptions& run_options);
     Result run_pooled_single(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                              const std::atomic_bool& stop, const std::atomic_bool* also_stop,
-                             bool want_line, bool use_learned_order);
-    Result collect_result(bool want_line, bool externally_stopped) const;
+                             bool want_line, const RunOptions& run_options);
+    Result collect_result(bool want_line, bool require_exact, bool externally_stopped) const;
     void configure_workers();
     void worker_loop(int worker_index);
     void shutdown();
@@ -108,7 +124,8 @@ private:
     int job_max_plies_ = kNoPlyLimit;
     int job_time_limit_ms_ = 0;
     bool job_want_line_ = false;
-    bool job_use_learned_order_ = false;
+    RunOptions job_run_options_{};
+    std::atomic<std::uint64_t> internal_shared_nodes_{0};
     const std::atomic_bool* job_stop_ = nullptr;
     const std::atomic_bool* job_also_stop_ = nullptr;
 

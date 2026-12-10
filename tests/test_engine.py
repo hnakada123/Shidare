@@ -413,7 +413,9 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(lines[-1], 'checkmate timeout')
         self.assertFalse(any(line.startswith('bestmove ') for line in lines))
         self.engine.send(difficult + '\ngo mate 600000\nposition startpos\ngo mate 1000')
-        self.assertEqual(self.engine.until('checkmate '), ['checkmate nomate'])
+        lines = self.engine.until('checkmate ')
+        self.assertEqual(lines[-1], 'checkmate nomate', lines)
+        self.assertEqual(sum(1 for line in lines if line.startswith('checkmate ')), 1, lines)
 
     def test_standard_mate_uses_proof_number_search(self):
         # 59 手詰。反復深化の探索は時間内に解けないので、証明数探索が最短の手順を返す。
@@ -441,6 +443,73 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.until('checkmate ', timeout=3)[-1], 'checkmate timeout')
         self.engine.send('position sfen ' + PROBLEMS[0][0] + '\ngo mate 5000')
         self.assertEqual(self.engine.until('checkmate ')[-1], 'checkmate ' + PROBLEMS[0][1])
+
+    def test_standard_mate_komoring_options_multipv_and_info(self):
+        # KomoringHeights 互換 USI オプションが宣言されていること
+        self.engine.send('usi')
+        usi_lines = self.engine.until('usiok')
+        self.assertIn('option name PostSearchLevel type combo default MinLength var None var MinLength',
+                      usi_lines)
+        self.assertIn('option name RootIsAndNodeIfChecked type check default true', usi_lines)
+        self.assertIn('option name NodesLimit type spin default 0 min 0 max 10000000000', usi_lines)
+
+        # PostSearchLevel=None でも合法な詰み手順と info score mate が返ること
+        self.engine.send('setoption name PostSearchLevel value None')
+        self.engine.send('position sfen ' + PROBLEMS[0][0] + '\ngo mate 5000')
+        lines = self.engine.until('checkmate ')
+        self.assertTrue(any('score mate ' in line and ' pv ' in line and ' nodes ' in line for line in lines),
+                        lines)
+        self.assertGreaterEqual(len(lines[-1].split()) - 1, 5, lines)
+        self.engine.send('setoption name PostSearchLevel value MinLength')
+
+        # RootIsAndNodeIfChecked: 王手のかかった玉方手番（攻方玉なし）を AND ノードとして判定できること
+        self.engine.send('setoption name RootIsAndNodeIfChecked value true')
+        self.engine.send('position sfen ' + PROBLEMS[0][0] + ' moves 3c5c+\ngo mate 5000')
+        lines = self.engine.until('checkmate ')
+        self.assertTrue(any('score mate -4 ' in line for line in lines), lines)
+        self.assertEqual(len(lines[-1].split()) - 1, 4, lines)
+        self.assertEqual(lines[-1].split()[1], '4d4e', lines)
+
+        self.engine.send('position sfen ' + PROBLEMS[2][0] + ' moves R*1i\ngo mate 5000')
+        self.assertEqual(self.engine.until('checkmate ')[-1], 'checkmate nomate')
+
+        # RootIsAndNodeIfChecked=false では攻方玉なしの王手局面を OR ノード扱いとする
+        self.engine.send('setoption name RootIsAndNodeIfChecked value false')
+        self.engine.send('position sfen ' + PROBLEMS[0][0] + ' moves 3c5c+\ngo mate 5000')
+        self.assertEqual(self.engine.until('checkmate ')[-1], 'checkmate timeout')
+        self.engine.send('setoption name RootIsAndNodeIfChecked value true')
+
+        # NodesLimit: go mate infinite でも難問をノード上限で即打ち切ること、通常探索にも効くこと
+        self.engine.send('setoption name NodesLimit value 500')
+        self.engine.send('position sfen ' + HARD_PROBLEM + '\ngo mate infinite')
+        lines = self.engine.until('checkmate ', timeout=5)
+        self.assertEqual(lines[-1], 'checkmate timeout', lines)
+        self.engine.send('position startpos\ngo depth 20')
+        lines = self.engine.until('bestmove ', timeout=5)
+        self.assertTrue(lines[-1].startswith('bestmove '), lines)
+        self.engine.send('setoption name NodesLimit value 0')
+
+        # MultiPV: 余詰局面で異なる初手の複数解を multipv 1, 2 として列挙すること
+        cooked = '5k3/9/9/3+P1B1N1/9/9/9/9/9 b RSrb4g3s3n4l17p 1'
+        self.engine.send('setoption name MultiPV value 3')
+        self.engine.send('position sfen ' + cooked + '\ngo mate 5000')
+        lines = self.engine.until('checkmate ', timeout=10)
+        mpv_first_moves = {}
+        for line in lines:
+            m = re.search(r'multipv (\d+) score mate (\d+) .* pv (\S+)', line)
+            if m:
+                mpv_first_moves[int(m.group(1))] = (int(m.group(2)), m.group(3))
+        self.assertIn(1, mpv_first_moves, lines)
+        self.assertIn(2, mpv_first_moves, lines)
+        self.assertNotEqual(mpv_first_moves[1][1], mpv_first_moves[2][1], lines)
+        self.assertEqual(lines[-1].split()[1], mpv_first_moves[1][1], lines)
+        self.engine.send('setoption name MultiPV value 1')
+
+        # 難問探索中に途中経過の info（nodes / time / nps / hashfull）が出力されること
+        self.engine.send('position sfen ' + HARD_PROBLEM + '\ngo mate 600')
+        lines = self.engine.until('checkmate ', timeout=5)
+        self.assertTrue(any(line.startswith('info depth ') and ' nodes ' in line and ' nps ' in line
+                            and ' hashfull ' in line for line in lines), lines)
 
     def test_signed_mate_scores_and_search_information(self):
         position = 'position sfen 9/9/6R1+R/5k3/9/7+S1/9/9/4K4 b 2b4g3s4n4l18p 1'

@@ -1045,4 +1045,130 @@ TEST_CASE(tsume_solver_defense_search) {
           res.status == TsumeStatus::NoMate || res.status == TsumeStatus::Limit);
 }
 
+// KomoringHeights 互換オプション: PostSearchLevel / RootIsAndNodeIfChecked / NodesLimit / MultiPV / 途中経過
+TEST_CASE(tsume_solver_komoring_options_multipv_and_progress) {
+    std::atomic_bool stop{false};
+    const auto pool = shared_tsume_dfpn_pool();
+
+    // 1) PostSearchLevel::None vs MinLength
+    {
+        const Position pos31 = load(kMate31.sfen);
+        TsumeSolveOptions opts_none;
+        opts_none.post_search_level = TsumePostSearchLevel::None;
+        const TsumeSolution sol_none = solve_tsume_ex(pos31, kAmpleMs, stop, 2, opts_none, pool.get());
+        CHECK_EQ(sol_none.status, TsumeSolution::Status::Mate);
+        CHECK(sol_none.plies >= 31);
+        CHECK_EQ(static_cast<int>(sol_none.line.size()), sol_none.plies);
+        CHECK(valid_mate_line(pos31, Color::Black, sol_none.line));
+
+        TsumeSolveOptions opts_min;
+        opts_min.post_search_level = TsumePostSearchLevel::MinLength;
+        const TsumeSolution sol_min = solve_tsume_ex(pos31, kAmpleMs, stop, 2, opts_min, pool.get());
+        CHECK_EQ(sol_min.status, TsumeSolution::Status::Mate);
+        CHECK_EQ(sol_min.plies, 31);
+        CHECK(valid_mate_line(pos31, Color::Black, sol_min.line));
+    }
+
+    // 2) RootIsAndNodeIfChecked: 王手のかかった玉方手番局面（攻方玉なし）
+    {
+        const Position after_check = load(kShortProblems[0].sfen, "3c5c+");
+        TsumeSolveOptions opts_and;
+        opts_and.root_is_and_if_checked = true;
+        const TsumeSolution sol_and =
+            solve_tsume_ex(after_check, kAmpleMs, stop, 2, opts_and, pool.get());
+        CHECK_EQ(sol_and.status, TsumeSolution::Status::Mate);
+        CHECK_EQ(sol_and.plies, 4);
+        CHECK_EQ(sol_and.line.size(), std::size_t{4});
+        CHECK_EQ(usi(after_check, sol_and.best_move), std::string("4d4e"));
+        CHECK(valid_mate_line(after_check, Color::Black, sol_and.line));
+
+        // 逃れのある王手後局面では NoMate
+        const Position after_escape = load(kShortProblems[2].sfen, "R*1i");
+        const TsumeSolution sol_nomate =
+            solve_tsume_ex(after_escape, kAmpleMs, stop, 2, opts_and, pool.get());
+        CHECK_EQ(sol_nomate.status, TsumeSolution::Status::NoMate);
+
+        // 既に詰んでいる局面では 0 手詰み
+        const Position mated = load(kShortProblems[0].sfen, kShortProblems[0].solution);
+        const TsumeSolution sol_zero =
+            solve_tsume_ex(mated, kAmpleMs, stop, 1, opts_and, pool.get());
+        CHECK_EQ(sol_zero.status, TsumeSolution::Status::Mate);
+        CHECK_EQ(sol_zero.plies, 0);
+        CHECK(sol_zero.line.empty());
+
+        // RootIsAndNodeIfChecked = false なら OR ノード扱い（相手玉なしで王手なし → NoMate）
+        TsumeSolveOptions opts_or;
+        opts_or.root_is_and_if_checked = false;
+        const TsumeSolution sol_or =
+            solve_tsume_ex(after_check, kAmpleMs, stop, 1, opts_or, pool.get());
+        CHECK_EQ(sol_or.status, TsumeSolution::Status::NoMate);
+    }
+
+    // 3) NodesLimit: 時間無制限でもノード上限で速やかに Unknown（exhausted == false）を返す
+    {
+        const Position hard = load(kMate31Hard);
+        TsumeSolveOptions opts_limit;
+        opts_limit.node_limit = 500;
+        const auto t0 = std::chrono::steady_clock::now();
+        const TsumeSolution sol = solve_tsume_ex(hard, 0, stop, 2, opts_limit, pool.get());
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        CHECK_EQ(sol.status, TsumeSolution::Status::Unknown);
+        CHECK(!sol.exhausted);
+        CHECK(sol.nodes > 0);
+    }
+
+    // 4) MultiPV: 余詰のある局面で異なる初手の複数解を列挙、完全作では 1 解のみ
+    {
+        const Position cooked = load("5k3/9/9/3+P1B1N1/9/9/9/9/9 b RSrb4g3s3n4l17p 1");
+        TsumeSolveOptions opts_mpv;
+        opts_mpv.multi_pv = 4;
+        std::vector<TsumeProgressInfo> updates;
+        opts_mpv.progress_cb = [&](const TsumeProgressInfo& info) { updates.push_back(info); };
+        const TsumeSolution sol = solve_tsume_ex(cooked, kAmpleMs, stop, 2, opts_mpv, pool.get());
+        CHECK_EQ(sol.status, TsumeSolution::Status::Mate);
+        CHECK(sol.alternatives.size() >= 2);
+        std::vector<std::string> first_moves;
+        int prev_plies = 0;
+        for (const TsumeAlternative& alt : sol.alternatives) {
+            CHECK(alt.plies >= prev_plies);
+            prev_plies = alt.plies;
+            CHECK_EQ(static_cast<int>(alt.line.size()), alt.plies);
+            CHECK(valid_mate_line(cooked, Color::Black, alt.line));
+            const std::string first = usi(cooked, alt.best_move);
+            CHECK(std::find(first_moves.begin(), first_moves.end(), first) == first_moves.end());
+            first_moves.push_back(first);
+        }
+        CHECK(std::find(first_moves.begin(), first_moves.end(), "S*3b") != first_moves.end());
+        CHECK(std::find(first_moves.begin(), first_moves.end(), "S*4b") != first_moves.end());
+        CHECK(std::any_of(updates.begin(), updates.end(), [](const TsumeProgressInfo& info) {
+            return info.show_multipv && info.multipv == 2 && info.has_mate && !info.pv.empty();
+        }));
+
+        // 初手一意の 5 手詰では MultiPV=3 でも 1 解のみで不詰確定終了
+        const Position unique5 = load(kShortProblems[0].sfen);
+        TsumeSolveOptions opts_unique;
+        opts_unique.multi_pv = 3;
+        const TsumeSolution sol_u = solve_tsume_ex(unique5, kAmpleMs, stop, 2, opts_unique, pool.get());
+        CHECK_EQ(sol_u.status, TsumeSolution::Status::Mate);
+        CHECK_EQ(sol_u.alternatives.size(), std::size_t{1});
+        CHECK_EQ(sol_u.plies, 5);
+    }
+
+    // 5) 進捗コールバック: 難問の探索中に定期進捗が通知されること
+    {
+        const Position hard = load(kMate31Hard);
+        TsumeSolveOptions opts_prog;
+        opts_prog.progress_interval_ms = 60;
+        std::vector<TsumeProgressInfo> updates;
+        opts_prog.progress_cb = [&](const TsumeProgressInfo& info) { updates.push_back(info); };
+        const TsumeSolution sol = solve_tsume_ex(hard, 350, stop, 2, opts_prog, pool.get());
+        CHECK(sol.status == TsumeSolution::Status::Unknown ||
+              sol.status == TsumeSolution::Status::Mate);
+        CHECK(!updates.empty());
+        CHECK(std::any_of(updates.begin(), updates.end(), [](const TsumeProgressInfo& info) {
+            return info.nodes > 0 && info.depth >= 0;
+        }));
+    }
+}
+
 }  // namespace

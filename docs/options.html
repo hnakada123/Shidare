@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>エンジンオプション解説 — Shidare</title>
-<meta name="description" content="ShogiGUI・将棋所・ShogiHome などの USI 対応将棋 GUI で設定できる Shidare の全エンジンオプション（全 39 項目）の型・既定値・設定の目安を詳しく解説します。">
+<meta name="description" content="ShogiGUI・将棋所・ShogiHome などの USI 対応将棋 GUI で設定できる Shidare の全エンジンオプション（全 42 項目）の型・既定値・設定の目安を詳しく解説します。">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/shidare-icon-small.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
@@ -34,7 +34,7 @@
     <p class="breadcrumb"><a href="index.html">Shidare</a> / エンジンオプション解説</p>
     <h1 class="page-title">エンジンオプション解説</h1>
     <p class="page-lead">
-      ShogiGUI・将棋所・ShogiHome などの USI 対応将棋ソフト（GUI）のエンジン設定画面から変更できる、Shidare の全 39 個の公開オプションを解説します。自分の PC で<a href="#tuning">棋力を引き上げるための設定手順</a>と、<a href="#safety">PC の破損・故障を防ぐための安全上の注意</a>もあわせて確認してください。
+      ShogiGUI・将棋所・ShogiHome などの USI 対応将棋ソフト（GUI）のエンジン設定画面から変更できる、Shidare の全 42 個の公開オプションを解説します。自分の PC で<a href="#tuning">棋力を引き上げるための設定手順</a>と、<a href="#safety">PC の破損・故障を防ぐための安全上の注意</a>もあわせて確認してください。
     </p>
     <ul class="toc-list" aria-label="ページ内目次">
       <li><a href="#tuning">棋力を高める設定</a></li>
@@ -311,7 +311,7 @@
           <tr id="opt-MultiPV">
             <td><code class="opt-name">MultiPV</code></td>
             <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>1</code></span><span class="opt-range">範囲: 1〜32</span></div></td>
-            <td>読み筋（PV）を上位何手まで出力するかを指定します。検討時に第 2 候補・第 3 候補の評価値や変化を比較したいときは <code>3</code>〜<code>5</code> 程度に設定します。<span class="opt-note"><code>2</code> 以上にすると探索負荷が増え、複数スレッド時は Lazy SMP ではなく根の手を分担する並列探索になります。対局時は <code>1</code>（既定）が最も強くなります。非公開の別名 <code>USI_MultiPV</code> も <code>setoption</code> で受け付けます。</span></td>
+            <td>読み筋（PV）を上位何手まで出力するかを指定します。検討時に第 2 候補・第 3 候補の評価値や変化を比較したいときは <code>3</code>〜<code>5</code> 程度に設定します。<code>go mate</code> による詰み探索でも、異なる初手の詰み手順（複数解・余詰）を <code>MultiPV</code> 本まで手数順に <code>info ... multipv k ...</code> で列挙します。<span class="opt-note"><code>2</code> 以上にすると探索負荷が増え、複数スレッド時は Lazy SMP ではなく根の手を分担する並列探索になります。対局時は <code>1</code>（既定）が最も強くなります。非公開の別名 <code>USI_MultiPV</code> も <code>setoption</code> で受け付けます。</span></td>
           </tr>
           <tr id="opt-USI_LimitStrength">
             <td><code class="opt-name">USI_LimitStrength</code></td>
@@ -440,6 +440,21 @@
             <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
             <td><code>go mate</code> の証明数探索（df-pn）で、あらかじめ学習済みの重みを使って王手の探索順序を決めるかどうかを指定します。<span class="opt-note">通常の詰み探索では既定の <code>false</code> のままで十分ですが、長手数の詰将棋で探索順を変えたい場合に <code>true</code> を試せます。</span></td>
           </tr>
+          <tr id="opt-PostSearchLevel">
+            <td><code class="opt-name">PostSearchLevel</code></td>
+            <td><div class="opt-meta"><span class="opt-type">combo</span><span>既定: <code>MinLength</code></span><span class="opt-range">None / MinLength</span></div></td>
+            <td><code>go mate</code> で詰みを見つけたあとに最短手数の厳密検証を行うかどうかを指定します。<code>MinLength</code>（既定）ではより短い詰みがないか検証して最短手順を返します。<code>None</code> では最短検証を省き、最初に見つかった合法な詰み手順をそのまま返します。<span class="opt-note">詰将棋の厳密最短手数確認や余詰検査では <code>MinLength</code>（既定）を使ってください。詰みの有無だけを素早く調べたい場合は <code>None</code> が有効です。</span></td>
+          </tr>
+          <tr id="opt-RootIsAndNodeIfChecked">
+            <td><code class="opt-name">RootIsAndNodeIfChecked</code></td>
+            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>true</code></span></div></td>
+            <td><code>go mate</code> の開始局面で手番側にすでに王手がかかっている場合、開始局面を玉方（AND ノード）として扱うかどうかを指定します。<code>true</code>（既定）では玉方が最長に粘る応手からの詰み手順（<code>score mate -N</code>）を探し、すでに詰んでいる場合は 0 手詰（<code>checkmate</code>）を返します。<code>false</code> にすると常に手番側を攻方（OR ノード）として扱います。<span class="opt-note">KomoringHeights 互換オプションです。外部クライアントが常に攻方手番として問い合わせる場合は <code>false</code> を指定します。</span></td>
+          </tr>
+          <tr id="opt-NodesLimit">
+            <td><code class="opt-name">NodesLimit</code></td>
+            <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>0</code></span><span class="opt-range">範囲: 0〜10000000000</span></div></td>
+            <td>探索する最大ノード数の上限を指定します（<code>0</code> で無制限）。通常の <code>go</code> と詰み探索の <code>go mate</code> の両方に適用されます。<span class="opt-note"><code>go mate</code> で上限に到達しても結論が出ない場合は <code>checkmate timeout</code> を返します。通常の <code>go nodes N</code> を併用した場合は小さい方が優先されます。</span></td>
+          </tr>
           <tr id="opt-TsumeMode">
             <td><code class="opt-name">TsumeMode</code></td>
             <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
@@ -567,7 +582,7 @@
 <section class="home-section" id="quick-index" aria-labelledby="quick-index-title">
   <div class="home-section-inner">
     <h2 id="quick-index-title">オプション名から探す（GUI 表示順）</h2>
-    <p class="section-lead">Shidare が <code>usi</code> コマンドで GUI に返す全 39 項目の並び順です。GUI の設定画面と見比べながら該当の項目へ移動できます。</p>
+    <p class="section-lead">Shidare が <code>usi</code> コマンドで GUI に返す全 42 項目の並び順です。GUI の設定画面と見比べながら該当の項目へ移動できます。</p>
     <ul class="quick-index">
       <li><a href="#opt-USI_Ponder">USI_Ponder</a></li>
       <li><a href="#opt-MultiPV">MultiPV</a></li>
@@ -607,6 +622,9 @@
       <li><a href="#opt-BookDir">BookDir</a></li>
       <li><a href="#opt-BookFile">BookFile</a></li>
       <li><a href="#opt-UseLearnedTsumeOrder">UseLearnedTsumeOrder</a></li>
+      <li><a href="#opt-PostSearchLevel">PostSearchLevel</a></li>
+      <li><a href="#opt-RootIsAndNodeIfChecked">RootIsAndNodeIfChecked</a></li>
+      <li><a href="#opt-NodesLimit">NodesLimit</a></li>
       <li><a href="#opt-TsumeMode">TsumeMode</a></li>
     </ul>
     <p class="more-link"><a href="index.html">← Shidare トップページへ戻る</a></p>

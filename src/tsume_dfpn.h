@@ -60,11 +60,23 @@ public:
     struct SearchOptions {
         // 複数回の solve() 間で確定済みの Proof / Refutation を保持し再利用する
         bool keep_conclusions_across_solves = false;
+        // true: 詰み発見後に 2 手短い手数での不詰を確かめ最短手数・最長抵抗応手を確定する（PostSearchLevel=MinLength）
+        // false: 最初に見つかった詰み手順を最短化せずそのまま返す（PostSearchLevel=None）
+        bool verify_min_length = true;
         // Settle（最短確定）の有界→有界反復で前世代見積もりの半減 pn を単調下界プライアとして引き継ぐ
         bool use_settle_prev_pn_prior = true;
         // 玉方の無防備合駒（玉方利き無しの無駄合候補）の反証数初期値へ加算するペナルティ
         // （2 により「玉逃げ/紐あり歩合(1) < 移動合(2) < 紐なし歩合(3) < 香合(5)」の単調序列を保つ）
         std::uint32_t unguarded_drop_penalty = 2;
+
+        // MultiPV 用: ルート（depth == 0）で除外する初手の一覧（nullptr で無効）
+        const std::vector<Move>* excluded_root_moves = nullptr;
+        // リアルタイム進捗・共有ノード上限監視用の原子変数（省略可）
+        std::atomic<std::uint64_t>* shared_nodes = nullptr;
+        std::uint64_t shared_node_limit = 0;
+        std::atomic<int>* progress_depth = nullptr;
+        std::atomic<int>* progress_hashfull = nullptr;
+        std::atomic<int>* progress_best_plies = nullptr;
 
         // 並列 df-pn ワーカー向け（ポートフォリオ多様化・空間ピグー混雑課金・獲得免疫共有）
         int margin_div = 2;

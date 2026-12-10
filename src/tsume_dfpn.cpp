@@ -316,11 +316,41 @@ public:
     }
 
     void publish_best_plies(int plies) {
-        if (!options_.shared_best_plies) return;
-        int prev = options_.shared_best_plies->load(std::memory_order_relaxed);
-        while (plies < prev &&
-               !options_.shared_best_plies->compare_exchange_weak(prev, plies, std::memory_order_release)) {
+        if (options_.shared_best_plies) {
+            int prev = options_.shared_best_plies->load(std::memory_order_relaxed);
+            while (plies < prev &&
+                   !options_.shared_best_plies->compare_exchange_weak(prev, plies, std::memory_order_release)) {
+            }
         }
+        if (options_.progress_best_plies) {
+            int prev = options_.progress_best_plies->load(std::memory_order_relaxed);
+            while ((prev <= 0 || plies < prev) &&
+                   !options_.progress_best_plies->compare_exchange_weak(prev, plies, std::memory_order_relaxed)) {
+            }
+        }
+    }
+
+    void flush_live_nodes() {
+        if (!options_.shared_nodes) return;
+        if (nodes_ > reported_nodes_) {
+            options_.shared_nodes->fetch_add(nodes_ - reported_nodes_, std::memory_order_relaxed);
+            reported_nodes_ = nodes_;
+        }
+    }
+
+    bool has_root_exclusions() const {
+        return options_.excluded_root_moves != nullptr && !options_.excluded_root_moves->empty();
+    }
+
+    bool is_excluded_root_move(const Move& move) const {
+        if (!has_root_exclusions()) return false;
+        for (const Move& ex : *options_.excluded_root_moves) {
+            if (ex.drop == move.drop && ex.from == move.from && ex.to == move.to &&
+                ex.piece == move.piece && ex.promote == move.promote) {
+                return true;
+            }
+        }
+        return false;
     }
 
     const SearchOptions& options() const { return options_; }
@@ -329,16 +359,34 @@ public:
     bool root_bound_tightened() const { return root_bound_tightened_; }
     std::uint64_t nodes() const { return nodes_; }
     std::uint64_t discarded_verdicts() const { return table_.discarded_verdicts(); }
+    int hashfull_permille() const { return table_.hashfull_permille(); }
 
 private:
     int remaining_at(int depth) const { return max_plies_ - depth; }
     int estimate_depth(int depth) const { return max_plies_ == kUnlimited ? 0 : depth; }
 
+    bool node_limit_reached() const {
+        if (node_limit_ > 0 && nodes_ >= node_limit_) return true;
+        if (options_.shared_nodes != nullptr && options_.shared_node_limit > 0 &&
+            options_.shared_nodes->load(std::memory_order_relaxed) >= options_.shared_node_limit) {
+            return true;
+        }
+        return false;
+    }
+
     void check_limits() {
+        flush_live_nodes();
+        if (options_.progress_hashfull) {
+            const int hf = table_.hashfull_permille();
+            int prev = options_.progress_hashfull->load(std::memory_order_relaxed);
+            while (hf > prev &&
+                   !options_.progress_hashfull->compare_exchange_weak(prev, hf, std::memory_order_relaxed)) {
+            }
+        }
         if (stops_.is_stopped()) {
             aborted_ = true;
             cancelled_ = true;
-        } else if ((node_limit_ > 0 && nodes_ >= node_limit_) || Clock::now() >= deadline_) {
+        } else if (node_limit_reached() || Clock::now() >= deadline_) {
             aborted_ = true;
         } else if (options_.shared_best_plies && max_plies_ == kUnlimited) {
             const int best = options_.shared_best_plies->load(std::memory_order_relaxed);
@@ -381,7 +429,14 @@ private:
     Visit visit(Numbers limit, int depth, const Site& site, Move prev_move) {
         const std::uint64_t start_nodes = nodes_;
         ++nodes_;
+        if (options_.progress_depth && depth > options_.progress_depth->load(std::memory_order_relaxed)) {
+            int prev = options_.progress_depth->load(std::memory_order_relaxed);
+            while (depth > prev &&
+                   !options_.progress_depth->compare_exchange_weak(prev, depth, std::memory_order_relaxed)) {
+            }
+        }
         if (node_limit_ > 0 && nodes_ >= node_limit_) {
+            flush_live_nodes();
             aborted_ = true;
             return {};
         }
@@ -405,7 +460,7 @@ private:
 
         // 玉方手番で残り手数 <= 1: 合法手が 1 つでもあれば次手残り 0 で即不詰、無ければ 0 手詰み
         if (!attack && depth > 0 && remaining <= 1) {
-            if (!pos_.has_legal_move()) return make_leaf_verdict(site, false, remaining);
+            if (!pos_.has_legal_move()) return make_leaf_verdict(site, false, remaining, depth);
             store_refutation(site, site.hand, true, remaining, 1);
             return out_of_plies;
         }
@@ -413,10 +468,17 @@ private:
         std::vector<Move>& moves = ws_.moves[static_cast<std::size_t>(depth)];
         if (attack) pos_.generate_checking_moves(moves);
         else pos_.generate_legal_moves(moves);
+        if (depth == 0 && has_root_exclusions()) {
+            moves.erase(std::remove_if(moves.begin(), moves.end(),
+                                       [this](const Move& move) { return is_excluded_root_move(move); }),
+                        moves.end());
+        }
 
-        if (moves.empty()) return make_leaf_verdict(site, attack, remaining);
+        if (moves.empty()) return make_leaf_verdict(site, attack, remaining, depth);
         if (remaining <= 0) {
-            store_refutation(site, site.hand, true, 0, 1);
+            if (!(depth == 0 && has_root_exclusions())) {
+                store_refutation(site, site.hand, true, 0, 1);
+            }
             return out_of_plies;
         }
         if (depth >= kMaxDepth) {
@@ -445,16 +507,17 @@ private:
         return conclude(key, site, depth, attack, current, nodes_ - start_nodes);
     }
 
-    Visit make_leaf_verdict(const Site& site, bool attack, int remaining) {
+    Visit make_leaf_verdict(const Site& site, bool attack, int remaining, int depth) {
+        const bool skip_store = (depth == 0 && has_root_exclusions());
         Visit leaf;
         if (!attack && pos_.is_in_check(pos_.side_to_move())) {
             leaf.numbers = {0, kInfinite};
             leaf.proof_hand = dom::with_defender_limits(pos_, attacker_, Hand{}, site.hand);
-            store_proof(site, leaf.proof_hand, 0, 1);
+            if (!skip_store) store_proof(site, leaf.proof_hand, 0, 1);
         } else {
             leaf.disproof_hand =
                 attack ? dom::compute_attack_leaf_disproof_hand(pos_, attacker_, site) : site.hand;
-            store_refutation(site, leaf.disproof_hand, false, remaining, 1);
+            if (!skip_store) store_refutation(site, leaf.disproof_hand, false, remaining, 1);
             leaf.numbers = {kInfinite, 0};
         }
         return leaf;
@@ -786,14 +849,15 @@ private:
     // 子の局面を調べ終えた局面の結論を表に覚え、親に返す値を作る
     Visit conclude(std::uint64_t key, const Site& site, int depth, bool attack,
                    const Tally& totals, std::uint64_t work) {
+        const bool skip_root_store = (depth == 0 && has_root_exclusions());
         Visit result;
         result.numbers = totals.numbers;
         if (totals.numbers.pn == 0) {
-            if (depth == 0 && !attack) root_reply_ = ws_.moves[0][totals.longest];
+            if (depth == 0) root_reply_ = ws_.moves[0][attack ? totals.shortest : totals.longest];
             result.length = totals.length;
             if (totals.length >= kAssumedLength) {
                 result.proof_hand = site.hand;
-                store_assumed_mate(key, work);
+                if (!skip_root_store) store_assumed_mate(key, work);
                 return result;
             }
             const std::vector<Child>& children = ws_.children[static_cast<std::size_t>(depth)];
@@ -811,11 +875,11 @@ private:
                 for (const Child& child : children) result.proof_hand.raise(child.proof_hand);
                 result.proof_hand = dom::with_defender_limits(pos_, attacker_, result.proof_hand, site.hand);
             }
-            store_proof(site, result.proof_hand, totals.length, work);
+            if (!skip_root_store) store_proof(site, result.proof_hand, totals.length, work);
             return result;
         }
         if (totals.numbers.dn != 0) {
-            table_.store_estimate(key, estimate_depth(depth), totals.numbers);
+            if (!skip_root_store) table_.store_estimate(key, estimate_depth(depth), totals.numbers);
             return result;
         }
         if (depth == 0 && !attack) root_reply_ = ws_.moves[0][totals.refuter];
@@ -848,10 +912,10 @@ private:
                 attack ? dom::compute_attack_node_disproof_hand(pos_, attacker_, site, ws_.moves[d], ws_.children[d])
                        : dom::compute_defense_disproof_hand(pos_, attacker_, site,
                                                             ws_.moves[d][totals.refuter], totals.disproof_hand);
-            store_refutation(site, result.disproof_hand, limited, remaining, work);
+            if (!skip_root_store) store_refutation(site, result.disproof_hand, limited, remaining, work);
             return result;
         }
-        if (!above.incomplete) {
+        if (!above.incomplete && !skip_root_store) {
             table_.remember_path_disproof(key, above, limited ? remaining : kUnlimited);
         }
         result.disproof.dependencies = above;
@@ -903,6 +967,7 @@ private:
     int prev_run_max_plies_ = -1;
     bool use_prev_est_ = false;
     std::uint64_t nodes_ = 0;
+    std::uint64_t reported_nodes_ = 0;
     bool aborted_ = false;
     bool cancelled_ = false;
     bool root_bound_tightened_ = false;
@@ -927,13 +992,13 @@ public:
         std::vector<Move> line;
         int plies = result.plies;
         Move move = result.move;
-        while (true) {
+        while (plies > 0) {
             if (!move.is_valid()) return;
             line.push_back(move);
             cur.do_move(move);
             if (--plies <= 0) break;
             if (cur.side_to_move() == core_.attacker()) {
-                const Settled found = ensure_mating_move(cur, plies, move, deadline);
+                const Settled found = ensure_mating_move(cur, plies, move, deadline, false);
                 if (found == Settled::Cancelled) result.status = Status::Cancelled;
                 if (found != Settled::Exact) return;
                 continue;
@@ -944,6 +1009,89 @@ public:
             if (settled != Settled::Exact || length != plies) return;
         }
         result.line = std::move(line);
+    }
+
+    // PostSearchLevel::None 用: 最短確認（settle）を行わず、証明済みの合法詰み手順を復元する
+    void follow_unsettled_line(const Position& root_pos, Result& result, Clock::time_point deadline) {
+        Position cur = root_pos;
+        std::vector<Move> line;
+        int budget = std::max(0, result.plies);
+        bool at_root = true;
+        while (true) {
+            const bool attack = cur.side_to_move() == core_.attacker();
+            if (!attack) {
+                std::vector<Move> replies;
+                cur.generate_legal_moves(replies);
+                if (replies.empty()) {
+                    if (cur.is_in_check(cur.side_to_move())) {
+                        result.line = std::move(line);
+                        result.plies = static_cast<int>(result.line.size());
+                        if (!result.line.empty()) result.move = result.line.front();
+                    }
+                    return;
+                }
+                if (budget <= 0) return;
+                int best_len = -1;
+                Move best_reply{};
+                for (const Move& reply : replies) {
+                    MoveUndo undo;
+                    cur.make_move(reply, undo);
+                    int len = core_.proven_length(cur);
+                    bool cancelled = false;
+                    if (len == kNoLength || len >= budget) {
+                        const Result proved = core_.run_at(cur, budget - 1, deadline, false);
+                        cancelled = (proved.status == Status::Cancelled);
+                        if (proved.status == Status::Mate) len = proved.plies;
+                        else len = kNoLength;
+                    }
+                    cur.unmake_move(reply, undo);
+                    if (cancelled) {
+                        result.status = Status::Cancelled;
+                        return;
+                    }
+                    if (len == kNoLength) return;
+                    if (len > best_len) {
+                        best_len = len;
+                        best_reply = reply;
+                    }
+                }
+                if (!best_reply.is_valid()) return;
+                line.push_back(best_reply);
+                cur.do_move(best_reply);
+                budget = best_len;
+                at_root = false;
+                continue;
+            }
+            if (budget <= 0) return;
+            Move move{};
+            if (at_root && result.move.is_valid() && !core_.is_excluded_root_move(result.move)) {
+                MoveUndo undo;
+                cur.make_move(result.move, undo);
+                const int child_len = core_.proven_length(cur);
+                cur.unmake_move(result.move, undo);
+                if (child_len < budget) {
+                    move = result.move;
+                    budget = child_len;
+                }
+            }
+            if (!move.is_valid()) {
+                int next_budget = budget;
+                const Settled found = ensure_mating_move(cur, next_budget, move, deadline, at_root);
+                if (found == Settled::Cancelled) {
+                    result.status = Status::Cancelled;
+                    return;
+                }
+                if (found != Settled::Exact || !move.is_valid()) return;
+                MoveUndo undo;
+                cur.make_move(move, undo);
+                const int child_len = core_.proven_length(cur);
+                cur.unmake_move(move, undo);
+                budget = (child_len != kNoLength) ? child_len : std::max(0, next_budget - 1);
+            }
+            line.push_back(move);
+            cur.do_move(move);
+            at_root = false;
+        }
     }
 
 private:
@@ -961,7 +1109,7 @@ private:
             plies = shorter.plies;
             core_.publish_best_plies(plies);
         }
-        if (settled == Settled::Exact) settled = ensure_mating_move(pos, plies, move, deadline);
+        if (settled == Settled::Exact) settled = ensure_mating_move(pos, plies, move, deadline, true);
         return settled;
     }
 
@@ -1011,13 +1159,14 @@ private:
     }
 
     // 攻方手番の局面で、plies 手より短く詰む王手のうち、後の局面の詰みがいちばん短いもの
-    bool find_mating_move(const Position& pos, int plies, Move& move) const {
+    bool find_mating_move(const Position& pos, int plies, Move& move, bool is_root) const {
         Position cur = pos;
         std::vector<Move> checks;
         cur.generate_checking_moves(checks);
         int shortest = plies;
         bool found = false;
         for (const Move& check : checks) {
+            if (is_root && core_.is_excluded_root_move(check)) continue;
             MoveUndo undo;
             cur.make_move(check, undo);
             const int length = core_.proven_length(cur);
@@ -1030,12 +1179,13 @@ private:
         return found;
     }
 
-    Settled ensure_mating_move(const Position& pos, int plies, Move& move, Clock::time_point deadline) {
-        if (find_mating_move(pos, plies, move)) return Settled::Exact;
+    Settled ensure_mating_move(const Position& pos, int plies, Move& move,
+                               Clock::time_point deadline, bool is_root) {
+        if (find_mating_move(pos, plies, move, is_root)) return Settled::Exact;
         // 並列共有証明で子展開を省いた攻方局面は、残手数上限 plies で詰み手を補完する
         const Result proved = core_.run_at(pos, plies, deadline, false);
         if (proved.status == Status::Cancelled) return Settled::Cancelled;
-        return (proved.status == Status::Mate && find_mating_move(pos, plies, move))
+        return (proved.status == Status::Mate && find_mating_move(pos, plies, move, is_root))
                    ? Settled::Exact
                    : Settled::Unverified;
     }
@@ -1161,13 +1311,34 @@ Result TsumeDfpnSearch::solve_with_stops(const Position& position, Color attacke
 
     if (result.status == Status::Mate) {
         core.publish_best_plies(result.plies);
-        // 3) 最短の手数と、最初の手を確かめる。
         ShortestLineResolver resolver(core);
-        const Settled settled =
-            resolver.settle(position, result.plies, result.move, deadline, known_no_mate_plies);
-        if (settled == Settled::Cancelled) result.status = Status::Cancelled;
-        result.exact = (settled == Settled::Exact);
-        if (want_line && result.exact) resolver.follow_line(position, result, deadline);
+        if (options_.verify_min_length) {
+            // 3) 最短の手数と、最初の手を確かめる。
+            const Settled settled =
+                resolver.settle(position, result.plies, result.move, deadline, known_no_mate_plies);
+            if (settled == Settled::Cancelled) result.status = Status::Cancelled;
+            result.exact = (settled == Settled::Exact);
+            if (want_line && result.exact) resolver.follow_line(position, result, deadline);
+        } else {
+            // PostSearchLevel=None: 最短化（settle）を省き、証明表から合法な詰み手順を即座に復元する。
+            result.exact = false;
+            if (want_line) {
+                resolver.follow_unsettled_line(position, result, deadline);
+            } else if (!result.move.is_valid() && position.side_to_move() == attacker && result.plies > 0) {
+                // 手順復元不要でも初手だけ補完する
+                Result probe = result;
+                resolver.follow_unsettled_line(position, probe, deadline);
+                if (!probe.line.empty()) result.move = probe.line.front();
+            }
+        }
+    }
+    core.flush_live_nodes();
+    if (options_.progress_hashfull) {
+        const int hf = core.hashfull_permille();
+        int prev = options_.progress_hashfull->load(std::memory_order_relaxed);
+        while (hf > prev &&
+               !options_.progress_hashfull->compare_exchange_weak(prev, hf, std::memory_order_relaxed)) {
+        }
     }
     result.nodes = core.nodes();
     result.discarded_verdicts = core.discarded_verdicts();

@@ -21,6 +21,7 @@ inline constexpr int kDefaultResignValue = 99999;
 inline constexpr int kMaxResignValue = 99999;
 inline constexpr int kMaxOptionMillis = 600000;
 inline constexpr int kMaxSlowMover = 1000;
+inline constexpr long long kMaxNodesLimit = 10000000000LL;
 inline constexpr bool kDefaultOwnBook = true;
 inline constexpr const char* kDefaultBookDir = "book";
 inline constexpr const char* kDefaultBookFile = "shidare_book.db";
@@ -43,6 +44,8 @@ struct Option {
 Option check_option(std::string name, bool default_value, std::function<void(bool)> apply);
 // spin: 読めない値は既定値とし、範囲に収めてから渡す。
 Option spin_option(std::string name, int default_value, int min, int max, std::function<void(int)> apply);
+Option spin_option_i64(std::string name, long long default_value, long long min, long long max,
+                       std::function<void(long long)> apply);
 Option combo_option(std::string name, std::string default_value, std::vector<std::string> vars,
                     std::function<void(const std::string&)> apply);
 Option string_option(std::string name, std::string default_value, std::function<void(const std::string&)> apply);

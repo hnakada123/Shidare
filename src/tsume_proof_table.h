@@ -276,6 +276,8 @@ public:
     // 同一バケット内で現在世代を探し、無ければ直前ラン世代（Settle 単調プライア用）も参照する
     const Numbers* find_or_prev(std::uint64_t key, bool& is_prev) const;
     void store(std::uint64_t key, Numbers numbers);
+    std::size_t used() const { return used_; }
+    static constexpr std::size_t max_capacity() { return kMaxEstimateBuckets * kWays; }
 
 private:
     static constexpr std::size_t kWays = 4;
@@ -360,6 +362,7 @@ public:
     void remember_path_disproof(std::uint64_t key, const Dependencies& dependencies, int valid_up_to);
 
     std::uint64_t discarded_verdicts() const { return discarded_verdicts_; }
+    int hashfull_permille() const;
     bool is_initialized() const { return initialized_; }
 
 private:
