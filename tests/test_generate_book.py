@@ -14,10 +14,16 @@ import unittest
 import zipfile
 
 from tool_imports import ROOT, TEXT
-import generate_book as gen
 import package_release as package
 import validate_generated_book as validator
 from shidare_tools.book import read_book
+from shidare_tools.book_gen import (
+    build_rights_documents,
+    compute_minimax,
+    find_holes,
+    pv_line,
+    select_frontier,
+)
 from shidare_tools.files import digest_file
 from shidare_tools.usi import START_KEY
 
@@ -68,20 +74,20 @@ class MinimaxUnitTests(unittest.TestCase):
             'B': [make_edge('B', '8c8d', 'L1', score=-40),
                   make_edge('B', '5a5b', START_KEY, score=0)],
         }
-        res_b = gen.compute_minimax(nodes, edges, 'b')
+        res_b = compute_minimax(nodes, edges, 'b')
         self.assertEqual(res_b['values']['A'], -80)
         self.assertEqual(res_b['values']['B'], 40)
         self.assertEqual(res_b['values'][START_KEY], 40)
         self.assertEqual(res_b['best_edge'][START_KEY]['move'], '7g7f')
         self.assertIn(('B', '5a5b'), res_b['cycle_edges'])
-        self.assertEqual(gen.pv_line(res_b), ['7g7f', '8c8d'])
+        self.assertEqual(pv_line(res_b), ['7g7f', '8c8d'])
 
         # Same graph from White's perspective (Root is OPP so White minimizes White's score):
         # L1 is +40 for Black => -40 for White. L2 is -80 for Black => +80 for White.
         # A (White turn) maximizes White => +80 via 3c3d.
         # B (White turn) maximizes White => -40 via 8c8d (cycle edge excluded).
         # Root (Black/OPP turn) minimizes White => min(+80, -40) = -40 via 7g7f.
-        res_w = gen.compute_minimax(nodes, edges, 'w')
+        res_w = compute_minimax(nodes, edges, 'w')
         self.assertEqual(res_w['values']['A'], 80)
         self.assertEqual(res_w['values']['B'], -40)
         self.assertEqual(res_w['values'][START_KEY], -40)
@@ -98,8 +104,8 @@ class MinimaxUnitTests(unittest.TestCase):
                 make_edge(START_KEY, '7g7f', 'UNEXP', score=15, eb=False, ew=False),
             ]
         }
-        mm = {'b': gen.compute_minimax(nodes, edges, 'b')}
-        holes = gen.find_holes(nodes, edges, ['b'], mm, black_floor=0, white_floor=-120)
+        mm = {'b': compute_minimax(nodes, edges, 'b')}
+        holes = find_holes(nodes, edges, ['b'], mm, black_floor=0, white_floor=-120)
         self.assertEqual(len(holes), 1)
         self.assertEqual(holes[0]['key'], START_KEY)
         self.assertEqual(holes[0]['best_alt'], '7g7f')
@@ -119,9 +125,9 @@ class MinimaxUnitTests(unittest.TestCase):
                 make_edge(START_KEY, '5g5f', 'NORMAL', score=0, eb=True, ew=False),
             ]
         }
-        mm = {'b': gen.compute_minimax(nodes, edges, 'b')}
-        frontier = gen.select_frontier(nodes, edges, ['b'], mm, max_ply=10,
-                                       prune_advantage=250, batch_size=10)
+        mm = {'b': compute_minimax(nodes, edges, 'b')}
+        frontier = select_frontier(nodes, edges, ['b'], mm, max_ply=10,
+                                   prune_advantage=250, batch_size=10)
         keys = [u for u, _, _ in frontier]
         self.assertNotIn('PRUNED', keys)
         self.assertEqual(keys[0], 'PINNED')
@@ -135,7 +141,7 @@ class MinimaxUnitTests(unittest.TestCase):
             'eval_sha256': 'b' * 64,
             'book_sha256': 'c' * 64,
         }
-        notice, rights = gen.build_rights_documents(report, Path('book.db'))
+        notice, rights = build_rights_documents(report, Path('book.db'))
         self.assertIn('要ライセンス確認', notice)
         self.assertEqual(rights['status'], 'unconfirmed')
         self.assertFalse(rights['release_book_ready'])

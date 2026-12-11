@@ -19,7 +19,7 @@ from shidare_tools.engines import Referee, ShidareDiagnostics, Teacher, replay
 from shidare_tools.files import (changed_sources, code_fingerprint, connect_database, digest_file, digest_files,
                                  fingerprint, frozen_manifest, option_files, output_lock, write_json)
 from shidare_tools.parallel import WorkerPool
-from shidare_tools.teacher_data import position_key
+from shidare_tools.sfen import position_key
 from shidare_tools.usi import position_command
 
 VERSION = 1

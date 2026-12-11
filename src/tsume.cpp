@@ -3,6 +3,8 @@
 #include "movegen.h"
 
 #include <algorithm>
+#include <chrono>
+#include <deque>
 #include <utility>
 
 namespace shogi {
@@ -595,9 +597,21 @@ void TsumeSearch::prepare_table(Color attacker) {
     }
 }
 
+const char* tsume_status_text(TsumeStatus status) noexcept {
+    switch (status) {
+        case TsumeStatus::Mate: return "mate";
+        case TsumeStatus::NoMate: return "nomate";
+        case TsumeStatus::Limit: return "depthlimit";
+        case TsumeStatus::Timeout: return "timeout";
+        case TsumeStatus::Cancelled: return "cancelled";
+    }
+    return "unknown";
+}
+
 TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max_plies,
                                int time_limit_ms, const std::atomic_bool& stop, int threads,
-                               const std::atomic_bool* also_stop) {
+                               const std::atomic_bool* also_stop,
+                               const TsumeRunOptions& options) {
     prepare_table(attacker);
     max_plies = std::clamp(max_plies, 0, kMaxPlies);
     const int use_threads = std::clamp(threads, 1, 128);
@@ -607,9 +621,9 @@ TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max
                                     std::chrono::milliseconds(std::max(1, time_limit_ms));
 
     std::vector<CompactMove> excluded_compact;
-    if (excluded_root_moves_ != nullptr && !excluded_root_moves_->empty()) {
-        excluded_compact.reserve(excluded_root_moves_->size());
-        for (const Move& mv : *excluded_root_moves_) {
+    if (options.excluded_root_moves != nullptr && !options.excluded_root_moves->empty()) {
+        excluded_compact.reserve(options.excluded_root_moves->size());
+        for (const Move& mv : *options.excluded_root_moves) {
             const CompactMove cm = CompactMove::from_move(mv);
             if (!cm.is_none()) excluded_compact.push_back(cm);
         }
@@ -627,10 +641,10 @@ TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max
     main.deadline = deadline;
     main.nodes = 0;
     main.reported_nodes = 0;
-    main.node_limit = node_limit_;
-    main.shared_nodes = shared_nodes_;
-    main.shared_node_limit = shared_node_limit_;
-    main.current_move_raw = current_move_raw_;
+    main.node_limit = options.node_limit;
+    main.shared_nodes = options.shared_nodes;
+    main.shared_node_limit = options.shared_node_limit;
+    main.current_move_raw = options.current_move_raw;
     main.excluded_root_moves = excluded_compact.empty() ? nullptr : &excluded_compact;
     main.table = table_.get();
     main.bucket_count = bucket_count_;
@@ -644,12 +658,50 @@ TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max
     CompactResult best;
     const int first = position.side_to_move() == attacker ? 1 : 0;
     for (int depth = first; depth <= max_plies; depth += 2) {
-        if (progress_depth_ != nullptr) progress_depth_->store(depth, std::memory_order_relaxed);
+        if (options.progress_depth != nullptr) {
+            options.progress_depth->store(depth, std::memory_order_relaxed);
+        }
         best = main.visit(depth, 0);
         if (best.status != TsumeStatus::Limit) break;
     }
     main.flush_live_nodes();
     return TsumeResult{best.status, best.move.to_move(), best.plies, main.nodes};
+}
+
+bool TsumeSearch::reconstruct_line(const Position& position, Color attacker,
+                                   const TsumeResult& first_result,
+                                   bool timed, std::chrono::steady_clock::time_point deadline,
+                                   const std::atomic_bool& stop, int threads,
+                                   const std::atomic_bool* also_stop,
+                                   const TsumeRunOptions& options,
+                                   std::vector<Move>& line_out,
+                                   std::uint64_t& extra_nodes_out) {
+    line_out.clear();
+    Position work = position;
+    std::deque<StateInfo> line_states;
+    TsumeRunOptions step_opts = options;
+    step_opts.excluded_root_moves = nullptr;
+
+    TsumeResult res = first_result;
+    while (res.status == TsumeStatus::Mate && res.plies > 0) {
+        if (!res.move.is_valid()) return false;
+        const CompactMove cm = CompactMove::from_move(res.move);
+        if (!work.is_legal_move(cm)) return false;
+        work.do_move(cm, line_states.emplace_back());
+        line_out.push_back(res.move);
+
+        int millis = 0;
+        if (timed) {
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 deadline - std::chrono::steady_clock::now())
+                                 .count();
+            if (rem <= 0) return false;
+            millis = static_cast<int>(rem);
+        }
+        res = solve(work, attacker, res.plies - 1, millis, stop, threads, also_stop, step_opts);
+        extra_nodes_out += res.nodes;
+    }
+    return res.status == TsumeStatus::Mate && res.plies == 0;
 }
 
 }  // namespace shogi

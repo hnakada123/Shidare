@@ -15,7 +15,7 @@ from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.usi import multipv_candidates as candidates, position_command
 from shidare_tools.engines import Referee, Teacher
 from shidare_tools.match import check_openings
-from shidare_tools.teacher_data import position_key
+from shidare_tools.sfen import position_key
 
 
 def generate(args):

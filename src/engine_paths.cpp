@@ -77,6 +77,14 @@ fs::path macos_resources_root(const fs::path& exe_dir) {
     return exe_dir / ".." / "Resources" / "Shidare";
 }
 
+fs::path find_in_exe_or_bundle(const fs::path& exe_dir, const fs::path& rel) {
+    const fs::path beside_exe = exe_dir / rel;
+    if (is_existing_file(beside_exe)) return beside_exe;
+    const fs::path in_bundle = macos_resources_root(exe_dir) / rel;
+    if (is_existing_file(in_bundle)) return in_bundle;
+    return {};
+}
+
 }  // namespace
 
 const std::filesystem::path& executable_directory() {
@@ -94,19 +102,12 @@ std::filesystem::path resolve_engine_asset(AssetKind kind, const std::string& ra
     }
     const fs::path& exe_dir = executable_directory();
     if (!exe_dir.empty()) {
-        const fs::path beside_exe = exe_dir / p;
-        if (is_existing_file(beside_exe)) {
-            return beside_exe;
-        }
-        const fs::path in_bundle = macos_resources_root(exe_dir) / p;
-        if (is_existing_file(in_bundle)) {
-            return in_bundle;
+        if (const fs::path found = find_in_exe_or_bundle(exe_dir, p); !found.empty()) {
+            return found;
         }
         if (kind == AssetKind::Book) {
-            if (is_existing_file(p)) {
-                return p;
-            }
-            return beside_exe;
+            if (is_existing_file(p)) return p;
+            return exe_dir / p;
         }
     }
     return p;
@@ -130,10 +131,6 @@ std::filesystem::path default_bundled_eval_path() {
     return executable_directory() / rel;
 }
 
-std::filesystem::path resolve_eval_file_path(const std::string& raw) {
-    return resolve_engine_asset(AssetKind::EvalFile, raw);
-}
-
 std::filesystem::path resolve_book_path(const std::string& book_dir, const std::string& book_file) {
     const fs::path dir = path_from_text(book_dir);
     const fs::path file = path_from_text(book_file);
@@ -142,18 +139,11 @@ std::filesystem::path resolve_book_path(const std::string& book_dir, const std::
     }
     const fs::path rel = dir / file;
     const fs::path& exe_dir = executable_directory();
-    if (exe_dir.empty()) {
-        return rel;
+    if (exe_dir.empty()) return rel;
+    if (const fs::path found = find_in_exe_or_bundle(exe_dir, rel); !found.empty()) {
+        return found;
     }
-    const fs::path beside_exe = exe_dir / rel;
-    if (is_existing_file(beside_exe)) {
-        return beside_exe;
-    }
-    const fs::path in_bundle = macos_resources_root(exe_dir) / rel;
-    if (is_existing_file(in_bundle)) {
-        return in_bundle;
-    }
-    return beside_exe;
+    return exe_dir / rel;
 }
 
 }  // namespace shogi

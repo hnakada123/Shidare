@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import re
 
-from shidare_tools.analysis import ANALYSIS_PROFILE, analyze_position, best_record, search_lines
+from shidare_tools.analysis import analyze_position
 from shidare_tools.book import write_book
 from shidare_tools.cli import positive
 from shidare_tools.files import atomic_write, code_fingerprint, connect_database, digest_file, fingerprint

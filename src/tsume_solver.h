@@ -146,6 +146,21 @@ private:
 // （短い問題は反復深化の探索がこの時間内に解くので、いつも同じ手順になる）。
 inline constexpr int kTsumeSolverGraceMs = 500;
 
+// 証明数探索（df-pn）が扱う最大手数（TsumeDfpnSearch::kMaxPlies と一致）。
+inline constexpr int kTsumeDfpnMaxPlies = 4096;
+
+// 呼び出し側が内部 df-pn ヘッダに依存せず常駐プールを所有するための不透明デリータ。
+struct TsumeDfpnPoolDeleter {
+    void operator()(TsumeParallelDfpnSearch* pool) const noexcept;
+};
+using TsumeDfpnPoolPtr = std::unique_ptr<TsumeParallelDfpnSearch, TsumeDfpnPoolDeleter>;
+
+// 指定スレッド数と総メモリ上限（MB）で常駐並列 df-pn プールを生成する。
+TsumeDfpnPoolPtr create_tsume_dfpn_pool(int threads, std::size_t memory_mb);
+
+// 常駐並列 df-pn プールに割り当てられたワーカー数を返す。
+int tsume_dfpn_pool_threads(const TsumeParallelDfpnSearch& pool) noexcept;
+
 // solve_tsume が証明数探索（df-pn）へ割り当てるスレッド数。
 // threads == 1 では単スレッド、threads >= 2 では並列 df-pn（最大 8 スレッド）を使う。
 int tsume_dfpn_thread_count(int threads);

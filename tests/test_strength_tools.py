@@ -12,7 +12,7 @@ from tool_imports import ROOT
 import generate_teacher_batch as batch
 from generate_openings import candidates, generate as generate_openings
 from shidare_tools.engines import Referee
-from shidare_tools.teacher_data import position_key
+from shidare_tools.sfen import position_key
 from shidare_tools.usi import position_command
 from compare_legal_moves import reference_moves
 import generate_teacher as teacher

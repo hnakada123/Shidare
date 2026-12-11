@@ -25,7 +25,7 @@ ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行�
 
 | パス | 内容 | Git |
 |---|---|---|
-| `src/` | エンジン本体（USI、探索、評価、詰み探索、学習データ形式） | 管理 |
+| `src/` | エンジン本体（USI、探索、評価、詰み探索） | 管理 |
 | `tests/` | C++ 単体テストと、USI・各ツールの検証（CTest から実行） | 管理 |
 | `tools/` | 教師生成・学習・比較対局・定跡・配布の Python ツール。共有部品は `tools/shidare_tools/` | 管理 |
 | `tools/native/` | C++ 製ツール（`shidare_datagen`、`shidare_sdata_tool`、`shidare_match_referee`、`shidare_book_positions`、`libshidare_sdata.so`） | 管理 |
@@ -199,7 +199,7 @@ bash tools/setup_gpu_venv.sh
   --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce --swa-epochs 4
 ```
 
-`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。全オプション（判定勝ち・判定引き分けの閾値、`--usi-depth` など）は `shidare_datagen --help` で確認できます。外部で作った教師データ（JSONL）は `shidare_sdata_tool --convert-jsonl`（または互換の `shidare_datagen --convert-jsonl`）で `.sdata` に変換できます。`score_cp` と `wdl`（1=勝ち、0.5=引き分け、0=負け）は同じ視点の値として扱い、`"perspective": "black"` なら後手番の局面で両方を手番側の視点に直します。Retrace TD(λ) のターゲット学習には `tools/build_td_sidecars.py` で `.td.i16` サイドカーを作成し、`train_nnue_gpu.py --td-sidecars ... --td-blend ...` で読み込みます。また `train_nnue_gpu.py` は `--resume` によるアーキテクチャ検証付きファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`.td.i16`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）の SHA-256 は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue/format.py`（互換再エクスポート `tools/shidare_tools/nnue_v3.py`）、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
+`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。全オプション（判定勝ち・判定引き分けの閾値、`--usi-depth` など）は `shidare_datagen --help` で確認できます。外部で作った教師データ（JSONL）は `shidare_sdata_tool --convert-jsonl`（または互換の `shidare_datagen --convert-jsonl`）で `.sdata` に変換できます。`score_cp` と `wdl`（1=勝ち、0.5=引き分け、0=負け）は同じ視点の値として扱い、`"perspective": "black"` なら後手番の局面で両方を手番側の視点に直します。Retrace TD(λ) のターゲット学習には `tools/build_td_sidecars.py` で `.td.i16` サイドカーを作成し、`train_nnue_gpu.py --td-sidecars ... --td-blend ...` で読み込みます。また `train_nnue_gpu.py` は `--resume` によるアーキテクチャ検証付きファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`.td.i16`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）の SHA-256 は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue/format.py`、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
 
 教師には情報出力の間隔を0に設定し、短い探索でも評価値を採取します。初期化失敗や定跡使用を検出した場合は停止します。各分割の生成中はその分割の局面をメモリに保持するため、`--games` を小さくして `--shards` を増やすことでメモリを抑えられます。局面数やネットワーク幅の増加だけでは棋力向上を保証しません。
 
@@ -398,13 +398,13 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 
 | ファイル | 内容 |
 | --- | --- |
-| `src/usi_protocol.cpp`、`src/usi_options.cpp`、`src/usi_controller.cpp` | USI トークン解析・型付きコマンドパース、宣言的オプション定義、実行制御・メモリ予算管理 |
-| `src/search.cpp`、`src/search_root.cpp`、`src/search_worker.cpp` | 通常探索の入口 `Search`、ルート探索（aspiration / PVS / MultiPV / Lazy SMP）、ノード探索（negamax / 静止探索 / 履歴表） |
-| `src/search_eval.cpp`、`src/nnue.cpp`、`src/nnue_simd.h`、`src/evaluation.cpp` | 探索中の静的評価、SHIDNN01 v3/v4 NNUE 推論（遅延差分更新・Finny キャッシュ・AVX2/SCALAR SIMD）、HCE 評価 |
-| `src/position.cpp`、`src/attacks.cpp`、`src/movegen.cpp`、`src/rules.cpp`、`src/notation.cpp`、`src/see.cpp` | 盤面・128-bit ビットボード・利き（Magic Bitboard）・指し手生成・千日手/入玉判定・SFEN/USI 表記・SEE |
-| `src/tsume.cpp` | 詰み探索のうち、反復深化の探索 `TsumeSearch`（64B 整列 4-way 置換表、並列探索） |
-| `src/tsume_dfpn.cpp`、`src/tsume_dfpn_core.cpp`、`src/tsume_line_resolver.cpp`、`src/tsume_proof_table.cpp`、`src/tsume_proof_store.cpp`、`src/tsume_parallel_dfpn.cpp` | 証明数探索 `TsumeDfpnSearch`・最短手順復元・SoA 優越結論表・512 シャードロックフリー Bloom 前置付き `SharedProofStore`・常駐並列 df-pn |
-| `src/tsume_session.cpp`、`src/tsume_solver.cpp` | 攻方・玉方両対応の二刀流詰み探索セッション管理と公開 `solve_tsume` API |
+| `src/usi_protocol.cpp`、`src/usi_options.cpp`、`src/usi_controller.cpp`、`src/usi_format.cpp`、`src/usi_engine.cpp` | USI トークン解析・宣言的オプション定義・実行制御/メモリ予算管理・出力整形・コマンドディスパッチ |
+| `src/search.cpp`、`src/search_root.cpp`、`src/search_reporter.cpp`、`src/search_worker.cpp`、`src/search_diagnostics.cpp` | 通常探索の入口 `Search`、ルート探索（aspiration / PVS / MultiPV / Lazy SMP）、進捗通知、ノード探索（negamax / 静止探索）、独立診断探索 |
+| `src/search_eval.cpp`、`src/nnue.cpp`、`src/nnue_io.cpp`、`src/nnue_state.cpp`、`src/nnue_simd.h`、`src/evaluation.cpp` | 探索中の静的評価、SHIDNN01 v3/v4 NNUE（推論・バイナリ I/O・遅延差分スタック＋Finny キャッシュ・SIMD）、HCE 評価 |
+| `src/position.cpp`、`src/attacks.cpp`、`src/movegen.cpp`、`src/rules.cpp`、`src/notation.cpp`、`src/search_see.cpp` | 盤面・128-bit ビットボード・利き（Magic Bitboard）・指し手生成・千日手/入玉判定・SFEN/USI 表記・SEE |
+| `src/tsume.cpp` | 詰み探索のうち、反復深化の探索 `TsumeSearch`（64B 整列 4-way 置換表、並列探索、手順復元） |
+| `src/tsume_dfpn.cpp`、`src/tsume_dfpn_core.cpp`、`src/tsume_line_resolver.cpp`、`src/tsume_proof_types.h`、`src/tsume_proof_table.cpp`、`src/tsume_proof_store.cpp`、`src/tsume_parallel_dfpn.cpp` | 証明数探索 `TsumeDfpnSearch`・最短手順復元・ドメイン値型・共通チェインストア基盤の優越結論表・シャード並列結論ストア・常駐並列 df-pn |
+| `src/tsume_session.cpp`、`src/tsume_solver.cpp` | 攻方・玉方両対応の二刀流詰み探索セッション管理と公開 `solve_tsume` API・プール生成ファクトリ |
 
 単一スレッドの `bench` はノード数まで決定的です。ただし、同じ点数の手の並び順は C++ 標準ライブラリの `std::sort` の実装で変わるので、ノード数や評価値まで一致するのは、同じ標準ライブラリ（Linux の GCC の libstdc++、macOS の Apple clang の libc++、Windows の MSVC など）でビルドした実行ファイルどうしです（avx2 版と portable 版は一致します）。探索の構造を変えるときは、`bench depth 10` などのノード数が変わらないことを確かめると、意図しない挙動の変化を検出できます。
 

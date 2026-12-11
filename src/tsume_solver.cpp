@@ -48,6 +48,24 @@ TsumeThreadBudget::Grant TsumeThreadBudget::acquire(int maximum) noexcept {
     return Grant(granted);
 }
 
+static_assert(kTsumeDfpnMaxPlies == TsumeDfpnSearch::kMaxPlies,
+              "kTsumeDfpnMaxPlies must match TsumeDfpnSearch::kMaxPlies");
+
+void TsumeDfpnPoolDeleter::operator()(TsumeParallelDfpnSearch* pool) const noexcept {
+    delete pool;
+}
+
+TsumeDfpnPoolPtr create_tsume_dfpn_pool(int threads, std::size_t memory_mb) {
+    const TsumeDfpnSearch::TableLimits limits =
+        TsumeDfpnSearch::TableLimits::for_memory_mb(memory_mb);
+    return TsumeDfpnPoolPtr(
+        new TsumeParallelDfpnSearch(threads, TsumeParallelDfpnSearch::ParallelOptions{}, limits));
+}
+
+int tsume_dfpn_pool_threads(const TsumeParallelDfpnSearch& pool) noexcept {
+    return pool.thread_count();
+}
+
 int tsume_dfpn_thread_count(int threads) {
     return std::clamp(threads, 1, TsumeParallelDfpnSearch::kMaxThreads);
 }

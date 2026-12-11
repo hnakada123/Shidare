@@ -16,9 +16,10 @@ except ImportError:
 
 from shidare_tools.usi import LineProcess
 from shidare_tools.engines import Referee, Teacher
-from shidare_tools.teacher_data import HAND_LIMITS, parse_sfen
+from shidare_tools.sfen import HAND_LIMITS, parse_sfen
 if np is not None:
-    from shidare_tools import nnue_v3, sdata
+    from shidare_tools import sdata
+    from shidare_tools.nnue import format as nnue_v3
 
 
 ENGINE = None

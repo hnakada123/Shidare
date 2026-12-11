@@ -900,19 +900,11 @@ VisitResult DfpnCore::conclude(std::uint64_t key, const Site& site, int depth, b
         }
         if (attack) {
             const ChildNode& best_child = children[totals.shortest];
-            const CompactMove move = best_child.move;
-            result.proof_hand = best_child.conclusion_hand;
-            if (move.is_drop()) {
-                result.proof_hand.add(tsume_dom::hand_kind(move.piece()));
-            } else if (const int captured = pos_.piece_at(move.to()); captured != 0) {
-                result.proof_hand.remove(tsume_dom::hand_kind(piece_type(captured)));
-            }
+            result.proof_hand = tsume_dom::compute_attack_proof_hand(
+                pos_, best_child.move, best_child.conclusion_hand);
         } else {
-            for (std::uint32_t i = 0; i < children_count; ++i) {
-                result.proof_hand.raise(children[i].conclusion_hand);
-            }
-            result.proof_hand =
-                tsume_dom::with_defender_limits(pos_, attacker_, result.proof_hand, site.hand);
+            result.proof_hand = tsume_dom::compute_defense_proof_hand(
+                pos_, attacker_, site, children, children_count);
         }
         if (!skip_root_store) store_proof(site, result.proof_hand, totals.length, work);
         return result;

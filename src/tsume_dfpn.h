@@ -107,18 +107,12 @@ public:
     TableLimits table_limits() const;
     void set_search_options(const SearchOptions& options) { options_ = options; }
     const SearchOptions& search_options() const { return options_; }
-    // 永続ワーカー設定の直接更新（並列 df-pn プール用）
-    void set_config(const tsume_internal::DfpnConfig& config);
-    const tsume_internal::DfpnConfig& config() const { return config_; }
     // 永続結論表（Proof / Refutation）を明示的に初期化する
     void reset_conclusions();
     // 主手順 pv（完全詰み手順）上の全局面を (盤面, 現攻方持駒, 残手数) として証明表へ数学的健全に事前注入する
     int seed_main_line_proofs(const Position& start_pos, Color attacker, const std::vector<Move>& pv);
     // 王手の初期証明数と、同じ証明数の王手の順位に学習係数を使う（既定は生成順）。
-    void set_use_learned_order(bool enabled) {
-        use_learned_order_ = enabled;
-        config_.use_learned_order = enabled;
-    }
+    void set_use_learned_order(bool enabled) { use_learned_order_ = enabled; }
     // 1 回の探索で調べる局面数の上限（0 は無制限）。通常対局の短予算詰み確認に使う。
     void set_node_limit(std::uint64_t limit) { node_limit_ = limit; }
 
@@ -147,7 +141,6 @@ public:
 
 private:
     SearchOptions options_;
-    tsume_internal::DfpnConfig config_;
     tsume_proof::ProofTable table_;
     tsume_internal::DfpnWorkspace workspace_;
     std::uint64_t node_limit_ = 0;

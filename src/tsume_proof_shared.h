@@ -2,8 +2,6 @@
 
 // 並列 df-pn 用の浅層混雑課金テーブル（空間ピグー税・キャッシュライン整列）と中断フラグ群。
 
-#include "tsume_proof_table.h"
-
 #include <array>
 #include <atomic>
 #include <cstddef>

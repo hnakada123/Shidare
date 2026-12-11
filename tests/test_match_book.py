@@ -14,7 +14,9 @@ from unittest import mock
 
 from tool_imports import ROOT, TEXT
 import match_book as match
+from shidare_tools.engines import Referee
 from shidare_tools.stats import book_score
+from shidare_tools.usi import key as sfen_key
 
 ENGINE = ROOT / 'build/shidare'
 REFEREE = ROOT / 'build/shidare_match_referee'
@@ -52,7 +54,7 @@ class PlayerLifetimeTests(unittest.TestCase):
 
 class RefereeTests(unittest.TestCase):
     def test_move_validation_and_state(self):
-        with match.Referee([str(REFEREE)]) as referee:
+        with Referee([str(REFEREE)]) as referee:
             state = referee.state('position startpos')
             self.assertEqual(len(state['legal']), 30)
             self.assertEqual(state['side'], 'b')
@@ -63,7 +65,7 @@ class RefereeTests(unittest.TestCase):
             self.assertTrue(state['sfen'].endswith(' w - 2'))
 
     def test_repetition_is_draw_and_keeps_history(self):
-        with match.Referee([str(REFEREE)]) as referee:
+        with Referee([str(REFEREE)]) as referee:
             referee.state('position startpos')
             for move in ['5i5h', '5a5b', '5h5i', '5b5a'] * 3:
                 state = referee.state('move ' + move)
@@ -72,7 +74,7 @@ class RefereeTests(unittest.TestCase):
                 referee.state('move 7g7f')
 
     def test_checkmate_is_loss_for_side_to_move(self):
-        with match.Referee([str(REFEREE)]) as referee:
+        with Referee([str(REFEREE)]) as referee:
             state = referee.state('position sfen 8k/6G1R/7G1/9/9/9/9/9/4K4 w - 2')
             self.assertEqual((state['side'], state['outcome'], state['reason']), ('w', 'loss', 'checkmate'))
             self.assertEqual(state['legal'], set())
@@ -84,7 +86,7 @@ class AccountingTests(unittest.TestCase):
             root = Path(directory)
             moves = ['7g7f', '3c3d', '2g2f', '8c8d', '2f2e', '8d8e', '2e2d', '2c2d']
             sfens = []
-            with match.Referee([str(REFEREE)]) as referee:
+            with Referee([str(REFEREE)]) as referee:
                 sfens.append(referee.state('position startpos')['sfen'])
                 for move in moves:
                     sfens.append(referee.state('move ' + move)['sfen'])
@@ -101,8 +103,8 @@ class AccountingTests(unittest.TestCase):
                                           seed=10, exclude_openings=excluded))
             report = match.read_json(output)
             self.assertEqual(report['excluded_position_count'], 1)
-            self.assertEqual({match.key(o['sfen']) for o in report['openings'][1:]},
-                             {match.key(sfens[i]) for i in (4, 6, 8)})
+            self.assertEqual({sfen_key(o['sfen']) for o in report['openings'][1:]},
+                             {sfen_key(sfens[i]) for i in (4, 6, 8)})
 
     def test_result_perspective_including_terminal_win_and_draw(self):
         self.assertEqual(book_score('win', 'b', 'b'), 1)

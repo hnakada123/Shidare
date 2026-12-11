@@ -539,9 +539,9 @@ TEST_CASE(position_static_exchange) {
         Position position;
         CHECK(position.set_sfen(c.sfen));
         const Move move = find_test_move(position, c.move);
-        CHECK_MSG(position.static_exchange_eval(move) == c.expected,
+        CHECK_MSG(static_exchange_eval(position, move) == c.expected,
                   std::string(c.sfen) + " " + c.move + " actual=" +
-                      std::to_string(position.static_exchange_eval(move)));
+                      std::to_string(static_exchange_eval(position, move)));
     }
 }
 
@@ -554,7 +554,7 @@ TEST_CASE(position_exchange_playouts) {
             if (moves.empty()) break;
             for (const auto& move : moves) {
                 if (position.piece_at(move.to) == 0 && !move.promote) continue;
-                const int see = position.static_exchange_eval(move);
+                const int see = static_exchange_eval(position, move);
                 CHECK_MSG(see == reference_exchange(position, move),
                           position.to_sfen() + " " + position.move_to_usi(move));
                 CHECK_MSG(see_ge(position, move, see), position.move_to_usi(move));

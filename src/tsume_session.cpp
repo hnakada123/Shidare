@@ -479,28 +479,24 @@ TsumeSolution TsumeSession::solve_attack(const Position& position, int time_limi
                 auto_budget
                     ? (budget_grant = TsumeThreadBudget::acquire(), budget_grant.total_threads())
                     : std::max(1, iter_threads);
-            iterative_solver_.set_node_limit(options.node_limit);
-            iterative_solver_.set_live_stats(&stats.shared_nodes, stats.shared_node_limit,
-                                             &stats.iter_depth, &stats.current_move_raw);
-            Position work = position;
-            std::deque<StateInfo> line_states;
-            std::uint64_t total_nodes = 0;
-            const auto step_solve = [&](int depth, bool at_root) {
-                iterative_solver_.set_excluded_root_moves(at_root ? excl_ptr : nullptr);
-                const int millis = remaining_ms(timed, deadline);
-                if (millis < 0) {
-                    TsumeResult expired;
-                    expired.status = TsumeStatus::Timeout;
-                    return expired;
-                }
-                TsumeResult res = iterative_solver_.solve(work, attacker, depth, millis, stop,
-                                                          use_threads, &stop_iter);
-                total_nodes += res.nodes;
-                return res;
-            };
+            TsumeRunOptions iter_opts;
+            iter_opts.node_limit = options.node_limit;
+            iter_opts.excluded_root_moves = excl_ptr;
+            iter_opts.shared_nodes = &stats.shared_nodes;
+            iter_opts.shared_node_limit = stats.shared_node_limit;
+            iter_opts.progress_depth = &stats.iter_depth;
+            iter_opts.current_move_raw = &stats.current_move_raw;
 
             AttackOutcome outcome;
-            TsumeResult res = step_solve(TsumeSearch::kMaxPlies, true);
+            const int init_ms = remaining_ms(timed, deadline);
+            TsumeResult res;
+            if (init_ms < 0) {
+                res.status = TsumeStatus::Timeout;
+            } else {
+                res = iterative_solver_.solve(position, attacker, TsumeSearch::kMaxPlies, init_ms,
+                                              stop, use_threads, &stop_iter, iter_opts);
+            }
+            std::uint64_t total_nodes = res.nodes;
             outcome.nodes = total_nodes;
             if (res.status == TsumeStatus::Limit) {
                 outcome.termination = RaceTermination::DepthOrTableLimit;
@@ -540,17 +536,11 @@ TsumeSolution TsumeSession::solve_attack(const Position& position, int time_limi
             }
 
             std::vector<Move> line;
-            while (res.status == TsumeStatus::Mate && res.plies > 0) {
-                if (!res.move.is_valid()) break;
-                const CompactMove cm = CompactMove::from_move(res.move);
-                if (!work.is_legal_move(cm)) break;
-                work.do_move(cm, line_states.emplace_back());
-                line.push_back(res.move);
-                res = step_solve(res.plies - 1, false);
-            }
+            const bool built = iterative_solver_.reconstruct_line(
+                position, attacker, res, timed, deadline, stop, use_threads, &stop_iter, iter_opts,
+                line, total_nodes);
             outcome.nodes = total_nodes;
-            if (res.status == TsumeStatus::Mate && res.plies == 0 &&
-                verify_mating_line(position, attacker, line)) {
+            if (built && verify_mating_line(position, attacker, line)) {
                 outcome.concluded = true;
                 outcome.status = TsumeSolution::Status::Mate;
                 outcome.plies = static_cast<int>(line.size());

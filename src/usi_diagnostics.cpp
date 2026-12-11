@@ -2,7 +2,7 @@
 
 #include "usi_diagnostics.h"
 
-#include "search.h"
+#include "search_diagnostics.h"
 #include "usi_protocol.h"
 
 #include <algorithm>
@@ -98,10 +98,8 @@ bool DiagnosticsRunner::handle(const std::vector<std::string>& tokens,
             }
         }
         std::atomic_bool stop{false};
-        // 通常探索の置換表を汚染しない隔離インスタンス（1 MiB）で診断する。
-        Search diagnostic(evaluator, 1);
         const auto result = position_valid
-                                ? diagnostic.sample_qsearch_positions(position, options, stop, limit, seed)
+                                ? sample_search_positions(evaluator, position, options, stop, limit, seed)
                                 : EvaluationSamples{};
         ProtocolOutput out;
         out << "info string samples ";
@@ -142,9 +140,8 @@ bool DiagnosticsRunner::handle(const std::vector<std::string>& tokens,
             }
         }
         std::atomic_bool stop{false};
-        Search diagnostic(evaluator, 1);
         auto result = QsearchResult{};
-        if (position_valid) result = diagnostic.qsearch_leaf(position, options, stop, max_qply);
+        if (position_valid) result = diagnose_qsearch_leaf(evaluator, position, options, stop, max_qply);
         else result.reason = "invalid_position";
 
         ProtocolOutput out;

@@ -227,7 +227,7 @@ class PackageTests(unittest.TestCase):
             import numpy as np
         except ModuleNotFoundError:
             self.skipTest('numpy is not installed (needed to write the sample NNUE file)')
-        from shidare_tools import nnue_v3
+        from shidare_tools.nnue import format as nnue_v3
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             nnue = root / 'sample.nnue'

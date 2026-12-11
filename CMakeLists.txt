@@ -38,34 +38,39 @@ if(SHIDARE_STATIC)
     endif()
 endif()
 
-# 詰み探索ライブラリ。GUI（ShogiBoardQ など）が詰み探索だけを組み込むための単位で、
-# 反復深化の探索（tsume.cpp）、証明数探索（tsume_dfpn.cpp と、その表 tsume_proof_table.cpp）、
-# 2 つを同時に動かす解答（tsume_solver.cpp）と、詰み探索が依存する局面実装（position.cpp）を含む。
-# 名前は組み込み側から見た役割を表す。
-add_library(shidare_tsume STATIC
-    src/attacks.cpp src/movegen.cpp src/notation.cpp src/position.cpp src/rules.cpp
-    src/search_see.cpp src/tsume.cpp src/tsume_dfpn.cpp src/tsume_dfpn_core.cpp
-    src/tsume_line_resolver.cpp src/tsume_parallel_dfpn.cpp src/tsume_proof_store.cpp
-    src/tsume_proof_table.cpp src/tsume_session.cpp src/tsume_solver.cpp)
+# コア盤面・ルール・OS ユーティリティ。エンジン・詰み探索・各種ツール共通の基盤。
+add_library(shidare_core STATIC
+    src/attacks.cpp src/cpu_time.cpp src/movegen.cpp src/notation.cpp
+    src/path_text.cpp src/position.cpp src/rules.cpp)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    target_include_directories(shidare_tsume PUBLIC src)
+    target_include_directories(shidare_core PUBLIC src)
 else()
     # 組み込み側の警告設定で Shidare のヘッダーが警告されないよう、system ヘッダーとして見せる。
-    target_include_directories(shidare_tsume SYSTEM PUBLIC src)
+    target_include_directories(shidare_core SYSTEM PUBLIC src)
 endif()
-target_link_libraries(shidare_tsume PUBLIC Threads::Threads)
+
+# 詰み探索ライブラリ。GUI（ShogiBoardQ など）が詰み探索だけを組み込むための単位で、
+# 反復深化の探索（tsume.cpp）、証明数探索（tsume_dfpn.cpp と、その表 tsume_proof_table.cpp）、
+# 2 つを同時に動かす解答（tsume_solver.cpp）を含む（shidare_core を PUBLIC 経由で提供）。
+# 名前は組み込み側から見た役割を表す。
+add_library(shidare_tsume STATIC
+    src/tsume.cpp src/tsume_dfpn.cpp src/tsume_dfpn_core.cpp
+    src/tsume_line_resolver.cpp src/tsume_parallel_dfpn.cpp src/tsume_proof_store.cpp
+    src/tsume_proof_table.cpp src/tsume_session.cpp src/tsume_solver.cpp)
+target_link_libraries(shidare_tsume PUBLIC shidare_core Threads::Threads)
 
 # 通常探索と評価を本体・単体テストで共有し、同じソースの二重コンパイルを避ける。
 add_library(shidare_search STATIC
-    src/search.cpp src/search_worker.cpp src/search_diagnostics.cpp
-    src/search_eval.cpp src/search_histories.cpp src/move_picker.cpp src/mate_prober.cpp
-    src/transposition.cpp src/time_manager.cpp src/evaluation.cpp src/nnue.cpp
-    src/path_text.cpp src/cpu_time.cpp)
-target_link_libraries(shidare_search PUBLIC shidare_tsume)
+    src/search.cpp src/search_root.cpp src/search_reporter.cpp src/search_worker.cpp
+    src/search_diagnostics.cpp src/search_eval.cpp src/search_histories.cpp src/search_see.cpp
+    src/move_picker.cpp src/mate_prober.cpp
+    src/transposition.cpp src/time_manager.cpp src/evaluation.cpp
+    src/nnue.cpp src/nnue_io.cpp src/nnue_state.cpp)
+target_link_libraries(shidare_search PUBLIC shidare_core Threads::Threads)
 
 # USI の字句・position コマンド・終局理由の表記。本体と対局審判（match_referee）で共有する。
 add_library(shidare_usi STATIC src/usi_protocol.cpp)
-target_link_libraries(shidare_usi PUBLIC shidare_tsume)
+target_link_libraries(shidare_usi PUBLIC shidare_core)
 
 add_executable(shidare
     src/main.cpp
@@ -75,9 +80,10 @@ add_executable(shidare
     src/usi_controller.cpp
     src/usi_diagnostics.cpp
     src/usi_engine.cpp
+    src/usi_format.cpp
     src/usi_options.cpp
 )
-target_link_libraries(shidare PRIVATE shidare_search shidare_usi)
+target_link_libraries(shidare PRIVATE shidare_search shidare_tsume shidare_usi)
 
 # 実行ファイル・説明書（冒頭のバナーを含む）・ライセンスの配置。定跡同梱物は出典確認付きのpackage_release.pyで作成する。
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -102,11 +108,11 @@ else()
 endif()
 option(SHIDARE_BUILD_TESTS "Shidare の単体テストをビルドする" ${SHIDARE_BUILD_TESTS_DEFAULT})
 
-set(SHIDARE_TARGETS shidare shidare_tsume shidare_search shidare_usi)
+set(SHIDARE_TARGETS shidare shidare_core shidare_tsume shidare_search shidare_usi)
 option(SHIDARE_BUILD_BOOK_TOOLS "Build opening-book validation and match tools" ${SHIDARE_BUILD_TESTS_DEFAULT})
 if(SHIDARE_BUILD_BOOK_TOOLS)
     add_executable(shidare_book_positions tools/native/book_positions.cpp)
-    target_link_libraries(shidare_book_positions PRIVATE shidare_tsume)
+    target_link_libraries(shidare_book_positions PRIVATE shidare_core)
     add_executable(shidare_match_referee tools/native/match_referee.cpp)
     target_link_libraries(shidare_match_referee PRIVATE shidare_usi)
     add_executable(shidare_tsume_corpus tools/native/tsume_corpus.cpp)
@@ -114,11 +120,11 @@ if(SHIDARE_BUILD_BOOK_TOOLS)
     add_executable(shidare_datagen tools/native/datagen.cpp tools/native/usi_subprocess.cpp)
     target_link_libraries(shidare_datagen PRIVATE shidare_search shidare_usi)
     add_executable(shidare_sdata_tool tools/native/sdata_tool.cpp)
-    target_link_libraries(shidare_sdata_tool PRIVATE shidare_search)
+    target_link_libraries(shidare_sdata_tool PRIVATE shidare_core)
     list(APPEND SHIDARE_TARGETS shidare_book_positions shidare_match_referee shidare_datagen shidare_sdata_tool shidare_tsume_corpus)
     if(UNIX)
         add_library(shidare_sdata SHARED tools/native/sdata_loader.cpp)
-        target_include_directories(shidare_sdata PRIVATE src)
+        target_include_directories(shidare_sdata PRIVATE src tools/native)
         list(APPEND SHIDARE_TARGETS shidare_sdata)
     endif()
 endif()
@@ -164,7 +170,8 @@ if(SHIDARE_BUILD_TESTS)
         tests/test_nnue.cpp
         tests/test_time_manager.cpp
     )
-    target_link_libraries(shidare_tests PRIVATE shidare_search)
+    target_link_libraries(shidare_tests PRIVATE shidare_search shidare_tsume)
+    target_include_directories(shidare_tests PRIVATE tools/native)
     add_test(NAME shidare_tests COMMAND shidare_tests)
     list(APPEND SHIDARE_TARGETS shidare_tests)
 

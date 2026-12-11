@@ -14,19 +14,21 @@ from tool_imports import ROOT, TEXT
 import compare_books as league
 import validate_book_comparison as audit
 import validate_generated_book as book_audit
+from shidare_tools.engines import Player
 from shidare_tools.files import digest_file
+from shidare_tools.match_runner import charge_byoyomi_clock as charge_clock
 from shidare_tools.usi import START_KEY
 
 
 class LeagueTests(unittest.TestCase):
     def test_clock_does_not_round_elapsed_time_before_charging(self):
-        player = league.Player.__new__(league.Player)
+        player = Player.__new__(Player)
         player.send = lambda line: None
         player.until = lambda prefix, timeout: ['bestmove 7g7f']
         with patch('shidare_tools.engines.time.monotonic', side_effect=[10.0, 10.0010001]):
             result = player.search_command([], 'go btime 100 wtime 100 byoyomi 20')
         self.assertGreater(result['elapsed_ms'], 1)
-        self.assertEqual(league.charge_clock(100, result['elapsed_ms'], 20)[1], 2)
+        self.assertEqual(charge_clock(100, result['elapsed_ms'], 20)[1], 2)
 
     def test_generated_book_provenance_and_ponder(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -50,10 +52,10 @@ class LeagueTests(unittest.TestCase):
                 book_audit.run(args)
 
     def test_byoyomi_is_not_added_to_remaining_main_time(self):
-        self.assertEqual(league.charge_clock(1000, 3.1, 100), (996, 4, False))
-        self.assertEqual(league.charge_clock(50, 120, 100), (0, 120, False))
-        self.assertEqual(league.charge_clock(0, 100, 100), (0, 100, False))
-        self.assertEqual(league.charge_clock(0, 100.1, 100), (0, 101, True))
+        self.assertEqual(charge_clock(1000, 3.1, 100), (996, 4, False))
+        self.assertEqual(charge_clock(50, 120, 100), (0, 120, False))
+        self.assertEqual(charge_clock(0, 100, 100), (0, 100, False))
+        self.assertEqual(charge_clock(0, 100.1, 100), (0, 101, True))
 
     def test_all_pairings_and_clock_subset(self):
         suite = {'openings': [{'id': 'startpos', 'group': 'startpos', 'moves': []},
@@ -110,7 +112,7 @@ class LeagueTests(unittest.TestCase):
                     if event['variant'] == 'none': self.assertFalse(event['book_hit'])
                     if game['mode'] == 'clock':
                         self.assertEqual(event['clock_before_ms'], remaining)
-                        remaining[event['side']], spent, expired = league.charge_clock(
+                        remaining[event['side']], spent, expired = charge_clock(
                             remaining[event['side']], event['elapsed_ms'], 20)
                         self.assertEqual(event['clock_after_ms'], remaining)
                         self.assertEqual(event['charged_ms'], spent)

@@ -127,8 +127,6 @@ public:
     bool gives_check(CompactMove move, const CheckInfo& info) const;
     bool gives_check(const Move& move) const;
     bool gives_check(CompactMove move) const;
-    int static_exchange_eval(const Move& move) const;
-    int static_exchange_eval(CompactMove move) const;
     Position make_null_move() const;
 
     std::string move_to_usi(const Move& move) const;

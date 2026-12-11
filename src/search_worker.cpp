@@ -6,7 +6,6 @@
 #include <cmath>
 #include <unordered_set>
 
-#include "cpu_time.h"
 #include "movegen.h"
 #include "search_see.h"
 
@@ -42,20 +41,6 @@ inline int score_from_tt(int score, int ply) {
 }
 
 }  // namespace
-
-void AspirationWindow::widen(int best_score) {
-    if (best_score <= alpha) {
-        if (beta - alpha >= 20) beta = (alpha + beta) / 2;
-        alpha = (delta >= 900 || best_score <= -kDecisiveThreshold)
-                    ? -kInfinity
-                    : std::max(-kInfinity, best_score - delta);
-    } else {
-        beta = (delta >= 900 || best_score >= kDecisiveThreshold)
-                   ? kInfinity
-                   : std::min(kInfinity, best_score + delta);
-    }
-    delta = std::min(kInfinity, delta * 2 + (std::abs(best_score) >= 1000 ? 120 : 0));
-}
 
 SearchWorker::SearchWorker()
     : ply_scratch_(static_cast<std::size_t>(kMaxDepth) + 2),
@@ -206,31 +191,22 @@ bool SearchWorker::should_stop() {
             ? 128ULL
             : ((mate_probe_time_limit_ms_ > 0 || (hard_ms > 0 && hard_ms <= 50)) ? 256ULL : 2048ULL);
     next_time_check_ = nodes_ + check_interval;
+    maybe_report_progress(millis);
+    return false;
+}
 
-    if (options_.show_currline && millis >= next_line_ms_) {
-        next_line_ms_ = millis + 100;
+void SearchWorker::maybe_report_progress(int elapsed_ms) {
+    if (options_.show_currline && elapsed_ms >= next_line_ms_) {
+        next_line_ms_ = elapsed_ms + 100;
         publish_line();
     }
 
     // 定期 USI 進捗通知は worker 0 のみに限定する（補助ワーカーからの誤出力を根絶）。
-    SearchProgress* progress = shared_->progress;
-    if (is_main && progress != nullptr) {
-        int next_ms = progress->next_ms.load(std::memory_order_relaxed);
-        if (millis >= next_ms && progress->next_ms.compare_exchange_strong(
-                                     next_ms, millis + 1000, std::memory_order_relaxed)) {
-            SearchInfo info;
-            info.depth = iteration_depth_;
-            info.seldepth = seldepth_;
-            info.has_score = false;
-            info.nodes = current_nodes();
-            info.elapsed_ms = millis;
-            info.hashfull_permille = hashfull_permille();
-            info.current_move = current_move_;
-            info.current_move_number = current_move_number_;
-            emit_info(info, true);
-        }
+    if (worker_index_ == 0 && shared_->reporter != nullptr) {
+        shared_->reporter->maybe_emit_heartbeat(
+            elapsed_ms, iteration_depth_, seldepth_, current_nodes(), hashfull_permille(),
+            current_move_, current_move_number_);
     }
-    return false;
 }
 
 void SearchWorker::begin_root_move(const Position& root, CompactMove move, std::size_t index) {
@@ -250,46 +226,22 @@ void SearchWorker::publish_line(bool idle) {
         current_move_.clear();
         current_move_number_ = 0;
     }
-    SearchProgress* progress = shared_ ? shared_->progress : nullptr;
-    if (!options_.show_currline || !progress) return;
-    std::string line;
+    SearchReporter* reporter = shared_ ? shared_->reporter : nullptr;
+    if (!options_.show_currline || !reporter) return;
+    std::vector<Move> moves;
     if (!idle) {
-        std::vector<Move> moves;
         const SearchStack* base = root_stack();
         for (int ply = 0; ply < current_ply_ && ply < kMaxDepth; ++ply) {
             if (!base[ply].current_move.is_valid()) break;
             moves.push_back(base[ply].current_move.to_move());
         }
-        line = format_pv(progress->root, moves);
     }
-    std::lock_guard<std::mutex> lock(progress->mutex);
-    progress->lines[worker_index_] = std::move(line);
+    reporter->update_line(worker_index_, moves, idle);
 }
 
 void SearchWorker::record_refutation(const Position& root, CompactMove move, int depth, std::size_t index) {
-    if (!options_.show_refutations || aborted_) return;
-    const std::string line = build_pv(root, move, depth);
-    SearchProgress& progress = *shared_->progress;
-    std::lock_guard<std::mutex> lock(progress.mutex);
-    progress.refutations[index] = line;
-}
-
-void SearchWorker::emit_info(SearchInfo info, bool details) {
-    SearchProgress& progress = *shared_->progress;
-    const double cpu_now = process_cpu_seconds();
-    if (cpu_now >= 0 && progress.cpu_start >= 0) {
-        const double capacity = static_cast<double>(info.elapsed_ms) * progress.threads;
-        info.cpuload_permille =
-            capacity <= 0 ? 0
-                          : static_cast<int>(std::clamp(
-                                (cpu_now - progress.cpu_start) * 1000000.0 / capacity, 0.0, 1000.0));
-    }
-    std::lock_guard<std::mutex> lock(progress.mutex);
-    if (details) {
-        if (options_.show_currline) info.current_lines = progress.lines;
-        if (options_.show_refutations) info.refutations = progress.refutations;
-    }
-    progress.callback(info);
+    if (!options_.show_refutations || aborted_ || !shared_ || !shared_->reporter) return;
+    shared_->reporter->record_refutation(index, build_pv(root, move, depth));
 }
 
 void SearchWorker::prepare_root(const Position& root) {
@@ -326,22 +278,6 @@ int SearchWorker::move_order_score(const Position& position, CompactMove move, C
                                    CompactMove::none(), CompactMove::none(), CompactMove::none());
     }
     return score;
-}
-
-AspirationWindow SearchWorker::make_aspiration_window(int depth, int completed_depth,
-                                                      int previous_score, int extra_width) const {
-    AspirationWindow window;
-    const int base_width =
-        options_.aspiration_window_cp.value_or(eval_.params().default_aspiration_width);
-    window.delta = std::max(base_width, 1);
-    if (completed_depth > 0 && depth >= options_.aspiration_min_depth && base_width > 0 &&
-        !is_decisive_score(previous_score)) {
-        const int width = std::min(base_width + extra_width, kInfinity);
-        window.alpha = std::max(-kInfinity, previous_score - width);
-        window.beta = std::min(kInfinity, previous_score + width);
-        window.delta = std::max(width * 2, 45);
-    }
-    return window;
 }
 
 int SearchWorker::search_root_move(Position& work_pos, CompactMove root_move,
@@ -393,56 +329,61 @@ SearchWorker::TTProbeResult SearchWorker::probe_tt(std::uint64_t key, int depth,
     return res;
 }
 
-bool SearchWorker::try_static_pruning(Position& position, SearchStack* ss, int depth,
-                                      int alpha, int beta, int eval, int raw_static_eval,
-                                      std::uint64_t key, bool pv_node, bool improving,
-                                      bool tt_pv, int& out_score) {
+bool SearchWorker::try_rfp(int depth, int beta, int eval,
+                           bool pv_node, bool improving, bool tt_pv, int& out_score) const {
+    if (!options_.use_reverse_futility || pv_node || depth > 8 ||
+        is_decisive_score(beta) || is_decisive_score(eval)) {
+        return false;
+    }
     const SearchParams& params = eval_.params();
+    const int rfp_margin = params.rfp_per_depth * depth + params.rfp_base -
+                           (improving ? params.rfp_improving : 0) +
+                           (tt_pv ? params.rfp_tt_pv : 0);
+    if (eval - rfp_margin >= beta) {
+        out_score = (eval + beta) / 2;
+        return true;
+    }
+    return false;
+}
+
+bool SearchWorker::try_razoring(Position& position, SearchStack* ss, int depth,
+                                int alpha, int eval, bool pv_node, int& out_score) {
+    const SearchParams& params = eval_.params();
+    if (!options_.use_reverse_futility || pv_node || depth > 3 ||
+        is_decisive_score(alpha) || is_decisive_score(eval) ||
+        eval + params.razor_base + params.razor_per_depth * depth > alpha) {
+        return false;
+    }
+    const int qscore = quiescence(position, ss, alpha, alpha + 1);
+    if (aborted_) {
+        out_score = 0;
+        return true;
+    }
+    if (qscore <= alpha) {
+        out_score = qscore;
+        return true;
+    }
+    return false;
+}
+
+bool SearchWorker::try_mate_in_three(Position& position, SearchStack* ss, int depth,
+                                     int raw_static_eval, std::uint64_t key, bool tt_pv,
+                                     int& out_score) {
     const int ply = ss->ply;
-
-    // 1. Reverse Futility Pruning
-    if (options_.use_reverse_futility && !pv_node && depth <= 8 &&
-        !is_decisive_score(beta) && !is_decisive_score(eval)) {
-        const int rfp_margin = params.rfp_per_depth * depth + params.rfp_base -
-                               (improving ? params.rfp_improving : 0) +
-                               (tt_pv ? params.rfp_tt_pv : 0);
-        if (eval - rfp_margin >= beta) {
-            out_score = (eval + beta) / 2;
-            return true;
-        }
+    if (ply <= 0 || depth != 1 || !policy_.probe_mate3) return false;
+    CompactMove m3_move{};
+    const int mply = mate_prober::mate_in_three(position, ply, make_mate_hooks(), &m3_move);
+    if (aborted_) {
+        out_score = 0;
+        return true;
     }
-
-    // 2. 深さ 1 での高速 1/3 手詰確認
-    if (ply > 0 && depth == 1 && policy_.probe_mate3) {
-        CompactMove m3_move{};
-        const int mply = mate_prober::mate_in_three(position, ply, make_mate_hooks(), &m3_move);
-        if (aborted_) {
-            out_score = 0;
-            return true;
-        }
-        if (mply > 0) {
-            seldepth_ = std::max(seldepth_, ply + mply);
-            const int score = kMateScore - ply - mply;
-            store_tt(key, depth, ply, score, -kInfinity, kInfinity, m3_move, raw_static_eval,
-                     tt_pv && !options_.restrict_searchmoves);
-            out_score = score;
-            return true;
-        }
-    }
-
-    // 3. Razoring
-    if (options_.use_reverse_futility && !pv_node && depth <= 3 &&
-        !is_decisive_score(alpha) && !is_decisive_score(eval) &&
-        eval + params.razor_base + params.razor_per_depth * depth <= alpha) {
-        const int qscore = quiescence(position, ss, alpha, alpha + 1);
-        if (aborted_) {
-            out_score = 0;
-            return true;
-        }
-        if (qscore <= alpha) {
-            out_score = qscore;
-            return true;
-        }
+    if (mply > 0) {
+        seldepth_ = std::max(seldepth_, ply + mply);
+        const int score = kMateScore - ply - mply;
+        store_tt(key, depth, ply, score, -kInfinity, kInfinity, m3_move, raw_static_eval,
+                 tt_pv && !options_.restrict_searchmoves);
+        out_score = score;
+        return true;
     }
     return false;
 }
@@ -581,52 +522,50 @@ int SearchWorker::compute_extension(Position& position, SearchStack* ss, int dep
     return 0;
 }
 
-int SearchWorker::compute_lmr(int depth, int new_depth, std::size_t move_index, CompactMove move,
-                              int captured, int move_see, int check_see, int full_lmr_r,
-                              bool in_check, bool pv_node, bool cut_node, bool tt_pv,
-                              bool improving, bool quiet_candidate, bool gives_check,
-                              Color mover) const {
+int SearchWorker::compute_lmr(const LmrInput& in) const {
     const auto& lmr = lmr_table();
-    const bool quiet = quiet_candidate && !gives_check;
-    if (quiet && !in_check) {
-        if (depth >= 3 || (!pv_node && move_index >= 2)) {
-            return std::clamp(full_lmr_r / 1024, 0, std::max(0, new_depth - 1));
+    const bool quiet = in.quiet_candidate && !in.gives_check;
+    if (quiet && !in.in_check) {
+        if (in.depth >= 3 || (!in.pv_node && in.move_index >= 2)) {
+            return std::clamp(in.full_lmr_r / 1024, 0, std::max(0, in.new_depth - 1));
         }
         return 0;
     }
-    if (in_check && depth >= 3 && move.piece() != PieceType::King && !gives_check) {
-        if (move_see < 0) {
-            return std::clamp(1 + depth / 3 + (move_index >= 4 ? 1 : 0), 1,
-                              std::max(1, new_depth - 1));
+    if (in.in_check && in.depth >= 3 && in.move.piece() != PieceType::King && !in.gives_check) {
+        if (in.move_see < 0) {
+            return std::clamp(1 + in.depth / 3 + (in.move_index >= 4 ? 1 : 0), 1,
+                              std::max(1, in.new_depth - 1));
         }
-        if (!pv_node && quiet && move_index >= 3) {
-            const int r = lmr[static_cast<std::size_t>(std::min(depth, 63))]
-                             [std::min<std::size_t>(move_index, 255)];
-            return std::clamp(r / 1536, 0, std::max(0, new_depth - 1));
+        if (!in.pv_node && quiet && in.move_index >= 3) {
+            const int r = lmr[static_cast<std::size_t>(std::min(in.depth, 63))]
+                             [std::min<std::size_t>(in.move_index, 255)];
+            return std::clamp(r / 1536, 0, std::max(0, in.new_depth - 1));
         }
         return 0;
     }
-    if (depth >= 3 && gives_check && !in_check && !pv_node && move_index >= 2 && check_see < 0) {
-        return std::clamp(1 + depth / 4, 0, std::max(0, new_depth - 1));
+    if (in.depth >= 3 && in.gives_check && !in.in_check && !in.pv_node && in.move_index >= 2 &&
+        in.check_see < 0) {
+        return std::clamp(1 + in.depth / 4, 0, std::max(0, in.new_depth - 1));
     }
-    if (depth >= 3 && !quiet_candidate && !gives_check && !in_check && !pv_node && move_index >= 2) {
-        const int cap_h = hist_.capture_score(mover, move, captured);
-        const int base_lmr = lmr[static_cast<std::size_t>(std::min(depth, 63))]
-                                [std::min<std::size_t>(move_index, 255)];
-        if (move_see < 0) {
+    if (in.depth >= 3 && !in.quiet_candidate && !in.gives_check && !in.in_check && !in.pv_node &&
+        in.move_index >= 2) {
+        const int cap_h = hist_.capture_score(in.mover, in.move, in.captured);
+        const int base_lmr = lmr[static_cast<std::size_t>(std::min(in.depth, 63))]
+                                [std::min<std::size_t>(in.move_index, 255)];
+        if (in.move_see < 0) {
             int r = base_lmr + 1024;
-            if (!improving) r += 512;
-            if (cut_node) r += 1024;
+            if (!in.improving) r += 512;
+            if (in.cut_node) r += 1024;
             r -= std::clamp(cap_h / 8, -1024, 1024);
-            return std::clamp(r / 1024, 1, std::max(1, new_depth - 1));
+            return std::clamp(r / 1024, 1, std::max(1, in.new_depth - 1));
         }
-        if (move_index >= 3) {
+        if (in.move_index >= 3) {
             int r = (base_lmr - 512) / 2;
-            if (!improving) r += 512;
-            if (cut_node) r += 768;
-            if (tt_pv) r -= 512;
+            if (!in.improving) r += 512;
+            if (in.cut_node) r += 768;
+            if (in.tt_pv) r -= 512;
             r -= std::clamp(cap_h / 6, -1024, 1024);
-            return std::clamp(r / 1024, 0, std::max(0, new_depth - 1));
+            return std::clamp(r / 1024, 0, std::max(0, in.new_depth - 1));
         }
     }
     return 0;
@@ -749,8 +688,13 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
     bool mate_threat = false;
     if (!has_excluded && !in_check) {
         int prune_score = 0;
-        if (try_static_pruning(position, ss, depth, alpha, beta, eval, raw_static_eval, key,
-                               pv_node, improving, tt_pv, prune_score)) {
+        if (try_rfp(depth, beta, eval, pv_node, improving, tt_pv, prune_score)) {
+            return prune_score;
+        }
+        if (try_mate_in_three(position, ss, depth, raw_static_eval, key, tt_pv, prune_score)) {
+            return prune_score;
+        }
+        if (try_razoring(position, ss, depth, alpha, eval, pv_node, prune_score)) {
             return prune_score;
         }
         if (allow_null && !pv_node &&
@@ -933,9 +877,9 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
         const int reduction =
             (iteration_depth_ >= kFullPruningIteration && depth >= 2 &&
              move_index >= (pv_node ? 2U : 1U) && move != tt_move)
-                ? compute_lmr(depth, new_depth, move_index, move, captured, move_see, check_see,
-                              full_lmr_r, in_check, pv_node, cut_node, tt_pv, improving,
-                              quiet_candidate, gives_check, mover)
+                ? compute_lmr(LmrInput{depth, new_depth, move_index, move, captured, move_see,
+                                       check_see, full_lmr_r, in_check, pv_node, cut_node, tt_pv,
+                                       improving, quiet_candidate, gives_check, mover})
                 : 0;
 
         (ss + 1)->saw_repetition = false;
@@ -1228,19 +1172,6 @@ void SearchWorker::record_killer(SearchStack* ss, CompactMove move) {
 
 int SearchWorker::hashfull_permille() const {
     return tt_->hashfull_permille(tt_generation_);
-}
-
-std::string SearchWorker::format_pv(const Position& root, const std::vector<Move>& moves) const {
-    Position position = root;
-    std::string pv;
-    for (const Move& move : moves) {
-        if (position.terminal_status().is_terminal() || !move.is_valid()) break;
-        if (!position.is_legal_move(move)) break;
-        if (!pv.empty()) pv += ' ';
-        pv += position.move_to_usi(move);
-        position.do_move(move);
-    }
-    return pv;
 }
 
 std::string SearchWorker::build_pv(const Position& root, CompactMove root_move, int max_length) const {

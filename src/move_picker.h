@@ -30,12 +30,6 @@ struct MovePickerScratch {
 
 class MovePicker {
 public:
-    enum class Mode : int {
-        Main = 0,
-        Qsearch,
-        ProbCut,
-    };
-
     // Main 探索用（通常・王手回避）
     MovePicker(const Position& position,
                const SearchHistories& histories,

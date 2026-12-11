@@ -2,8 +2,8 @@
 
 // NNUE の入力特徴量の定義（インデックス計算と位相バケット）。
 // types.h だけに依存するヘッダーのみの実装で、エンジン本体（nnue.cpp）と
-// 学習データの共有ローダー（sdata.h, libshidare_sdata.so）が同じ定義を使う。
-// 学習側の定数（tools/shidare_tools/nnue_v3.py、tools/nnue_v3_model.py）もこの定義に合わせること。
+// 学習データの共有ローダー（tools/native/sdata.h, libshidare_sdata.so）が同じ定義を使う。
+// 学習側の定数（tools/shidare_tools/nnue/format.py、tools/shidare_tools/nnue/model.py）もこの定義に合わせること。
 
 #include <array>
 #include <cstddef>

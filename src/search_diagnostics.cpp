@@ -1,7 +1,7 @@
-// 診断用探索（qsearch_leaf / sample_qsearch_positions）。
-// 本番探索のホットパス（SearchWorker）からトレース・サンプリング分岐を完全に隔離する。
+// 診断用探索（diagnose_qsearch_leaf / sample_search_positions）。
+// 本番探索のホットパス（SearchWorker）および置換表から完全に隔離し、Evaluator のみで動作する。
 
-#include "search.h"
+#include "search_diagnostics.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,6 @@
 #include "search_params.h"
 #include "search_see.h"
 #include "time_manager.h"
-#include "transposition.h"
 
 namespace shogi {
 
@@ -43,7 +42,7 @@ public:
         eval_.refresh(work, 0);
 
         QsearchResult result;
-        result.score_cp = trace_qsearch(work, 0, -kInfinity, kInfinity, 0);
+        result.score_cp = run_qsearch<true>(work, 0, -kInfinity, kInfinity, 0);
         result.nodes = nodes_;
 
         Position leaf = root;
@@ -170,15 +169,44 @@ private:
                          [](const DiagMove& a, const DiagMove& b) { return a.score > b.score; });
     }
 
-    int trace_qsearch(Position& position, int ply, int alpha, int beta, int qply) {
-        pv_[static_cast<std::size_t>(ply)].clear();
+    int evaluate_horizon_evasions(Position& position, int ply) {
+        MoveList evasions;
+        movegen::generate_moves<GenType::Evasions>(position, evasions);
+        if (evasions.empty()) return -kMateScore + ply;
+        int best = -kInfinity;
+        for (const CompactMove m : evasions) {
+            if (should_stop()) return 0;
+            ++nodes_;
+            StateInfo st;
+            DirtyPiece dirty;
+            position.do_move(m, st, &dirty);
+            eval_.push_dirty(dirty, ply);
+            const TerminalStatus term = position.terminal_status();
+            best = std::max(best, term.is_terminal() ? -terminal_score(term, ply + 1)
+                                                     : -eval_.evaluate(position, ply + 1));
+            position.undo_move(m);
+        }
+        return best;
+    }
+
+    template <bool TracePv>
+    int run_qsearch(Position& position, int ply, int alpha, int beta, int qply) {
+        if constexpr (TracePv) {
+            pv_[static_cast<std::size_t>(ply)].clear();
+        }
         if (should_stop()) return 0;
         ++nodes_;
 
-        const TerminalStatus terminal = position.terminal_status();
+        TerminalStatus terminal;
+        if constexpr (TracePv) {
+            terminal = position.terminal_status();
+        } else {
+            bool rep = false;
+            terminal = position.search_terminal_status(ply, rep);
+        }
         if (terminal.is_terminal()) return terminal_score(terminal, ply);
         if (ply >= kMaxDepth) {
-            horizon_reached_ = true;
+            if constexpr (TracePv) horizon_reached_ = true;
             return eval_.evaluate(position, ply);
         }
 
@@ -187,38 +215,39 @@ private:
 
         MoveList checks;
         bool checks_generated = false;
-        if (qply == 0) {
-            checks_generated = true;
+        const bool probe_mate1 =
+            TracePv ? (qply == 0)
+                    : (qply == 0 && (in_check || static_eval < beta || beta >= kDecisiveThreshold));
+        if (probe_mate1) {
             CompactMove mate{};
-            if (mate_prober::mate_in_one(position, make_mate_hooks(), &mate, &checks)) {
-                pv_[static_cast<std::size_t>(ply)] = {mate};
-                return kMateScore - ply - 1;
+            if constexpr (TracePv) {
+                checks_generated = true;
+                if (mate_prober::mate_in_one(position, make_mate_hooks(), &mate, &checks)) {
+                    pv_[static_cast<std::size_t>(ply)] = {mate};
+                    return kMateScore - ply - 1;
+                }
+            } else {
+                if (mate_prober::mate_in_one(position, make_mate_hooks(), &mate)) {
+                    return kMateScore - ply - 1;
+                }
             }
             if (aborted_) return 0;
         }
 
-        if (qply >= max_qply_) {
-            horizon_reached_ = true;
-            if (!in_check) return static_eval;
-            MoveList evasions;
-            movegen::generate_moves<GenType::Evasions>(position, evasions);
-            if (evasions.empty()) return -kMateScore + ply;
-            int best = -kInfinity;
-            for (const CompactMove m : evasions) {
-                if (should_stop()) return 0;
-                ++nodes_;
-                StateInfo st;
-                DirtyPiece dirty;
-                position.do_move(m, st, &dirty);
-                eval_.push_dirty(dirty, ply);
-                const TerminalStatus term = position.terminal_status();
-                best = std::max(best, term.is_terminal() ? -terminal_score(term, ply + 1)
-                                                         : -eval_.evaluate(position, ply + 1));
-                position.undo_move(m);
+        const int qply_cap = TracePv ? max_qply_ : kMaxQuiescencePly;
+        if (qply >= qply_cap) {
+            if constexpr (TracePv) {
+                horizon_reached_ = true;
+                if (!in_check) return static_eval;
+                return evaluate_horizon_evasions(position, ply);
+            } else {
+                return in_check ? (-kMateScore + ply) : static_eval;
             }
-            return best;
         }
 
+        if constexpr (!TracePv) {
+            if (sampling_ && !in_check) record_sample(position, static_eval, ply);
+        }
         if (!in_check) {
             if (static_eval >= beta) return static_eval;
             alpha = std::max(alpha, static_eval);
@@ -226,12 +255,14 @@ private:
 
         MoveList moves;
         movegen::generate_moves<GenType::Tactical>(position, moves);
-        if (!in_check && qply == 0) {
-            if (!checks_generated) movegen::generate_moves<GenType::Checks>(position, checks);
-            for (const CompactMove chk : checks) {
-                if (position.piece_at(chk.to()) == 0 && !chk.is_promote() &&
-                    (!options_.use_qsearch_pruning || see_ge(position, chk, 0))) {
-                    moves.push_back(chk);
+        if constexpr (TracePv) {
+            if (!in_check && qply == 0) {
+                if (!checks_generated) movegen::generate_moves<GenType::Checks>(position, checks);
+                for (const CompactMove chk : checks) {
+                    if (position.piece_at(chk.to()) == 0 && !chk.is_promote() &&
+                        (!options_.use_qsearch_pruning || see_ge(position, chk, 0))) {
+                        moves.push_back(chk);
+                    }
                 }
             }
         }
@@ -255,85 +286,26 @@ private:
                 }
                 if (!see_ge(position, move, 0)) continue;
             }
+            if constexpr (!TracePv) {
+                path_[static_cast<std::size_t>(ply)] = move;
+            }
             StateInfo st;
             DirtyPiece dirty;
             position.do_move(move, st, &dirty);
             eval_.push_dirty(dirty, ply);
-            const int score = -trace_qsearch(position, ply + 1, -beta, -alpha, qply + 1);
+            const int score = -run_qsearch<TracePv>(position, ply + 1, -beta, -alpha, qply + 1);
             position.undo_move(move);
             if (aborted_) return 0;
             if (score > alpha) {
                 alpha = score;
-                auto& dst = pv_[static_cast<std::size_t>(ply)];
-                const auto& child = pv_[static_cast<std::size_t>(ply + 1)];
-                dst.clear();
-                dst.push_back(move);
-                dst.insert(dst.end(), child.begin(), child.end());
-            }
-            if (alpha >= beta) break;
-        }
-        return alpha;
-    }
-
-    int sample_qsearch(Position& position, int ply, int alpha, int beta, int qply) {
-        if (should_stop()) return 0;
-        ++nodes_;
-
-        bool rep = false;
-        const TerminalStatus terminal = position.search_terminal_status(ply, rep);
-        if (terminal.is_terminal()) return terminal_score(terminal, ply);
-        if (ply >= kMaxDepth) return eval_.evaluate(position, ply);
-
-        const bool in_check = position.side_to_move_in_check();
-        const int static_eval = in_check ? kTtNoEval : eval_.evaluate(position, ply);
-
-        if (qply == 0 && (in_check || static_eval < beta || beta >= kDecisiveThreshold)) {
-            CompactMove mate{};
-            if (mate_prober::mate_in_one(position, make_mate_hooks(), &mate)) {
-                return kMateScore - ply - 1;
-            }
-            if (aborted_) return 0;
-        }
-        if (qply >= kMaxQuiescencePly) {
-            return in_check ? (-kMateScore + ply) : static_eval;
-        }
-        if (sampling_ && !in_check) record_sample(position, static_eval, ply);
-        if (!in_check) {
-            if (static_eval >= beta) return static_eval;
-            alpha = std::max(alpha, static_eval);
-        }
-
-        MoveList moves;
-        movegen::generate_moves<GenType::Tactical>(position, moves);
-        if (moves.empty()) return in_check ? -kMateScore + ply : alpha;
-
-        std::vector<DiagMove> ordered;
-        order_qmoves(position, moves, ordered);
-        Position::CheckInfo cinfo;
-        position.prepare_check_info(cinfo);
-
-        for (const auto& item : ordered) {
-            const CompactMove move = item.move;
-            const int captured = position.piece_at(move.to());
-            const bool check = position.gives_check(move, cinfo);
-            if (options_.use_qsearch_pruning && !in_check && (captured != 0 || move.is_promote()) &&
-                !check) {
-                const int gain = capture_promo_gain(captured, move.piece(), move.is_promote());
-                if (static_eval + gain + eval_.params().qsearch_futility_margin < alpha &&
-                    !is_decisive_score(alpha)) {
-                    continue;
+                if constexpr (TracePv) {
+                    auto& dst = pv_[static_cast<std::size_t>(ply)];
+                    const auto& child = pv_[static_cast<std::size_t>(ply + 1)];
+                    dst.clear();
+                    dst.push_back(move);
+                    dst.insert(dst.end(), child.begin(), child.end());
                 }
-                if (!see_ge(position, move, 0)) continue;
             }
-            path_[static_cast<std::size_t>(ply)] = move;
-            StateInfo st;
-            DirtyPiece dirty;
-            position.do_move(move, st, &dirty);
-            eval_.push_dirty(dirty, ply);
-            const int score = -sample_qsearch(position, ply + 1, -beta, -alpha, qply + 1);
-            position.undo_move(move);
-            if (aborted_) return 0;
-            if (score > alpha) alpha = score;
             if (alpha >= beta) break;
         }
         return alpha;
@@ -345,7 +317,7 @@ private:
         const TerminalStatus terminal = position.search_terminal_status(ply, rep);
         if (terminal.is_terminal()) return terminal_score(terminal, ply);
         if (ply >= kMaxDepth) return eval_.evaluate(position, ply);
-        if (depth <= 0) return sample_qsearch(position, ply, alpha, beta, 0);
+        if (depth <= 0) return run_qsearch<false>(position, ply, alpha, beta, 0);
 
         ++nodes_;
         MoveList moves;
@@ -401,8 +373,11 @@ private:
 
 }  // namespace
 
-QsearchResult Search::qsearch_leaf(const Position& root, const SearchOptions& requested,
-                                   std::atomic_bool& stop, int max_qply) {
+QsearchResult diagnose_qsearch_leaf(const Evaluator& evaluator,
+                                    const Position& root,
+                                    const SearchOptions& requested,
+                                    std::atomic_bool& stop,
+                                    int max_qply) {
     if (invalid_search_root(root)) {
         QsearchResult invalid;
         invalid.leaf_sfen = root.to_sfen();
@@ -414,15 +389,16 @@ QsearchResult Search::qsearch_leaf(const Position& root, const SearchOptions& re
     options.limit_strength = false;
     options.show_currline = false;
     options.show_refutations = false;
-    DiagnosticRunner runner(evaluator_, options, stop);
+    DiagnosticRunner runner(evaluator, options, stop);
     return runner.run_qsearch_leaf(root, max_qply);
 }
 
-EvaluationSamples Search::sample_qsearch_positions(const Position& root,
-                                                   const SearchOptions& requested,
-                                                   std::atomic_bool& stop,
-                                                   std::size_t limit,
-                                                   std::uint64_t seed) {
+EvaluationSamples sample_search_positions(const Evaluator& evaluator,
+                                          const Position& root,
+                                          const SearchOptions& requested,
+                                          std::atomic_bool& stop,
+                                          std::size_t limit,
+                                          std::uint64_t seed) {
     if (invalid_search_root(root)) return {};
     SearchOptions options = requested;
     options.threads = 1;
@@ -430,7 +406,7 @@ EvaluationSamples Search::sample_qsearch_positions(const Position& root,
     options.multi_pv = 1;
     options.show_currline = false;
     options.show_refutations = false;
-    DiagnosticRunner runner(evaluator_, options, stop);
+    DiagnosticRunner runner(evaluator, options, stop);
     return runner.run_sampling(root, limit, seed);
 }
 

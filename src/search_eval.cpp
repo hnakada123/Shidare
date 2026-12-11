@@ -51,17 +51,8 @@ void SearchEvaluator::refresh(const Position& position, int ply) {
     if (nnue_.active()) nnue_.refresh(position, ply);
 }
 
-void SearchEvaluator::enter_root_child(const Position& root, const Position& child, const Move& move,
-                                       int captured) {
-    if (nnue_.active()) nnue_.enter_root_child(root, child, move, captured);
-}
-
 void SearchEvaluator::push_dirty(const DirtyPiece& dirty, int ply) {
     if (nnue_.active()) nnue_.push_dirty(dirty, ply);
-}
-
-void SearchEvaluator::push_move(const Position& child, const Move& move, int captured, int ply) {
-    if (nnue_.active()) nnue_.push_move(child, move, captured, ply);
 }
 
 void SearchEvaluator::push_null(int ply) {

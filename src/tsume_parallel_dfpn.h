@@ -40,8 +40,6 @@ public:
         bool enable_pigou = true;
         bool enable_lemma_sharing = true;
         bool enable_shared_best_plies = true;
-        std::uint32_t min_share_work = 16;
-        std::uint64_t sync_interval_mask = 511;
         int pigou_depth_limit = 12;
         std::uint32_t pigou_mult = 2;
         std::uint32_t pigou_add = 4;

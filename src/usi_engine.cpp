@@ -7,10 +7,9 @@
 #include "nnue.h"
 #include "path_text.h"
 #include "tsume.h"
-#include "tsume_dfpn.h"
-#include "tsume_parallel_dfpn.h"
 #include "usi_bench.h"
 #include "usi_diagnostics.h"
+#include "usi_format.h"
 #include "usi_protocol.h"
 #include "version.h"
 
@@ -19,22 +18,12 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <vector>
 
 namespace shogi {
 
 using namespace usi;
-
-namespace {
-
-std::string extract_ponder_move(const std::string& pv) {
-    const auto tokens = split_tokens(pv);
-    return tokens.size() >= 2 ? tokens[1] : std::string{};
-}
-
-}  // namespace
 
 UsiEngine::UsiEngine() : memory_(search_.hash_size_mb()) {
     build_options();
@@ -50,17 +39,13 @@ void UsiEngine::loop() {
         const auto first = line.find_first_not_of(" \t\r");
         if (first == std::string::npos) continue;
         line = line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
-        handle_line(line);
-        const auto tokens = split_tokens(line);
-        if (!tokens.empty() && tokens[0] == "quit") {
-            break;
-        }
+        if (handle_line(line)) break;
     }
 }
 
-void UsiEngine::handle_line(const std::string& line) {
+bool UsiEngine::handle_line(const std::string& line) {
     const auto tokens = split_tokens(line);
-    if (tokens.empty()) return;
+    if (tokens.empty()) return false;
 
     const std::string& cmd = tokens[0];
     if (cmd == "debug") {
@@ -68,7 +53,7 @@ void UsiEngine::handle_line(const std::string& line) {
             config_.debug = (tokens[1] == "on");
             if (config_.debug) ProtocolOutput{} << "info string debug on" << std::endl;
         }
-        return;
+        return false;
     }
     if (config_.debug) {
         ProtocolOutput{} << "info string debug received " << line << std::endl;
@@ -82,18 +67,18 @@ void UsiEngine::handle_line(const std::string& line) {
         out << "usiok\n";
         // 公開版には利用制限がないため、コピー保護の確認は常に利用可を返す。
         out << "copyprotection checking\ncopyprotection ok\n";
-        return;
+        return false;
     }
 
     if (cmd == "eval") {
         DiagnosticsRunner::handle(tokens, position_, position_valid_, evaluator_, config_,
                                   [this]() { controller_.stop(false); });
-        return;
+        return false;
     }
 
     if (cmd == "isready") {
         handle_isready();
-        return;
+        return false;
     }
 
     if (cmd == "usinewgame") {
@@ -103,7 +88,7 @@ void UsiEngine::handle_line(const std::string& line) {
         position_.set_rules(config_.rules);
         position_valid_ = true;
         mate_position_valid_ = true;
-        return;
+        return false;
     }
 
     if (cmd == "position") {
@@ -112,19 +97,19 @@ void UsiEngine::handle_line(const std::string& line) {
         if (!position_valid_ && !mate_position_valid_) {
             ProtocolOutput{} << "info string invalid position" << std::endl;
         }
-        return;
+        return false;
     }
 
     if (cmd == "bench") {
         controller_.stop(false);
         BenchRunner::run(tokens, position_, config_, search_, memory_);
-        return;
+        return false;
     }
 
     if (cmd == "perft") {
         controller_.stop(false);
         PerftRunner::run(tokens, position_, config_.search.threads);
-        return;
+        return false;
     }
 
     if (cmd == "go") {
@@ -135,27 +120,55 @@ void UsiEngine::handle_line(const std::string& line) {
         } else {
             start_search(tokens);
         }
-        return;
+        return false;
     }
 
     if (cmd == "stop") {
         controller_.stop(true);
-        return;
+        return false;
     }
 
     if (cmd == "ponderhit") {
         controller_.ponderhit();
-        return;
+        return false;
     }
 
     if (cmd == "setoption") {
         set_option(line);
-        return;
+        return false;
     }
 
-    if (cmd == "gameover" || cmd == "quit") {
+    if (cmd == "gameover") {
         controller_.stop(false);
+        return false;
+    }
+
+    if (cmd == "quit") {
+        controller_.stop(false);
+        return true;
+    }
+    return false;
+}
+
+void UsiEngine::load_nnue_asset(const std::filesystem::path& path, bool stop_first, bool echo_path) {
+    std::string error;
+    auto model = path.empty() ? nullptr : NnueModel::load(path, error);
+    if (!error.empty()) {
+        ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
         return;
+    }
+    if (stop_first) {
+        // 評価関数と置換表は探索スレッドが参照しているため、初回遅延読込で差し替える場合のみ
+        // 実行中の探索を停止して bestmove を返してから差し替える。
+        controller_.stop(true);
+    }
+    evaluator_.set_nnue_model(std::move(model));
+    install_evaluator();
+    if (echo_path && evaluator_.nnue_model()) {
+        ProtocolOutput{} << "info string evaluation NNUE " << path_to_text(path) << std::endl;
+    } else {
+        ProtocolOutput{} << "info string evaluation "
+                         << (evaluator_.nnue_model() ? "NNUE" : "handcrafted") << std::endl;
     }
 }
 
@@ -163,18 +176,7 @@ void UsiEngine::handle_isready() {
     if (!config_.eval_file_configured && !evaluator_.nnue_model()) {
         const auto bundled_eval = default_bundled_eval_path();
         if (!bundled_eval.empty()) {
-            std::string error;
-            auto model = NnueModel::load(bundled_eval, error);
-            if (!error.empty()) {
-                ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
-            } else {
-                // 評価関数と置換表は探索スレッドが参照しているため、初回遅延読込で差し替える場合のみ
-                // 実行中の探索を停止して bestmove を返してから差し替える。
-                controller_.stop(true);
-                evaluator_.set_nnue_model(std::move(model));
-                install_evaluator();
-                ProtocolOutput{} << "info string evaluation NNUE " << path_to_text(bundled_eval) << std::endl;
-            }
+            load_nnue_asset(bundled_eval, true, true);
         }
         config_.eval_file_configured = true;
     }
@@ -250,18 +252,10 @@ void UsiEngine::build_options() {
         "EvalFile", bundled_eval_default.empty() ? "<empty>" : bundled_eval_default,
         [this](const std::string& value) {
             config_.eval_file_configured = true;
-            std::string error;
-            auto model = value.empty() || value == "<empty>"
-                             ? nullptr
-                             : NnueModel::load(resolve_engine_asset(AssetKind::EvalFile, value), error);
-            if (!error.empty()) {
-                ProtocolOutput{} << "info string EvalFile load failed: " << error << std::endl;
-            } else {
-                evaluator_.set_nnue_model(std::move(model));
-                install_evaluator();
-                ProtocolOutput{} << "info string evaluation "
-                                 << (evaluator_.nnue_model() ? "NNUE" : "handcrafted") << std::endl;
-            }
+            const auto path = (value.empty() || value == "<empty>")
+                                  ? std::filesystem::path{}
+                                  : resolve_engine_asset(AssetKind::EvalFile, value);
+            load_nnue_asset(path, false, false);
         },
         InvalidationPolicy::StopSearch));
 
@@ -469,14 +463,14 @@ void UsiEngine::start_search(const std::vector<std::string>& tokens) {
         [this, snapshot, options, valid, shared_result](std::atomic_bool& stop, SearchWaitPolicy&) mutable {
             if (valid) {
                 *shared_result = search_.find_best_move(snapshot, options, stop, [this](const SearchInfo& info) {
-                    print_info(info);
+                    if (!controller_.should_suppress_info()) write_search_info(info);
                 });
             } else {
                 ProtocolOutput{} << "info string invalid position for normal search" << std::endl;
             }
         },
-        [this, snapshot, resign_value, show_ponder, shared_result]() {
-            report_bestmove(*shared_result, snapshot, resign_value, show_ponder);
+        [snapshot, resign_value, show_ponder, shared_result]() {
+            write_bestmove(*shared_result, snapshot, resign_value, show_ponder);
         });
 }
 
@@ -529,7 +523,9 @@ void UsiEngine::start_mate(const std::vector<std::string>& tokens) {
                 solve_opts.use_learned_order = learned;
                 solve_opts.detail_level = TsumeDetailLevel::FullLine;
                 solve_opts.progress_cb = [this, &snapshot, root_is_and](const TsumeProgressInfo& info) {
-                    print_mate_info(info, snapshot, root_is_and);
+                    if (!controller_.should_suppress_info()) {
+                        write_mate_info(info, snapshot, root_is_and);
+                    }
                 };
                 solution = solve_tsume_ex(snapshot, remaining, stop, threads, solve_opts, dfpn_pool);
             }
@@ -537,15 +533,7 @@ void UsiEngine::start_mate(const std::vector<std::string>& tokens) {
             if (solution.status == TsumeSolution::Status::NoMate) {
                 *response = "nomate";
             } else if (solution.status == TsumeSolution::Status::Mate) {
-                Position work = snapshot;
-                std::string pv;
-                for (const Move& move : solution.line) {
-                    if (!pv.empty()) pv += ' ';
-                    pv += work.move_to_usi(move);
-                    MoveUndo step_undo;
-                    work.make_move(move, step_undo);
-                }
-                *response = std::move(pv);
+                *response = format_usi_pv(snapshot, solution.line);
             }
 
             if (solution.exhausted) {
@@ -554,7 +542,7 @@ void UsiEngine::start_mate(const std::vector<std::string>& tokens) {
                 wait.on_before_wait = []() {
                     ProtocolOutput{} << "info string mate search limit reached (iterative deepening "
                                      << TsumeSearch::kMaxPlies << " plies, proof-number search "
-                                     << TsumeDfpnSearch::kMaxPlies << " plies or its tables)" << std::endl;
+                                     << kTsumeDfpnMaxPlies << " plies or its tables)" << std::endl;
                 };
             }
         },
@@ -597,110 +585,8 @@ void UsiEngine::start_tsume(const std::vector<std::string>& tokens) {
             *shared_result = solver.solve(snapshot, attacker, depth, millis, stop, threads);
         },
         [snapshot, shared_result]() {
-            const TsumeResult& result = *shared_result;
-            ProtocolOutput{} << "tsume " << tsume_status_text(result.status) << " move "
-                             << (result.move.is_valid() ? snapshot.move_to_usi(result.move) : "none")
-                             << " plies " << result.plies << " nodes " << result.nodes << std::endl;
+            write_tsume_result(*shared_result, snapshot);
         });
-}
-
-void UsiEngine::report_bestmove(const SearchResult& result, const Position& snapshot,
-                                int resign_value, bool show_ponder) const {
-    if (result.terminal.outcome == TerminalOutcome::Win &&
-        result.terminal.reason == TerminalReason::DeclarationWin) {
-        ProtocolOutput{} << "bestmove win" << std::endl;
-        return;
-    }
-    if (result.terminal.is_terminal()) {
-        ProtocolOutput{} << "info string terminal " << terminal_reason_text(result.terminal) << " "
-                         << terminal_outcome_text(result.terminal) << std::endl;
-        ProtocolOutput{} << "bestmove resign" << std::endl;
-        return;
-    }
-    if (!result.has_best_move || result.score_cp <= -resign_value) {
-        ProtocolOutput{} << "bestmove resign" << std::endl;
-        return;
-    }
-
-    ProtocolOutput out;
-    out << "bestmove " << snapshot.move_to_usi(result.best_move);
-    if (show_ponder) {
-        const std::string ponder = extract_ponder_move(result.pv);
-        if (!ponder.empty()) {
-            out << " ponder " << ponder;
-        }
-    }
-    out << std::endl;
-}
-
-void UsiEngine::print_info(const SearchInfo& info) const {
-    if (controller_.should_suppress_info()) return;
-    ProtocolOutput out;
-    out << "info depth " << info.depth << " seldepth " << info.seldepth;
-    if (info.show_multipv) {
-        out << " multipv " << info.multipv;
-    }
-    if (info.has_score) {
-        if (const auto mate = Search::mate_distance(info.score_cp)) {
-            out << " score mate " << *mate;
-        } else {
-            out << " score cp " << info.score_cp;
-        }
-        if (info.score_bound == ScoreBound::Lower) out << " lowerbound";
-        if (info.score_bound == ScoreBound::Upper) out << " upperbound";
-    }
-    out << " nodes " << info.nodes << " time " << info.elapsed_ms
-        << " nps " << compute_nps(info.nodes, info.elapsed_ms)
-        << " hashfull " << info.hashfull_permille;
-    if (info.cpuload_permille >= 0) out << " cpuload " << info.cpuload_permille;
-    if (!info.current_move.empty()) out << " currmove " << info.current_move;
-    if (info.current_move_number > 0) out << " currmovenumber " << info.current_move_number;
-    if (!info.pv.empty()) out << " pv " << info.pv;
-    out << std::endl;
-    for (std::size_t i = 0; i < info.current_lines.size(); ++i) {
-        out << "info currline " << (i + 1);
-        if (!info.current_lines[i].empty()) out << " " << info.current_lines[i];
-        out << '\n';
-    }
-    for (const auto& line : info.refutations) {
-        if (!line.empty()) out << "info refutation " << line << '\n';
-    }
-}
-
-void UsiEngine::print_mate_info(const TsumeProgressInfo& info, const Position& snapshot,
-                                bool root_is_and) const {
-    if (controller_.should_suppress_info()) return;
-    ProtocolOutput out;
-    out << "info depth " << info.depth << " seldepth " << info.seldepth;
-    if (info.show_multipv) {
-        out << " multipv " << info.multipv;
-    }
-    if (info.has_mate) {
-        if (root_is_and) {
-            if (info.mate_plies == 0) out << " score mate -0";
-            else out << " score mate -" << info.mate_plies;
-        } else {
-            out << " score mate " << info.mate_plies;
-        }
-        // KomoringHeights / 対応 GUI 互換のため、最短未確定の N 手詰み通知には upperbound を付与する。
-        if (info.upperbound) out << " upperbound";
-    }
-    out << " nodes " << info.nodes << " time " << info.elapsed_ms
-        << " nps " << compute_nps(info.nodes, info.elapsed_ms)
-        << " hashfull " << info.hashfull_permille;
-    if (info.currmove.is_valid()) {
-        out << " currmove " << snapshot.move_to_usi(info.currmove);
-    }
-    if (!info.pv.empty()) {
-        Position work = snapshot;
-        out << " pv";
-        for (const Move& move : info.pv) {
-            out << ' ' << work.move_to_usi(move);
-            MoveUndo step_undo;
-            work.make_move(move, step_undo);
-        }
-    }
-    out << std::endl;
 }
 
 }  // namespace shogi

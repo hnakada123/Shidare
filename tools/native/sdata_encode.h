@@ -1,7 +1,7 @@
 #pragma once
 
 // 局面と SdataRecord の相互変換（tools/native/datagen.cpp, sdata_tool.cpp, テスト用）。
-// Position を使うため shidare_tsume のリンクが必要。共有ローダーは sdata.h だけを使う。
+// Position を使うため shidare_core のリンクが必要。共有ローダーは sdata.h だけを使う。
 
 #include "position.h"
 #include "sdata.h"

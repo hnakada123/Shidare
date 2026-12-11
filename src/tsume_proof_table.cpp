@@ -43,16 +43,32 @@ void Dependencies::merge(const Dependencies& other) {
     shallowest = std::min(shallowest, other_shallowest);
 }
 
-// ---- ProofChainStore ----
+// ---- ChainStoreBase<Entry>（ProofChainStore / RefutationChainStore 共通実装） ----
 
-void ProofChainStore::configure(std::size_t max_slots, std::size_t max_entries,
-                                std::size_t initial_slots, std::size_t min_slots) {
+namespace {
+
+inline std::uint64_t chain_eviction_score(const Proof& entry, std::uint32_t work) noexcept {
+    // 深い証明や大きい仕事量で得た証明を強く保護する
+    return static_cast<std::uint64_t>(work) + static_cast<std::uint64_t>(entry.length) * 4ULL;
+}
+
+inline std::uint64_t chain_eviction_score(const Refutation& entry, std::uint32_t work) noexcept {
+    return static_cast<std::uint64_t>(work) +
+           (entry.valid_up_to == kRefutedAlways ? 64ULL : 0ULL);
+}
+
+}  // namespace
+
+template <typename Entry>
+void ChainStoreBase<Entry>::configure(std::size_t max_slots, std::size_t max_entries,
+                                      std::size_t initial_slots, std::size_t min_slots) {
     max_slots_ = floor_power_of_two(max_slots, min_slots);
     max_entries_ = std::max<std::size_t>(min_slots, max_entries);
     initial_slots_ = std::min(floor_power_of_two(initial_slots, min_slots), max_slots_);
 }
 
-void ProofChainStore::clear_keep_capacity() {
+template <typename Entry>
+void ChainStoreBase<Entry>::clear_keep_capacity() {
     if (heads_.capacity() > 0 && (heads_.size() > 0 || !entries_.empty())) {
         heads_.clear();
     }
@@ -65,7 +81,8 @@ void ProofChainStore::clear_keep_capacity() {
     discarded_ = 0;
 }
 
-void ProofChainStore::reset() {
+template <typename Entry>
+void ChainStoreBase<Entry>::reset() {
     heads_.reset(std::min(initial_slots_, max_slots_));
     entries_.clear();
     boards_.clear();
@@ -76,9 +93,10 @@ void ProofChainStore::reset() {
     discarded_ = 0;
 }
 
-void ProofChainStore::release() {
+template <typename Entry>
+void ChainStoreBase<Entry>::release() {
     heads_.release();
-    std::vector<Proof>().swap(entries_);
+    std::vector<Entry>().swap(entries_);
     std::vector<std::uint64_t>().swap(boards_);
     std::vector<std::uint32_t>().swap(works_);
     free_head_ = 0;
@@ -87,13 +105,29 @@ void ProofChainStore::release() {
     discarded_ = 0;
 }
 
-std::uint64_t ProofChainStore::eviction_score(std::size_t pos) const noexcept {
-    // 深い証明や大きい仕事量で得た証明を強く保護する
-    return static_cast<std::uint64_t>(works_[pos]) +
-           static_cast<std::uint64_t>(entries_[pos].length) * 4ULL;
+template <typename Entry>
+bool ChainStoreBase<Entry>::ensure_initialized() noexcept {
+    if (heads_.capacity() != 0) return true;
+    try {
+        heads_.reset(std::min(initial_slots_, max_slots_));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    return true;
 }
 
-void ProofChainStore::unlink_entry(std::uint64_t board, std::uint32_t target_idx) noexcept {
+template <typename Entry>
+std::uint32_t* ChainStoreBase<Entry>::obtain_head(std::uint64_t board) noexcept {
+    std::uint32_t* head = heads_.obtain(board, max_slots_);
+    if (!head) {
+        if (!evict_one_chain()) return nullptr;
+        head = heads_.obtain(board, max_slots_);
+    }
+    return head;
+}
+
+template <typename Entry>
+void ChainStoreBase<Entry>::unlink_entry(std::uint64_t board, std::uint32_t target_idx) noexcept {
     std::uint32_t* head = heads_.find_mutable(board);
     if (head) {
         std::uint32_t* prev_next = head;
@@ -116,7 +150,8 @@ void ProofChainStore::unlink_entry(std::uint64_t board, std::uint32_t target_idx
     ++discarded_;
 }
 
-bool ProofChainStore::evict_one_entry(std::uint64_t protect_board) noexcept {
+template <typename Entry>
+bool ChainStoreBase<Entry>::evict_one_entry(std::uint64_t protect_board) noexcept {
     const std::size_t n = entries_.size();
     if (n == 0 || live_count_ == 0) return false;
     std::size_t victim_pos = n;
@@ -134,7 +169,7 @@ bool ProofChainStore::evict_one_entry(std::uint64_t protect_board) noexcept {
         const std::uint64_t b = boards_[cursor];
         if (b != 0) {
             ++sampled;
-            const std::uint64_t sc = eviction_score(cursor);
+            const std::uint64_t sc = chain_eviction_score(entries_[cursor], works_[cursor]);
             if (b != protect_board) {
                 if (sc < victim_score) {
                     victim_score = sc;
@@ -162,7 +197,8 @@ bool ProofChainStore::evict_one_entry(std::uint64_t protect_board) noexcept {
     return true;
 }
 
-bool ProofChainStore::evict_one_chain() noexcept {
+template <typename Entry>
+bool ChainStoreBase<Entry>::evict_one_chain() noexcept {
     const std::size_t n = entries_.size();
     if (n == 0 || live_count_ == 0) {
         heads_.clear();
@@ -179,7 +215,7 @@ bool ProofChainStore::evict_one_chain() noexcept {
     for (std::size_t p = 0; p < probes && sampled < kEvictSampleCount; ++p) {
         if (boards_[cursor] != 0) {
             ++sampled;
-            const std::uint64_t sc = eviction_score(cursor);
+            const std::uint64_t sc = chain_eviction_score(entries_[cursor], works_[cursor]);
             if (sc < victim_score) {
                 victim_score = sc;
                 victim_pos = cursor;
@@ -218,6 +254,50 @@ bool ProofChainStore::evict_one_chain() noexcept {
     return false;
 }
 
+template <typename Entry>
+bool ChainStoreBase<Entry>::insert_entry(std::uint64_t board, std::uint32_t* head,
+                                         const Entry& entry_template,
+                                         std::uint32_t work_sat) noexcept {
+    if (free_head_ == 0 && entries_.size() >= max_entries_) {
+        if (!evict_one_entry(board)) return false;
+        // evict_one_entry 内で heads_.erase が起き得るため head を再取得する
+        head = obtain_head(board);
+        if (!head) return false;
+    }
+
+    Entry entry = entry_template;
+    entry.next = *head;
+    std::uint32_t new_idx = 0;
+    if (free_head_ != 0) {
+        new_idx = free_head_;
+        free_head_ = entries_[new_idx - 1].next;
+        entries_[new_idx - 1] = entry;
+        boards_[new_idx - 1] = board;
+        works_[new_idx - 1] = work_sat;
+    } else {
+        try {
+            entries_.push_back(entry);
+            boards_.push_back(board);
+            works_.push_back(work_sat);
+        } catch (const std::bad_alloc&) {
+            const std::size_t n = std::min({entries_.size(), boards_.size(), works_.size()});
+            entries_.resize(n);
+            boards_.resize(n);
+            works_.resize(n);
+            return false;
+        }
+        new_idx = static_cast<std::uint32_t>(entries_.size());
+    }
+    *head = new_idx;
+    ++live_count_;
+    return true;
+}
+
+template class ChainStoreBase<Proof>;
+template class ChainStoreBase<Refutation>;
+
+// ---- ProofChainStore ----
+
 const Proof* ProofChainStore::find(const Site& site, int remaining) const noexcept {
     if (live_count_ == 0) return nullptr;
     const std::uint32_t* head = heads_.find(site.board);
@@ -237,19 +317,10 @@ const Proof* ProofChainStore::find(const Site& site, int remaining) const noexce
 bool ProofChainStore::store(const Site& site, Hand proof_hand, int length, std::uint64_t work,
                             bool* stored_new) {
     if (stored_new) *stored_new = false;
-    if (heads_.capacity() == 0) {
-        try {
-            heads_.reset(std::min(initial_slots_, max_slots_));
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
-    }
-    std::uint32_t* head = heads_.obtain(site.board, max_slots_);
-    if (!head) {
-        if (!evict_one_chain()) return false;
-        head = heads_.obtain(site.board, max_slots_);
-        if (!head) return false;
-    }
+    if (!ensure_initialized()) return false;
+    std::uint32_t* head = obtain_head(site.board);
+    if (!head) return false;
+
     const auto value = static_cast<std::uint16_t>(length);
     const std::uint32_t work_sat = saturated(work, kInfinite);
 
@@ -287,217 +358,12 @@ bool ProofChainStore::store(const Site& site, Hand proof_hand, int length, std::
         return true;
     }
 
-    if (free_head_ == 0 && entries_.size() >= max_entries_) {
-        if (!evict_one_entry(site.board)) return false;
-        // evict_one_entry 内で heads_.erase が起き得るため head を再取得する
-        head = heads_.obtain(site.board, max_slots_);
-        if (!head) {
-            if (!evict_one_chain()) return false;
-            head = heads_.obtain(site.board, max_slots_);
-            if (!head) return false;
-        }
-    }
-
-    std::uint32_t new_idx = 0;
-    if (free_head_ != 0) {
-        new_idx = free_head_;
-        free_head_ = entries_[new_idx - 1].next;
-        entries_[new_idx - 1] = Proof{proof_hand, value, *head};
-        boards_[new_idx - 1] = site.board;
-        works_[new_idx - 1] = work_sat;
-    } else {
-        try {
-            entries_.push_back(Proof{proof_hand, value, *head});
-            boards_.push_back(site.board);
-            works_.push_back(work_sat);
-        } catch (const std::bad_alloc&) {
-            const std::size_t n = std::min({entries_.size(), boards_.size(), works_.size()});
-            entries_.resize(n);
-            boards_.resize(n);
-            works_.resize(n);
-            return false;
-        }
-        new_idx = static_cast<std::uint32_t>(entries_.size());
-    }
-    *head = new_idx;
-    ++live_count_;
+    if (!insert_entry(site.board, head, Proof{proof_hand, value, 0}, work_sat)) return false;
     if (stored_new) *stored_new = true;
     return true;
 }
 
 // ---- RefutationChainStore ----
-
-void RefutationChainStore::configure(std::size_t max_slots, std::size_t max_entries,
-                                     std::size_t initial_slots, std::size_t min_slots) {
-    max_slots_ = floor_power_of_two(max_slots, min_slots);
-    max_entries_ = std::max<std::size_t>(min_slots, max_entries);
-    initial_slots_ = std::min(floor_power_of_two(initial_slots, min_slots), max_slots_);
-}
-
-void RefutationChainStore::clear_keep_capacity() {
-    if (heads_.capacity() > 0 && (heads_.size() > 0 || !entries_.empty())) {
-        heads_.clear();
-    }
-    entries_.clear();
-    boards_.clear();
-    works_.clear();
-    free_head_ = 0;
-    live_count_ = 0;
-    evict_cursor_ = 0;
-    discarded_ = 0;
-}
-
-void RefutationChainStore::reset() {
-    heads_.reset(std::min(initial_slots_, max_slots_));
-    entries_.clear();
-    boards_.clear();
-    works_.clear();
-    free_head_ = 0;
-    live_count_ = 0;
-    evict_cursor_ = 0;
-    discarded_ = 0;
-}
-
-void RefutationChainStore::release() {
-    heads_.release();
-    std::vector<Refutation>().swap(entries_);
-    std::vector<std::uint64_t>().swap(boards_);
-    std::vector<std::uint32_t>().swap(works_);
-    free_head_ = 0;
-    live_count_ = 0;
-    evict_cursor_ = 0;
-    discarded_ = 0;
-}
-
-std::uint64_t RefutationChainStore::eviction_score(std::size_t pos) const noexcept {
-    return static_cast<std::uint64_t>(works_[pos]) +
-           (entries_[pos].valid_up_to == kRefutedAlways ? 64ULL : 0ULL);
-}
-
-void RefutationChainStore::unlink_entry(std::uint64_t board, std::uint32_t target_idx) noexcept {
-    std::uint32_t* head = heads_.find_mutable(board);
-    if (head) {
-        std::uint32_t* prev_next = head;
-        while (*prev_next != 0) {
-            if (*prev_next == target_idx) {
-                *prev_next = entries_[target_idx - 1].next;
-                break;
-            }
-            prev_next = &entries_[*prev_next - 1].next;
-        }
-        if (*head == 0) {
-            heads_.erase(board);
-        }
-    }
-    boards_[target_idx - 1] = 0;
-    works_[target_idx - 1] = 0;
-    entries_[target_idx - 1].next = free_head_;
-    free_head_ = target_idx;
-    if (live_count_ > 0) --live_count_;
-    ++discarded_;
-}
-
-bool RefutationChainStore::evict_one_entry(std::uint64_t protect_board) noexcept {
-    const std::size_t n = entries_.size();
-    if (n == 0 || live_count_ == 0) return false;
-    std::size_t victim_pos = n;
-    std::uint64_t victim_score = std::numeric_limits<std::uint64_t>::max();
-    std::size_t fallback_pos = n;
-    std::uint64_t fallback_score = std::numeric_limits<std::uint64_t>::max();
-
-    const std::size_t step = (n > kEvictSampleCount) ? (n / kEvictSampleCount) : 1;
-    std::size_t cursor = evict_cursor_ % n;
-    evict_cursor_ = (evict_cursor_ + 1) % n;
-
-    const std::size_t probes = std::min<std::size_t>(n, kEvictSampleCount * 2);
-    std::size_t sampled = 0;
-    for (std::size_t p = 0; p < probes && sampled < kEvictSampleCount; ++p) {
-        const std::uint64_t b = boards_[cursor];
-        if (b != 0) {
-            ++sampled;
-            const std::uint64_t sc = eviction_score(cursor);
-            if (b != protect_board) {
-                if (sc < victim_score) {
-                    victim_score = sc;
-                    victim_pos = cursor;
-                }
-            } else if (sc < fallback_score) {
-                fallback_score = sc;
-                fallback_pos = cursor;
-            }
-        }
-        cursor += step;
-        if (cursor >= n) cursor -= n;
-    }
-    if (victim_pos == n) victim_pos = fallback_pos;
-    if (victim_pos == n) {
-        for (std::size_t i = 0; i < n; ++i) {
-            if (boards_[i] != 0) {
-                victim_pos = i;
-                break;
-            }
-        }
-    }
-    if (victim_pos == n) return false;
-    unlink_entry(boards_[victim_pos], static_cast<std::uint32_t>(victim_pos + 1));
-    return true;
-}
-
-bool RefutationChainStore::evict_one_chain() noexcept {
-    const std::size_t n = entries_.size();
-    if (n == 0 || live_count_ == 0) {
-        heads_.clear();
-        return false;
-    }
-    std::size_t victim_pos = n;
-    std::uint64_t victim_score = std::numeric_limits<std::uint64_t>::max();
-    const std::size_t step = (n > kEvictSampleCount) ? (n / kEvictSampleCount) : 1;
-    std::size_t cursor = evict_cursor_ % n;
-    evict_cursor_ = (evict_cursor_ + 1) % n;
-
-    const std::size_t probes = std::min<std::size_t>(n, kEvictSampleCount * 2);
-    std::size_t sampled = 0;
-    for (std::size_t p = 0; p < probes && sampled < kEvictSampleCount; ++p) {
-        if (boards_[cursor] != 0) {
-            ++sampled;
-            const std::uint64_t sc = eviction_score(cursor);
-            if (sc < victim_score) {
-                victim_score = sc;
-                victim_pos = cursor;
-            }
-        }
-        cursor += step;
-        if (cursor >= n) cursor -= n;
-    }
-    if (victim_pos == n) {
-        for (std::size_t i = 0; i < n; ++i) {
-            if (boards_[i] != 0) {
-                victim_pos = i;
-                break;
-            }
-        }
-    }
-    if (victim_pos == n) return false;
-
-    const std::uint64_t victim_board = boards_[victim_pos];
-    std::uint32_t* head = heads_.find_mutable(victim_board);
-    if (head) {
-        std::uint32_t idx = *head;
-        while (idx != 0) {
-            const std::uint32_t next = entries_[idx - 1].next;
-            boards_[idx - 1] = 0;
-            works_[idx - 1] = 0;
-            entries_[idx - 1].next = free_head_;
-            free_head_ = idx;
-            if (live_count_ > 0) --live_count_;
-            ++discarded_;
-            idx = next;
-        }
-        heads_.erase(victim_board);
-        return true;
-    }
-    return false;
-}
 
 const Refutation* RefutationChainStore::find(const Site& site, int remaining) const noexcept {
     if (live_count_ == 0) return nullptr;
@@ -520,25 +386,15 @@ const Refutation* RefutationChainStore::find(const Site& site, int remaining) co
 bool RefutationChainStore::store(const Site& site, Hand disproof_hand, bool limited, int remaining,
                                  std::uint64_t work, bool* stored_new) {
     if (stored_new) *stored_new = false;
-    if (heads_.capacity() == 0) {
-        try {
-            heads_.reset(std::min(initial_slots_, max_slots_));
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
-    }
+    if (!ensure_initialized()) return false;
     const std::uint16_t valid =
         limited ? static_cast<std::uint16_t>(
                       std::clamp(remaining, 0, static_cast<int>(kRefutedAlways) - 1))
                 : kRefutedAlways;
     const std::uint32_t work_sat = saturated(work, kInfinite);
 
-    std::uint32_t* head = heads_.obtain(site.board, max_slots_);
-    if (!head) {
-        if (!evict_one_chain()) return false;
-        head = heads_.obtain(site.board, max_slots_);
-        if (!head) return false;
-    }
+    std::uint32_t* head = obtain_head(site.board);
+    if (!head) return false;
 
     std::uint32_t* prev_next = head;
     std::uint32_t replaced_idx = 0;
@@ -573,39 +429,7 @@ bool RefutationChainStore::store(const Site& site, Hand disproof_hand, bool limi
         return true;
     }
 
-    if (free_head_ == 0 && entries_.size() >= max_entries_) {
-        if (!evict_one_entry(site.board)) return false;
-        head = heads_.obtain(site.board, max_slots_);
-        if (!head) {
-            if (!evict_one_chain()) return false;
-            head = heads_.obtain(site.board, max_slots_);
-            if (!head) return false;
-        }
-    }
-
-    std::uint32_t new_idx = 0;
-    if (free_head_ != 0) {
-        new_idx = free_head_;
-        free_head_ = entries_[new_idx - 1].next;
-        entries_[new_idx - 1] = Refutation{disproof_hand, valid, *head};
-        boards_[new_idx - 1] = site.board;
-        works_[new_idx - 1] = work_sat;
-    } else {
-        try {
-            entries_.push_back(Refutation{disproof_hand, valid, *head});
-            boards_.push_back(site.board);
-            works_.push_back(work_sat);
-        } catch (const std::bad_alloc&) {
-            const std::size_t n = std::min({entries_.size(), boards_.size(), works_.size()});
-            entries_.resize(n);
-            boards_.resize(n);
-            works_.resize(n);
-            return false;
-        }
-        new_idx = static_cast<std::uint32_t>(entries_.size());
-    }
-    *head = new_idx;
-    ++live_count_;
+    if (!insert_entry(site.board, head, Refutation{disproof_hand, valid, 0}, work_sat)) return false;
     if (stored_new) *stored_new = true;
     return true;
 }

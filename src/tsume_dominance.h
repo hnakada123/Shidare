@@ -3,7 +3,7 @@
 // 証明駒・反証駒・Site 計算の純粋数学モジュール（局面への読み取り専用参照のみを使用）。
 
 #include "position.h"
-#include "tsume_proof_table.h"
+#include "tsume_proof_types.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -72,6 +72,29 @@ inline tsume_proof::Hand with_defender_limits(const Position& pos, Color attacke
         }
     }
     return proof_hand;
+}
+
+inline tsume_proof::Hand compute_attack_proof_hand(const Position& pos, CompactMove move,
+                                                   tsume_proof::Hand child_proof_hand) noexcept {
+    tsume_proof::Hand ph = child_proof_hand;
+    if (move.is_drop()) {
+        ph.add(hand_kind(move.piece()));
+    } else if (const int captured = pos.piece_at(move.to()); captured != 0) {
+        ph.remove(hand_kind(piece_type(captured)));
+    }
+    return ph;
+}
+
+template <typename ChildT>
+inline tsume_proof::Hand compute_defense_proof_hand(const Position& pos, Color attacker,
+                                                    const tsume_proof::Site& site,
+                                                    const ChildT* children,
+                                                    std::size_t count) noexcept {
+    tsume_proof::Hand ph;
+    for (std::size_t i = 0; i < count; ++i) {
+        ph.raise(children[i].conclusion_hand);
+    }
+    return with_defender_limits(pos, attacker, ph, site.hand);
 }
 
 inline tsume_proof::Hand compute_attack_leaf_disproof_hand(const Position& pos, Color attacker,

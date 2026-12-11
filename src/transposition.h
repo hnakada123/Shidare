@@ -9,13 +9,13 @@
 #include <cstdint>
 #include <memory>
 
+#include "search_params.h"
 #include "types.h"
 
 namespace shogi {
 
 inline constexpr std::size_t kTtClusterSize = 4;
 inline constexpr std::size_t kDefaultHashSizeMb = 16;
-inline constexpr int kTtNoEval = 32767;
 
 enum class BoundType : std::uint8_t {
     Exact = 0,

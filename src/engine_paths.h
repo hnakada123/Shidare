@@ -30,9 +30,6 @@ std::string default_bundled_eval_option_value();
 // 実行ファイル横（または macOS バンドル内 Resources/Shidare）の eval/shidare.nnue。なければ空のパス。
 std::filesystem::path default_bundled_eval_path();
 
-// EvalFile の値を解決する（resolve_engine_asset(AssetKind::EvalFile, raw) のラッパー）。
-std::filesystem::path resolve_eval_file_path(const std::string& raw);
-
 // BookDir と BookFile から定跡ファイルのパスを作る。相対の BookDir は実行ファイル横を基準にする。
 std::filesystem::path resolve_book_path(const std::string& book_dir, const std::string& book_file);
 

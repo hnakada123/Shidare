@@ -24,13 +24,11 @@ public:
 
     // 差分更新を使わない局面単独の評価（手番側から見た値）。確定スコアの値域には入れない。
     int evaluate_position(const Position& position) const;
-    // 探索木の ply にある局面の評価。push_dirty / push_move などで ply まで進めてあること。
+    // 探索木の ply にある局面の評価。push_dirty などで ply まで進めてあること。
     int evaluate(const Position& position, int ply);
 
     void refresh(const Position& position, int ply);
-    void enter_root_child(const Position& root, const Position& child, const Move& move, int captured);
     void push_dirty(const DirtyPiece& dirty, int ply);
-    void push_move(const Position& child, const Move& move, int captured, int ply);
     void push_null(int ply);
 
 private:

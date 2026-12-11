@@ -11,14 +11,13 @@ from pathlib import Path
 import statistics
 
 from shidare_tools.cli import positive
-from shidare_tools.engines import Player, Referee
+from shidare_tools.engines import Player
 from shidare_tools.files import digest_file, fingerprint, frozen_manifest, read_json, write_json
 from shidare_tools.match import SIDES, check_openings, pair_means
 from shidare_tools.match_runner import play_book_pair_game
 from shidare_tools.openings import collect_exclusions, sample_holdout_openings
 from shidare_tools.parallel import parallel_jobs
 from shidare_tools.stats import paired_interval
-from shidare_tools.usi import key
 
 VERSION = 1
 

@@ -140,11 +140,6 @@ TsumeDfpnSearch::TableLimits TsumeDfpnSearch::table_limits() const {
     return limits;
 }
 
-void TsumeDfpnSearch::set_config(const DfpnConfig& config) {
-    config_ = config;
-    use_learned_order_ = config.use_learned_order;
-}
-
 void TsumeDfpnSearch::reset_conclusions() {
     table_.begin_search(false);
 }

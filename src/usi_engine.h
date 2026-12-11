@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -34,9 +35,10 @@ private:
     usi::OptionRegistry options_;
 
     void build_options();
-    void handle_line(const std::string& line);
+    bool handle_line(const std::string& line);
     void set_option(const std::string& line);
     void handle_isready();
+    void load_nnue_asset(const std::filesystem::path& path, bool stop_first, bool echo_path);
     void install_evaluator();
     void update_position_rules();
     bool book_enabled_for(const SearchOptions& options) const;
@@ -45,12 +47,6 @@ private:
     void start_search(const std::vector<std::string>& tokens);
     void start_mate(const std::vector<std::string>& tokens);
     void start_tsume(const std::vector<std::string>& tokens);
-
-    void report_bestmove(const SearchResult& result, const Position& snapshot,
-                         int resign_value, bool show_ponder) const;
-    void print_info(const SearchInfo& info) const;
-    void print_mate_info(const TsumeProgressInfo& info, const Position& snapshot,
-                         bool root_is_and) const;
 };
 
 }  // namespace shogi

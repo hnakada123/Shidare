@@ -6,7 +6,6 @@
 
 #include "movegen.h"
 #include "notation.h"
-#include "search_see.h"
 
 namespace shogi {
 
@@ -973,14 +972,6 @@ bool Position::gives_check(CompactMove move) const {
 bool Position::gives_check(const Move& move) const {
     if (!move.is_valid()) return false;
     return gives_check(CompactMove::from_move(move));
-}
-
-int Position::static_exchange_eval(const Move& move) const {
-    return shogi::static_exchange_eval(*this, move);
-}
-
-int Position::static_exchange_eval(CompactMove move) const {
-    return shogi::static_exchange_eval(*this, move);
 }
 
 std::string Position::move_to_usi(const Move& move) const {

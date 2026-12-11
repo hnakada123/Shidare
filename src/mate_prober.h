@@ -32,10 +32,6 @@ void order_mate_checks(const Position& position,
                        CompactMove prev_move,
                        std::vector<MateOrderedMove>& out);
 
-void order_mate_evasions(const Position& position,
-                         const MoveList& evasions,
-                         std::vector<MateOrderedMove>& out);
-
 // O(1) ビットボード退路フィルタ付き 1 手詰判定（checks_out 非 null なら生成した王手を再利用可能）。
 bool mate_in_one(Position& position,
                  const MateProbeHooks& hooks,

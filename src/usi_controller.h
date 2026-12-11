@@ -93,7 +93,7 @@ private:
     static constexpr std::size_t kNormalTtParkMb = 16;
 
     std::size_t configured_hash_mb_ = 16;
-    std::unique_ptr<TsumeParallelDfpnSearch> mate_dfpn_pool_;
+    TsumeDfpnPoolPtr mate_dfpn_pool_;
     std::size_t mate_dfpn_pool_hash_mb_ = 0;
 };
 

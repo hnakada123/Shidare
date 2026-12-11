@@ -2,8 +2,6 @@
 
 #include <algorithm>
 
-#include "tsume_dfpn.h"
-#include "tsume_parallel_dfpn.h"
 #include "usi_protocol.h"
 
 namespace shogi {
@@ -147,13 +145,10 @@ TsumeParallelDfpnSearch* MemoryBudgetCoordinator::acquire_dfpn_pool(int dfpn_thr
     if (configured_hash_mb_ > kNormalTtParkMb && search.hash_size_mb() > kNormalTtParkMb) {
         search.set_hash_size_mb(kNormalTtParkMb);
     }
-    if (!mate_dfpn_pool_ || mate_dfpn_pool_->thread_count() != dfpn_threads ||
+    if (!mate_dfpn_pool_ || tsume_dfpn_pool_threads(*mate_dfpn_pool_) != dfpn_threads ||
         mate_dfpn_pool_hash_mb_ != mate_hash_mb) {
         mate_dfpn_pool_.reset();
-        const TsumeDfpnSearch::TableLimits limits =
-            TsumeDfpnSearch::TableLimits::for_memory_mb(mate_hash_mb);
-        mate_dfpn_pool_ = std::make_unique<TsumeParallelDfpnSearch>(
-            dfpn_threads, TsumeParallelDfpnSearch::ParallelOptions{}, limits);
+        mate_dfpn_pool_ = create_tsume_dfpn_pool(dfpn_threads, mate_hash_mb);
         mate_dfpn_pool_hash_mb_ = mate_hash_mb;
     }
     return mate_dfpn_pool_.get();
@@ -201,23 +196,37 @@ void SearchController::launch(SearchMode mode, SearchWaitPolicy initial_wait,
                 });
             } else if (wait.wait_until_deadline && !suppress_result_) {
                 if (wait.on_before_wait) {
-                    wait.on_before_wait();
+                    auto before_wait = std::move(wait.on_before_wait);
+                    lock.unlock();
+                    before_wait();
+                    lock.lock();
                 }
                 const auto stopped = [this]() {
                     return stop_requested_.load(std::memory_order_acquire) || suppress_result_;
                 };
-                if (wait.deadline == std::chrono::steady_clock::time_point::max()) {
-                    cv_.wait(lock, stopped);
-                } else {
-                    cv_.wait_until(lock, wait.deadline, stopped);
+                if (!stopped()) {
+                    if (wait.deadline == std::chrono::steady_clock::time_point::max()) {
+                        cv_.wait(lock, stopped);
+                    } else {
+                        cv_.wait_until(lock, wait.deadline, stopped);
+                    }
                 }
             }
 
-            if (!suppress_result_ && publish) {
-                publish();
+            const bool should_publish = !suppress_result_ && static_cast<bool>(publish);
+            if (!should_publish) {
+                mode_ = SearchMode::Idle;
+                ponderhit_ = false;
             }
-            mode_ = SearchMode::Idle;
-            ponderhit_ = false;
+            lock.unlock();
+
+            if (should_publish) {
+                publish();
+                lock.lock();
+                mode_ = SearchMode::Idle;
+                ponderhit_ = false;
+                lock.unlock();
+            }
         }
         cv_.notify_all();
     });

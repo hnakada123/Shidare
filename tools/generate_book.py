@@ -16,18 +16,11 @@ from pathlib import Path
 from shidare_tools.book_gen import (
     DEFAULT_FIRST_MOVES,
     DEFAULT_OPP_FIRST_MOVES,
-    SCHEMA_VERSION,
-    build_rights_documents,
-    compute_minimax,
     deepen_work_db as cmd_deepen,
     expand_work_db as cmd_expand,
     export_book_from_store,
-    extract_move_sequences,
-    find_holes,
     init_work_db as cmd_init,
     inject_work_db as cmd_inject,
-    pv_line,
-    select_frontier,
     status_work_db as cmd_status,
 )
 from shidare_tools.cli import non_negative, positive

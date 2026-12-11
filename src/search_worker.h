@@ -10,8 +10,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,6 +20,7 @@
 #include "search_eval.h"
 #include "search_histories.h"
 #include "search_params.h"
+#include "search_reporter.h"
 #include "time_manager.h"
 #include "transposition.h"
 
@@ -58,18 +57,6 @@ struct alignas(64) WorkerNodeSlot {
     std::atomic<std::uint64_t> nodes{0};
 };
 
-// 探索中の読み筋と反駁手順の通知（全ワーカーで共有）。
-struct SearchProgress {
-    std::atomic_int next_ms{1000};
-    std::mutex mutex;
-    std::function<void(const SearchInfo&)> callback;
-    Position root;
-    int threads = 1;
-    double cpu_start = 0;
-    std::vector<std::string> lines;
-    std::vector<std::string> refutations;
-};
-
 // 1 回の探索の間だけ存在し、全ワーカーが参照する共有状態（TimeManager は協調器のみが所有）。
 struct SearchShared {
     explicit SearchShared(const std::atomic_bool& stop_request) : stop(&stop_request) {
@@ -96,26 +83,7 @@ struct SearchShared {
     std::size_t worker_count = 1;
     std::array<WorkerNodeSlot, 128> worker_nodes{};
     std::array<std::atomic_int, kMaxDepth + 1> completed_depths;
-    SearchProgress* progress = nullptr;
-};
-
-struct RootMove {
-    CompactMove move{};
-    int order_score = 0;
-    int score = -kInfinity;
-    ScoreBound bound = ScoreBound::Upper;
-    std::string pv;
-    std::size_t worker_index = 0;
-    std::uint64_t nodes = 0;
-};
-
-struct AspirationWindow {
-    int alpha = -kInfinity;
-    int beta = kInfinity;
-    int delta = 1;
-
-    bool contains(int score) const { return score > alpha && score < beta; }
-    void widen(int best_score);
+    SearchReporter* reporter = nullptr;
 };
 
 class SearchWorker {
@@ -156,7 +124,6 @@ public:
     int seldepth() const { return seldepth_; }
     void merge_seldepth(int depth) { seldepth_ = std::max(seldepth_, depth); }
     void set_iteration_depth(int depth) { iteration_depth_ = depth; }
-    void set_root_static_eval(int eval) { root_stack()->static_eval = eval; }
     int root_static_eval() const { return root_stack()->static_eval; }
     std::uint64_t local_nodes() const { return nodes_; }
     void flush_nodes();
@@ -173,7 +140,6 @@ public:
     void count_node();
     bool should_stop();
     int hashfull_permille() const;
-    void emit_info(SearchInfo info, bool details = false);
     void begin_root_move(const Position& root, CompactMove move, std::size_t index);
     void publish_line(bool idle = false);
     void record_refutation(const Position& root, CompactMove move, int depth, std::size_t index);
@@ -183,8 +149,6 @@ public:
     int evaluate_position(const Position& position) const { return eval_.evaluate_position(position); }
     int move_order_score(const Position& position, CompactMove move, CompactMove tt_move) const;
     CompactMove root_tt_move(const Position& root) const;
-    AspirationWindow make_aspiration_window(int depth, int completed_depth, int previous_score,
-                                            int extra_width) const;
     int search_root_move(Position& work_pos, CompactMove root_move, int depth, int alpha, int beta);
     void store_root_result(const Position& root, int depth, int score, CompactMove best_move);
 
@@ -195,8 +159,7 @@ public:
     bool mate_search_defense(Position& position, int remaining_ply, int ply, CompactMove prev_move,
                              std::vector<Move>* pv);
 
-    // 読み筋整形
-    std::string format_pv(const Position& root, const std::vector<Move>& moves) const;
+    // 読み筋復元（TT ウォーク）
     std::string build_pv(const Position& root, CompactMove root_move, int max_length) const;
 
 private:
@@ -221,17 +184,41 @@ private:
         CompactTTEntry entry{};
     };
 
+    struct LmrInput {
+        int depth = 0;
+        int new_depth = 0;
+        std::size_t move_index = 0;
+        CompactMove move{};
+        int captured = 0;
+        int move_see = 0;
+        int check_see = 0;
+        int full_lmr_r = 0;
+        bool in_check = false;
+        bool pv_node = false;
+        bool cut_node = false;
+        bool tt_pv = false;
+        bool improving = false;
+        bool quiet_candidate = false;
+        bool gives_check = false;
+        Color mover = Color::Black;
+    };
+
     SearchStack* root_stack() { return &stack_[kStackOffset]; }
     const SearchStack* root_stack() const { return &stack_[kStackOffset]; }
+
+    void maybe_report_progress(int elapsed_ms);
 
     // 分解された negamax ステップ
     int negamax(Position& position, SearchStack* ss, int depth, int alpha, int beta,
                 bool allow_null, bool cut_node);
     TTProbeResult probe_tt(std::uint64_t key, int depth, int ply, int alpha, int beta,
                            bool pv_node, bool has_excluded) const;
-    bool try_static_pruning(Position& position, SearchStack* ss, int depth, int alpha, int beta,
-                            int eval, int raw_static_eval, std::uint64_t key,
-                            bool pv_node, bool improving, bool tt_pv, int& out_score);
+    bool try_rfp(int depth, int beta, int eval, bool pv_node, bool improving, bool tt_pv,
+                 int& out_score) const;
+    bool try_mate_in_three(Position& position, SearchStack* ss, int depth, int raw_static_eval,
+                           std::uint64_t key, bool tt_pv, int& out_score);
+    bool try_razoring(Position& position, SearchStack* ss, int depth, int alpha, int eval,
+                      bool pv_node, int& out_score);
     bool try_null_move(Position& position, SearchStack* ss, int depth, int beta, int eval,
                        bool cut_node, const TTProbeResult& tt_res,
                        bool& mate_threat, int& out_score);
@@ -240,11 +227,7 @@ private:
     int compute_extension(Position& position, SearchStack* ss, int depth, int beta,
                           CompactMove move, bool pv_node, bool cut_node, bool single_evasion,
                           const TTProbeResult& tt_res, bool& multi_cut, int& multi_cut_score);
-    int compute_lmr(int depth, int new_depth, std::size_t move_index, CompactMove move,
-                    int captured, int move_see, int check_see, int full_lmr_r,
-                    bool in_check, bool pv_node, bool cut_node, bool tt_pv,
-                    bool improving, bool quiet_candidate, bool gives_check,
-                    Color mover) const;
+    int compute_lmr(const LmrInput& in) const;
     void update_cutoff_stats(Color mover, SearchStack* ss, int depth, CompactMove move,
                              int captured, bool quiet,
                              const MoveList& tried_quiets,

@@ -19,7 +19,7 @@ import re
 from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, frozen_manifest, option_files,
                                  read_json, write_json)
-from shidare_tools.match import (SIDES, candidate_summary as summarize, command_and_deadline, game_id, sprt_status)
+from shidare_tools.match import (SIDES, candidate_summary as summarize, game_id)
 from shidare_tools.match_runner import (Participant, TimeControl, play_search_game, run_paired_sprt_batches)
 from shidare_tools.match_validate import verify_match_game
 from shidare_tools.openings import load_openings

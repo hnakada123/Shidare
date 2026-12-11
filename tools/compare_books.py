@@ -6,14 +6,11 @@ import platform
 import random
 
 from shidare_tools.cli import positive
-from shidare_tools.engines import Player
 from shidare_tools.files import (atomic_write, changed_sources, code_fingerprint, digest_file, frozen_manifest,
                                  read_json, write_json)
 from shidare_tools.match_runner import (
     COMPARISON_PAIRS as PAIRS,
-    COMPARISON_VARIANTS as VARIANTS,
     available_physical_cores as available_cores,
-    charge_byoyomi_clock as charge_clock,
     comparison_jobs_for as jobs_for,
     comparison_statistics as statistics_for,
     play_book_comparison_game,

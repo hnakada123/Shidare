@@ -17,7 +17,7 @@ from .cli import parse_usi_options, positive
 from .engines import Engine, Referee, Teacher
 from .files import (atomic_write_text, code_fingerprint, digest_file, option_files,
                     resolve_source_path, write_json)
-from .teacher_data import parse_sfen
+from .sfen import parse_sfen
 from .usi import (ResponseFailure, completed_iteration, multipv_candidates, position_command,
                   search_record, searchmoves)
 

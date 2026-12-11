@@ -1,7 +1,7 @@
 #pragma once
 
 // USI の入出力に共通する小さな部品: 1 行単位の排他出力、字句の分割、数値と真偽値の厳密読み取り、
-// setoption 生文字列スライス、position コマンドの解釈、終局理由・詰み探索結果の表記。
+// setoption 生文字列スライス、position コマンドの解釈、終局理由の表記。
 
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "position.h"
-#include "tsume.h"
 
 namespace shogi::usi {
 
@@ -53,6 +52,5 @@ bool load_position_from_command(std::string_view line, Position& next);
 std::uint64_t compute_nps(std::uint64_t nodes, std::uint64_t elapsed_ms);
 const char* terminal_reason_text(const TerminalStatus& status);
 const char* terminal_outcome_text(const TerminalStatus& status);
-const char* tsume_status_text(TsumeStatus status);
 
 }  // namespace shogi::usi

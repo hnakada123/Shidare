@@ -162,34 +162,6 @@ void order_mate_checks(const Position& position,
     }
 }
 
-void order_mate_evasions(const Position& position,
-                         const MoveList& evasions,
-                         std::vector<MateOrderedMove>& out) {
-    out.clear();
-    out.reserve(evasions.size());
-    const int def_king_sq = position.find_king(position.side_to_move());
-    for (const CompactMove move : evasions) {
-        int score = 0;
-        if (move.is_drop()) {
-            const int kind = static_cast<int>(unpromote(move.piece())) - 1;
-            score = 100 - kind * 12;
-        } else {
-            const bool is_capture = position.piece_at(move.to()) != 0;
-            const bool is_king = (def_king_sq >= 0 && move.from() == def_king_sq);
-            if (is_king) score = is_capture ? 400 : 300;
-            else if (is_capture) score = 350;
-            else score = 80;
-        }
-        out.push_back(MateOrderedMove{move, score});
-    }
-    if (out.size() > 1) {
-        std::sort(out.begin(), out.end(),
-                  [](const MateOrderedMove& a, const MateOrderedMove& b) {
-                      return a.score > b.score;
-                  });
-    }
-}
-
 bool mate_in_one(Position& position,
                  const MateProbeHooks& hooks,
                  CompactMove* mating_move,

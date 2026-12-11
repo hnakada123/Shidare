@@ -195,15 +195,4 @@ const char* terminal_outcome_text(const TerminalStatus& status) {
     }
 }
 
-const char* tsume_status_text(TsumeStatus status) {
-    switch (status) {
-        case TsumeStatus::Mate: return "mate";
-        case TsumeStatus::NoMate: return "nomate";
-        case TsumeStatus::Limit: return "depthlimit";
-        case TsumeStatus::Timeout: return "timeout";
-        case TsumeStatus::Cancelled: return "cancelled";
-    }
-    return "unknown";
-}
-
 }  // namespace shogi::usi

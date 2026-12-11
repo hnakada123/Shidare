@@ -4,11 +4,7 @@ import argparse
 from pathlib import Path
 
 from shidare_tools.cli import positive
-from shidare_tools.match_validate import validate_match_run, verify_match_game
-
-
-def verify(args, game, opening, manifest):
-    return verify_match_game(args.referee, game, opening, manifest)
+from shidare_tools.match_validate import validate_match_run
 
 
 def run(args):

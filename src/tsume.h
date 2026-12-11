@@ -16,6 +16,20 @@ namespace shogi {
 // Limit は「指定深さ内に詰みがない」ことを表し、不詰の証明ではない。
 enum class TsumeStatus { Mate, NoMate, Limit, Timeout, Cancelled };
 
+const char* tsume_status_text(TsumeStatus status) noexcept;
+
+struct TsumeRunOptions {
+    // 1 回の探索で調べるノード数の上限（0 は無制限）。
+    std::uint64_t node_limit = 0;
+    // ルート（ply == 0）で除外する初手の一覧（MultiPV 用の複数解探索で使う。nullptr で無効）。
+    const std::vector<Move>* excluded_root_moves = nullptr;
+    // 探索中の進捗（合算ノード数・共有ノード上限・現在深さ・探索中のルート手 CompactMove::raw()）。
+    std::atomic<std::uint64_t>* shared_nodes = nullptr;
+    std::uint64_t shared_node_limit = 0;
+    std::atomic<int>* progress_depth = nullptr;
+    std::atomic<std::uint32_t>* current_move_raw = nullptr;
+};
+
 struct TsumeResult {
     TsumeStatus status = TsumeStatus::Limit;
     Move move{};  // 攻方手番: 詰む手 / 玉方手番: 最長抵抗または逃れの手
@@ -37,27 +51,24 @@ public:
     TsumeSearch(TsumeSearch&&) noexcept;
     TsumeSearch& operator=(TsumeSearch&&) noexcept;
 
-    // 1 回の探索で調べるノード数の上限（0 は無制限）。
-    void set_node_limit(std::uint64_t limit) { node_limit_ = limit; }
-    // ルート（ply == 0）で除外する初手の一覧（MultiPV 用の複数解探索で使う。nullptr で無効）。
-    void set_excluded_root_moves(const std::vector<Move>* excluded) { excluded_root_moves_ = excluded; }
-    // 探索中の進捗（合算ノード数・共有ノード上限・現在深さ・探索中のルート手 CompactMove::raw()）を書き出す。
-    void set_live_stats(std::atomic<std::uint64_t>* shared_nodes, std::uint64_t shared_node_limit = 0,
-                        std::atomic<int>* progress_depth = nullptr,
-                        std::atomic<std::uint32_t>* current_move_raw = nullptr) {
-        shared_nodes_ = shared_nodes;
-        shared_node_limit_ = shared_node_limit;
-        progress_depth_ = progress_depth;
-        current_move_raw_ = current_move_raw;
-    }
-
     // position から attacker が王手を続けて max_plies 手以内に詰むかを調べる。
     // 深さ 1,3,5,…（玉方手番なら 0,2,4,…）と延ばし、最初に確定した結果を返す。
     // time_limit_ms == 0 は時間無制限（stop による中断は可能）。
     // also_stop（省略可）が true になっても中断する（並行する別の探索が先に結論を出したときに使う）。
     TsumeResult solve(const Position& position, Color attacker, int max_plies,
                       int time_limit_ms, const std::atomic_bool& stop, int threads = 1,
-                      const std::atomic_bool* also_stop = nullptr);
+                      const std::atomic_bool* also_stop = nullptr,
+                      const TsumeRunOptions& options = {});
+
+    // solve() で確定した詰み（first_result）から詰みまでの全手順を反復深化で復元する。
+    // 成功時は line_out に詰み手順を格納して true を返す（消費ノード数は extra_nodes_out へ加算）。
+    bool reconstruct_line(const Position& position, Color attacker, const TsumeResult& first_result,
+                          bool timed, std::chrono::steady_clock::time_point deadline,
+                          const std::atomic_bool& stop, int threads,
+                          const std::atomic_bool* also_stop,
+                          const TsumeRunOptions& options,
+                          std::vector<Move>& line_out,
+                          std::uint64_t& extra_nodes_out);
 
 private:
     static constexpr std::uint8_t kUnknown = 0xFF;
@@ -97,12 +108,6 @@ private:
     static Entry unpack_entry(std::uint64_t key, std::uint64_t data) noexcept;
 
     Color table_attacker_ = Color::Black;
-    std::uint64_t node_limit_ = 0;
-    std::atomic<std::uint64_t>* shared_nodes_ = nullptr;
-    std::uint64_t shared_node_limit_ = 0;
-    std::atomic<int>* progress_depth_ = nullptr;
-    std::atomic<std::uint32_t>* current_move_raw_ = nullptr;
-    const std::vector<Move>* excluded_root_moves_ = nullptr;
 
     std::unique_ptr<Bucket[]> table_;
     std::size_t bucket_count_ = 0;

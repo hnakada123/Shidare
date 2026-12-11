@@ -15,7 +15,7 @@ from shidare_tools.files import (changed_sources, code_fingerprint, digest_file,
                                  frozen_manifest, option_files, write_json)
 from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.parallel import WorkerPool
-from shidare_tools.teacher_data import parse_sfen
+from shidare_tools.sfen import parse_sfen
 from shidare_tools.usi import (Score, compare_scores, completed_iteration, is_book_hit, position_command,
                                searchmoves, significant, teacher_record)
 from shidare_tools.engines import Referee, Teacher, replay, teacher_move_comparison

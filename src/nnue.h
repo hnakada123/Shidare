@@ -34,6 +34,22 @@ enum class NnueV3Activation : int {
     SCReLU = 1,         // SHIDNN01 v4: fc1_in = 2 * l1_half (512+512 for l1_half=512)
 };
 
+namespace nnue_detail {
+
+constexpr bool valid_v3_l1(int l1_half) noexcept {
+    return l1_half >= kNnueV3MinL1 && l1_half <= kNnueV3MaxL1 && l1_half % 64 == 0;
+}
+
+constexpr bool valid_v3_l2(int l2) noexcept {
+    return l2 == 32 || l2 == 64;
+}
+
+constexpr int v3_fc1_input_dim(int l1_half, NnueV3Activation activation) noexcept {
+    return activation == NnueV3Activation::SCReLU ? (l1_half * 2) : l1_half;
+}
+
+}  // namespace nnue_detail
+
 // 64-byte アライン動的バッファ（C++17 aligned new/delete、OS 非依存）。
 template <typename T>
 class AlignedBuffer {

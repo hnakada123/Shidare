@@ -10,6 +10,7 @@
 #include "sdata_encode.h"
 #include "sdata_io.h"
 #include "search.h"
+#include "search_diagnostics.h"
 #include "search_params.h"
 #include "usi_subprocess.h"
 
@@ -384,14 +385,11 @@ public:
     GameWorker(const DatagenConfig& cfg, const std::vector<std::string>& openings, Teacher& teacher,
                Teacher* opp_teacher, Totals& totals, int tid, const shogi::Evaluator& evaluator)
         : cfg_(cfg), openings_(openings), teacher_(teacher), opp_teacher_(opp_teacher),
-          totals_(totals), tid_(tid),
+          evaluator_(evaluator), totals_(totals), tid_(tid),
           rng_(cfg.seed ^ (static_cast<std::uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL)) {
         rules_.max_moves_to_draw = cfg.max_plies;
         rules_.entering_king_rule = shogi::EnteringKingRule::CSARule24;
         rules_.generate_all_legal_moves = true;
-        if (cfg.max_qsearch_gap > 0) {
-            quiet_search_ = std::make_unique<shogi::Search>(evaluator, 1);
-        }
         records_.reserve(256);
     }
 
@@ -516,11 +514,11 @@ private:
             probability = *cfg_.endgame_record_prob;
         }
         if (probability < 1.0 && uniform_(rng_) >= probability) return;
-        if (quiet_search_) {
+        if (cfg_.max_qsearch_gap > 0) {
             shogi::SearchOptions limits;
             limits.node_limit = 512;
             std::atomic_bool stop{false};
-            const auto quiet = quiet_search_->qsearch_leaf(pos, limits, stop);
+            const auto quiet = shogi::diagnose_qsearch_leaf(evaluator_, pos, limits, stop);
             if (!quiet.complete || std::abs(quiet.score_cp - result.score_cp) > cfg_.max_qsearch_gap) return;
         }
         shogi::SdataRecord rec;
@@ -566,7 +564,7 @@ private:
     const std::vector<std::string>& openings_;
     Teacher& teacher_;
     Teacher* opp_teacher_ = nullptr;
-    std::unique_ptr<shogi::Search> quiet_search_;
+    const shogi::Evaluator& evaluator_;
     Totals& totals_;
     int tid_;
     std::mt19937_64 rng_;

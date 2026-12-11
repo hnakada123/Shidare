@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from shidare_tools.cli import positive
 from shidare_tools.engines import Engine
 from shidare_tools.files import digest_file, write_json
-from train_tsume_ordering import corpus, sample_by_length
+from shidare_tools.tsume_corpus import corpus, sample_by_length
 
 # (名前, SFEN, 手順, attack/defense, 深さ)
 CASES = [

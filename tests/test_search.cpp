@@ -1,5 +1,6 @@
 // 探索窓の境界値、再探索、初手制限による置換表への影響を検証する。
 #include "search.h"
+#include "search_diagnostics.h"
 #include "evaluation.h"
 #include "test_support.h"
 
@@ -62,7 +63,7 @@ void test_callback_lifetime(int threads) {
 }
 
 TEST_CASE(search_qsearch_diagnostics) {
-    Search search;
+    Evaluator evaluator;
     SearchOptions options;
     options.node_limit = 100000;
     std::atomic_bool stop{false};
@@ -72,7 +73,7 @@ TEST_CASE(search_qsearch_diagnostics) {
             "4k4/9/9/9/9/9/9/4r4/4K4 b - 1"}) {
         Position root;
         CHECK(root.set_sfen(sfen));
-        const auto result = search.qsearch_leaf(root, options, stop);
+        const auto result = diagnose_qsearch_leaf(evaluator, root, options, stop);
         CHECK(result.complete);
         CHECK(!result.terminal && !result.leaf_in_check);
         CHECK(!result.pv.empty());
@@ -82,22 +83,22 @@ TEST_CASE(search_qsearch_diagnostics) {
         CHECK(Evaluator{}.evaluate(replay) == result.leaf_score_cp);
         CHECK(result.score_cp == (result.pv.size() % 2 ? -1 : 1) * result.leaf_score_cp);
         CHECK(result.nodes > 0 && result.nodes <= options.node_limit);
-        CHECK_EQ(search.qsearch_leaf(root, options, stop, 0).reason, "horizon_limit");
+        CHECK_EQ(diagnose_qsearch_leaf(evaluator, root, options, stop, 0).reason, "horizon_limit");
     }
     Position root;
     stop = true;
-    const auto stopped = search.qsearch_leaf(root, options, stop);
+    const auto stopped = diagnose_qsearch_leaf(evaluator, root, options, stop);
     CHECK(!stopped.complete && stopped.reason == "resource_limit");
     stop = false;
     CHECK(root.set_sfen("4k4/4G4/4R4/9/9/9/9/9/4K4 w - 1"));
-    const auto terminal = search.qsearch_leaf(root, options, stop);
+    const auto terminal = diagnose_qsearch_leaf(evaluator, root, options, stop);
     CHECK(terminal.terminal && !terminal.complete && terminal.reason == "terminal");
     CHECK(root.set_sfen("4k4/9/9/9/9/9/9/9/9 b P 1", true));
-    CHECK_EQ(search.qsearch_leaf(root, options, stop).reason, "invalid_position");
-    CHECK(search.sample_qsearch_positions(root, options, stop).positions.empty());
+    CHECK_EQ(diagnose_qsearch_leaf(evaluator, root, options, stop).reason, "invalid_position");
+    CHECK(sample_search_positions(evaluator, root, options, stop).positions.empty());
     root.set_startpos();
     options.node_limit = 3000;
-    const auto samples = search.sample_qsearch_positions(root, options, stop, 8, 42);
+    const auto samples = sample_search_positions(evaluator, root, options, stop, 8, 42);
     CHECK(!samples.positions.empty() && samples.positions.size() <= 8);
     CHECK(samples.nodes <= 3000 && samples.eligible_positions >= samples.positions.size());
     for (const auto& sample : samples.positions) {
@@ -107,7 +108,7 @@ TEST_CASE(search_qsearch_diagnostics) {
         CHECK(!replay.is_in_check(replay.side_to_move()));
         CHECK(Evaluator{}.evaluate(replay) == sample.score_cp);
     }
-    const auto repeated = search.sample_qsearch_positions(root, options, stop, 8, 42);
+    const auto repeated = sample_search_positions(evaluator, root, options, stop, 8, 42);
     CHECK_EQ(repeated.eligible_positions, samples.eligible_positions);
     CHECK_EQ(repeated.positions.size(), samples.positions.size());
     for (std::size_t i = 0; i < repeated.positions.size(); ++i)

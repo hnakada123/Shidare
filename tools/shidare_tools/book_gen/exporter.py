@@ -10,9 +10,10 @@ from ..book import write_book
 from ..engines import Referee
 from ..files import atomic_write, code_fingerprint, write_json
 from ..usi import START_KEY, position_command
+from .commands import parse_sides
 from .minimax import compute_minimax, pv_line, to_our_perspective
 from .rights import build_rights_documents
-from .store import BookStore, SCHEMA_VERSION, parse_sides
+from .store import BookStore, SCHEMA_VERSION
 
 
 def export_book_from_store(args, *, entry_file=__file__):

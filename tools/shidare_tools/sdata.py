@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # 1 局面・1 視点あたりの特徴量数の上限（盤上 40 枚 + 持ち駒で 64 未満）。
 MAX_FEATURES_PER_POSITION = 64
 
-# 112B バイナリレコード定義（src/sdata.h の SdataRecord と厳密一致）。
+# 112B バイナリレコード定義（tools/native/sdata.h の SdataRecord と厳密一致）。
 SDATA_DTYPE = np.dtype([
     ('pieces', '<u2', 40),
     ('hands', 'u1', (2, 7)),

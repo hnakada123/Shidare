@@ -11,6 +11,7 @@ import unittest
 
 from tool_imports import ROOT, TEXT
 import match_search as match
+from shidare_tools.match import command_and_deadline, sprt_status
 from shidare_tools.stats import constrained_distribution, pentanomial_llr
 
 ENGINE = ROOT / 'build/shidare'
@@ -50,8 +51,8 @@ class StatisticsTests(unittest.TestCase):
         stats = match.summarize(games)
         self.assertEqual(stats['pentanomial'], [0, 0, 0, 0, 20])
         settings = dict(group='holdout', elo0=0, elo1=100, alpha=.05, beta=.05, min_pairs=20)
-        self.assertEqual(match.sprt_status(games[:38], **settings)['status'], 'running')
-        self.assertEqual(match.sprt_status(games, **settings)['status'], 'accepted_h1')
+        self.assertEqual(sprt_status(games[:38], **settings)['status'], 'running')
+        self.assertEqual(sprt_status(games, **settings)['status'], 'accepted_h1')
         with self.assertRaises(ValueError):
             match.summarize(games[:-1])
 
@@ -73,7 +74,7 @@ class StatisticsTests(unittest.TestCase):
             self.assertEqual(files[str((eval_dir / 'nn.bin').resolve())], match.digest_file(eval_dir / 'nn.bin'))
             self.assertEqual(set(match.option_files(values)), {str(model.resolve())})
         control = dict(mode='clock', increment_ms=30, byoyomi_ms=50)
-        command, deadline, available = match.command_and_deadline(
+        command, deadline, available = command_and_deadline(
             control, {'b': 70, 'w': 90}, 'b', clock_tolerance_ms=10, response_timeout_ms=1000)
         self.assertEqual(command, 'go btime 70 wtime 90 binc 30 winc 30 byoyomi 50')
         self.assertEqual((deadline, available), (130, 120))  # Increment is credited after moving.

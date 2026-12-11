@@ -10,13 +10,13 @@
 #include <vector>
 
 #include "evaluation.h"
-#include "parallel.h"
 #include "position.h"
 #include "search_params.h"
 #include "time_manager.h"
 
 namespace shogi {
 
+class ParallelTeam;
 class TranspositionTable;
 class SearchWorker;
 
@@ -104,31 +104,6 @@ struct SearchResult {
     std::string pv;
 };
 
-struct QsearchResult {
-    int score_cp = 0;        // root side-to-move perspective
-    int leaf_score_cp = 0;   // leaf side-to-move perspective
-    std::vector<std::string> pv;
-    std::string leaf_sfen;
-    std::string reason;
-    bool leaf_in_check = false;
-    bool terminal = false;
-    bool complete = false;
-    std::uint64_t nodes = 0;
-};
-
-struct EvaluationSample {
-    std::string sfen;
-    int score_cp = 0;
-    int ply = 0;
-    std::vector<std::string> moves;  // legal path from the supplied root
-};
-
-struct EvaluationSamples {
-    std::vector<EvaluationSample> positions;
-    std::uint64_t nodes = 0;
-    std::uint64_t eligible_positions = 0;
-};
-
 // 通常探索の入口。評価関数・置換表・統一ワーカー群 workers_[0..N-1] を所有する。
 class Search {
 public:
@@ -151,11 +126,6 @@ public:
     static bool is_decisive_score(int score) { return shogi::is_decisive_score(score); }
 
     void clear_learning();
-    QsearchResult qsearch_leaf(const Position& root, const SearchOptions& options,
-                              std::atomic_bool& stop, int max_qply = 12);
-    EvaluationSamples sample_qsearch_positions(const Position& root, const SearchOptions& options,
-                                               std::atomic_bool& stop, std::size_t limit = 64,
-                                               std::uint64_t seed = 1);
 
     SearchResult find_best_move(const Position& root,
                                 const SearchOptions& options,
@@ -163,9 +133,6 @@ public:
                                 const std::function<void(const SearchInfo&)>& on_info);
 
 private:
-    class RootSearchController;
-
-    TranspositionTable& active_tt() const;
     void ensure_workers(std::size_t count);
 
     Evaluator evaluator_;
