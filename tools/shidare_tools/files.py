@@ -29,6 +29,11 @@ def connect_database(path, **kwargs):
         yield db
 
 
+def sqlite_readonly_uri(path):
+    """SQLite の読み取り専用 file: URI を安全に構築する（?, #, % 等を RFC 8089 形式でエンコード）。"""
+    return f'{Path(path).resolve().as_uri()}?mode=ro'
+
+
 def digest_file(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:

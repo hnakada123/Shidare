@@ -148,6 +148,7 @@ bool load_position_from_tokens(const std::vector<std::string>& tokens,
     if (index < tokens.size()) {
         if (tokens[index] != "moves") return false;
         ++index;
+        if (tokens.size() - index > kMaxPositionMoves) return false;
         for (; index < tokens.size(); ++index) {
             if (options.reject_after_terminal && next.terminal_status().is_terminal()) return false;
             if (!next.apply_usi_move(tokens[index])) return false;

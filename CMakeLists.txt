@@ -220,25 +220,98 @@ if(NOT SHIDARE_ARCH IN_LIST SHIDARE_ARCHES)
     message(FATAL_ERROR "Unsupported SHIDARE_ARCH='${SHIDARE_ARCH}' (expected portable, avx2, or native)")
 endif()
 
+include(CMakePushCheckState)
+include(CheckCXXSourceCompiles)
+include(CheckPIESupported)
+check_pie_supported(OUTPUT_VARIABLE SHIDARE_PIE_OUTPUT LANGUAGES CXX)
+
+if(NOT MSVC)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-fstack-protector-strong")
+    check_cxx_source_compiles("int main() { char buf[16] = {}; return buf[0]; }"
+        SHIDARE_HAVE_STACK_PROTECTOR_STRONG)
+    cmake_pop_check_state()
+
+    if(UNIX AND NOT APPLE)
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_FLAGS "-O2")
+        check_cxx_source_compiles("
+            #ifndef _FORTIFY_SOURCE
+            #error not predefined
+            #endif
+            int main() { return 0; }
+        " SHIDARE_COMPILER_PREDEFINES_FORTIFY)
+        cmake_pop_check_state()
+
+        if(SHIDARE_STATIC AND NOT MINGW)
+            cmake_push_check_state(RESET)
+            set(CMAKE_REQUIRED_FLAGS "-fPIE")
+            set(CMAKE_REQUIRED_LINK_OPTIONS "-static-pie")
+            check_cxx_source_compiles("int main() { return 0; }" SHIDARE_HAVE_STATIC_PIE)
+            cmake_pop_check_state()
+        endif()
+
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_LINK_OPTIONS "-Wl,-z,relro,-z,now")
+        check_cxx_source_compiles("int main() { return 0; }" SHIDARE_HAVE_FULL_RELRO)
+        cmake_pop_check_state()
+
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_LINK_OPTIONS "-Wl,-z,noexecstack")
+        check_cxx_source_compiles("int main() { return 0; }" SHIDARE_HAVE_NOEXECSTACK)
+        cmake_pop_check_state()
+    endif()
+endif()
+
 # Clang の -Wconversion は -Wsign-conversion を含む（GCC は含まない）。
 # 盤面や表を int で添字付けする設計なので、符号変換の警告は GCC と同じく無効にする。
 foreach(target IN LISTS SHIDARE_TARGETS)
     # 組み込み側が Qt の自動生成を全体で有効にしていても、Shidare の対象には使わない。
     set_target_properties(${target} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    get_target_property(SHIDARE_TARGET_TYPE ${target} TYPE)
     if(SHIDARE_STATIC AND NOT MSVC)
-        get_target_property(SHIDARE_TARGET_TYPE ${target} TYPE)
-        if(SHIDARE_TARGET_TYPE STREQUAL "EXECUTABLE")
+        if(SHIDARE_HAVE_STATIC_PIE)
+            if(SHIDARE_TARGET_TYPE STREQUAL "EXECUTABLE")
+                # CMake の POSITION_INDEPENDENT_CODE ON/OFF は -pie / -no-pie を追加し -static-pie を
+                # 上書きするため、未設定のまま -fPIE と -static-pie を明示する。
+                target_compile_options(${target} PRIVATE -fPIE)
+                target_link_options(${target} PRIVATE -static-pie)
+            else()
+                set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+            endif()
+        elseif(SHIDARE_TARGET_TYPE STREQUAL "EXECUTABLE")
             target_link_options(${target} PRIVATE -static)
         endif()
+    elseif(NOT SHIDARE_STATIC AND CMAKE_CXX_LINK_PIE_SUPPORTED)
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     endif()
     if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /utf-8)
+        target_compile_options(${target} PRIVATE /W4 /utf-8 /GS)
+        if(SHIDARE_TARGET_TYPE STREQUAL "EXECUTABLE" OR SHIDARE_TARGET_TYPE STREQUAL "SHARED_LIBRARY")
+            target_link_options(${target} PRIVATE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA)
+        endif()
         if(SHIDARE_ARCH STREQUAL "avx2" OR SHIDARE_ARCH STREQUAL "native")
             target_compile_options(${target} PRIVATE /arch:AVX2)
         endif()
     else()
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
+        if(SHIDARE_HAVE_STACK_PROTECTOR_STRONG)
+            target_compile_options(${target} PRIVATE -fstack-protector-strong)
+        endif()
+        if(UNIX AND NOT APPLE AND NOT SHIDARE_COMPILER_PREDEFINES_FORTIFY)
+            target_compile_options(${target} PRIVATE
+                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:-D_FORTIFY_SOURCE=2>)
+        endif()
+        if(UNIX AND NOT APPLE AND
+           (SHIDARE_TARGET_TYPE STREQUAL "EXECUTABLE" OR SHIDARE_TARGET_TYPE STREQUAL "SHARED_LIBRARY"))
+            if(SHIDARE_HAVE_FULL_RELRO)
+                target_link_options(${target} PRIVATE -Wl,-z,relro,-z,now)
+            endif()
+            if(SHIDARE_HAVE_NOEXECSTACK)
+                target_link_options(${target} PRIVATE -Wl,-z,noexecstack)
+            endif()
+        endif()
         if(SHIDARE_ARCH STREQUAL "avx2")
             target_compile_options(${target} PRIVATE -mavx2 -mfma -mpopcnt -mbmi -mlzcnt)
         elseif(SHIDARE_ARCH STREQUAL "native")

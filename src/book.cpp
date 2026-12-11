@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <new>
 #include <string_view>
+#include <system_error>
 
 namespace shogi {
 
@@ -89,70 +92,91 @@ BookLoadResult Book::load_detailed(const std::filesystem::path& path) {
     clear();
     BookLoadResult result;
 
+    constexpr std::uint64_t kMaxBookFileBytes = 256ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMaxBookEntries = 10000000;
+    std::error_code ec;
+    const auto status = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::is_regular_file(status)) {
+        return result;
+    }
+    const auto file_bytes = std::filesystem::file_size(path, ec);
+    if (ec || file_bytes > kMaxBookFileBytes) {
+        return result;
+    }
+
     std::ifstream file(path);
     if (!file.is_open()) {
         return result;
     }
 
-    std::string line;
-    std::string current_key;
+    try {
+        std::string line;
+        std::string current_key;
 
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        std::string_view sv(line);
-        constexpr std::string_view kMaxPlyHeader = "# SHIDARE_MAX_PLY ";
-        if (sv.size() >= kMaxPlyHeader.size() && sv.substr(0, kMaxPlyHeader.size()) == kMaxPlyHeader) {
-            std::string_view rest = sv.substr(kMaxPlyHeader.size());
-            int value = 0;
-            if (parse_int_sv(next_token(rest), value) && value > 0) {
-                max_ply_ = value;
+        while (std::getline(file, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
             }
-            continue;
-        }
-        if (sv.empty() || sv.front() == '#') {
-            continue;
-        }
+            std::string_view sv(line);
+            constexpr std::string_view kMaxPlyHeader = "# SHIDARE_MAX_PLY ";
+            if (sv.size() >= kMaxPlyHeader.size() && sv.substr(0, kMaxPlyHeader.size()) == kMaxPlyHeader) {
+                std::string_view rest = sv.substr(kMaxPlyHeader.size());
+                int value = 0;
+                if (parse_int_sv(next_token(rest), value) && value > 0) {
+                    max_ply_ = value;
+                }
+                continue;
+            }
+            if (sv.empty() || sv.front() == '#') {
+                continue;
+            }
 
-        constexpr std::string_view kSfenPrefix = "sfen ";
-        if (sv.size() >= kSfenPrefix.size() && sv.substr(0, kSfenPrefix.size()) == kSfenPrefix) {
-            int ply = 0;
-            current_key = parse_book_key(sv.substr(kSfenPrefix.size()), ply);
+            constexpr std::string_view kSfenPrefix = "sfen ";
+            if (sv.size() >= kSfenPrefix.size() && sv.substr(0, kSfenPrefix.size()) == kSfenPrefix) {
+                int ply = 0;
+                current_key = parse_book_key(sv.substr(kSfenPrefix.size()), ply);
+                if (current_key.empty()) {
+                    ++result.skipped_lines;
+                }
+                continue;
+            }
+
             if (current_key.empty()) {
                 ++result.skipped_lines;
+                continue;
             }
-            continue;
-        }
 
-        if (current_key.empty()) {
-            ++result.skipped_lines;
-            continue;
-        }
+            const std::string_view best_tok = next_token(sv);
+            const std::string_view ponder_tok = next_token(sv);
+            const std::string_view score_tok = next_token(sv);
+            const std::string_view depth_tok = next_token(sv);
+            const std::string_view count_tok = next_token(sv);
+            int score = 0;
+            int depth = 0;
+            int count = 0;
+            if (best_tok.empty() || ponder_tok.empty() ||
+                !parse_int_sv(score_tok, score) || !parse_int_sv(depth_tok, depth) ||
+                !parse_int_sv(count_tok, count)) {
+                ++result.skipped_lines;
+                continue;
+            }
 
-        const std::string_view best_tok = next_token(sv);
-        const std::string_view ponder_tok = next_token(sv);
-        const std::string_view score_tok = next_token(sv);
-        const std::string_view depth_tok = next_token(sv);
-        const std::string_view count_tok = next_token(sv);
-        int score = 0;
-        int depth = 0;
-        int count = 0;
-        if (best_tok.empty() || ponder_tok.empty() ||
-            !parse_int_sv(score_tok, score) || !parse_int_sv(depth_tok, depth) ||
-            !parse_int_sv(count_tok, count)) {
-            ++result.skipped_lines;
-            continue;
+            if (result.entry_count >= kMaxBookEntries) {
+                clear();
+                return BookLoadResult{};
+            }
+            BookEntry entry;
+            entry.best_move.assign(best_tok);
+            entry.ponder_move.assign(ponder_tok);
+            entry.score = score;
+            entry.depth = depth;
+            entry.count = count;
+            entries_[current_key].push_back(std::move(entry));
+            ++result.entry_count;
         }
-
-        BookEntry entry;
-        entry.best_move.assign(best_tok);
-        entry.ponder_move.assign(ponder_tok);
-        entry.score = score;
-        entry.depth = depth;
-        entry.count = count;
-        entries_[current_key].push_back(std::move(entry));
-        ++result.entry_count;
+    } catch (const std::bad_alloc&) {
+        clear();
+        return BookLoadResult{};
     }
 
     loaded_ = true;
@@ -237,17 +261,20 @@ std::optional<BookMove> Book::select(const Position& position,
     for (const auto& c : candidates) {
         best_score = std::max(best_score, c.entry.score);
     }
-    const int floor_score = best_score - std::max(0, options.score_margin_cp);
+    const std::int64_t best_score64 = best_score;
+    const std::int64_t floor_score =
+        best_score64 - static_cast<std::int64_t>(std::max(0, options.score_margin_cp));
     double total_weight = 0.0;
     std::vector<double> weights;
     weights.reserve(candidates.size());
     for (const auto& c : candidates) {
-        if (c.entry.score < floor_score) {
+        const std::int64_t entry_score64 = c.entry.score;
+        if (entry_score64 < floor_score) {
             weights.push_back(0.0);
             continue;
         }
         const double freq = static_cast<double>(std::max(1, c.entry.count));
-        const double score_factor = std::exp(static_cast<double>(c.entry.score - best_score) / 25.0);
+        const double score_factor = std::exp(static_cast<double>(entry_score64 - best_score64) / 25.0);
         const double w = freq * score_factor;
         weights.push_back(w);
         total_weight += w;

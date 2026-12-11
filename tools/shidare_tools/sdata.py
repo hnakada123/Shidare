@@ -129,9 +129,14 @@ class SdataReader:
         self.count = int(lib.sdata_count(self.handle))
         self.file_epoch_counts = ([int(lib.sdata_file_epoch_count(self.handle, i)) for i in range(len(files))]
                                   if hasattr(lib, 'sdata_file_epoch_count') else None)
+        if batch_size <= 0:
+            raise ValueError(f'batch_size must be positive: {batch_size}')
+        max_indices = batch_size * MAX_FEATURES_PER_POSITION
+        if max_indices > 0x7FFFFFFF:
+            raise ValueError(f'batch_size={batch_size} exceeds int32 feature buffer limit')
         self.batch_size = batch_size
         self.mirror_prob_pct = mirror_prob_pct
-        self.max_indices = batch_size * MAX_FEATURES_PER_POSITION
+        self.max_indices = max_indices
         self._scratch = _BatchBuffers(batch_size, self.max_indices, return_refs)
 
     def close(self):

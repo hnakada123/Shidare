@@ -1,7 +1,9 @@
 #include "transposition.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <new>
 
 namespace shogi {
@@ -101,7 +103,13 @@ bool TranspositionTable::clear() {
 
 bool TranspositionTable::resize_mb(std::size_t hash_size_mb) {
     hash_size_mb = std::max<std::size_t>(1, hash_size_mb);
-    const std::size_t requested_bytes = hash_size_mb * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kBytesPerMb = 1024ULL * 1024ULL;
+    const std::uint64_t mb64 = static_cast<std::uint64_t>(hash_size_mb);
+    const std::uint64_t max_bytes = static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    if (mb64 > max_bytes / kBytesPerMb) {
+        return false;
+    }
+    const std::size_t requested_bytes = static_cast<std::size_t>(mb64 * kBytesPerMb);
     const std::size_t clusters =
         highest_power_of_two(std::max<std::size_t>(1, requested_bytes / sizeof(AtomicTTCluster)));
 

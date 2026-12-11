@@ -34,15 +34,21 @@ def engine_target(engine):
         system, cpu = 'linux', ELF_MACHINES.get(machine)
     elif head[:2] == b'MZ' and len(head) >= 0x40:
         offset = struct.unpack_from('<I', head, 0x3C)[0]
-        if head[offset:offset + 4] != b'PE\0\0':
+        if offset + 6 > len(head) or head[offset:offset + 4] != b'PE\0\0':
             raise ValueError('Unsupported Windows executable (no PE header)')
         machine = struct.unpack_from('<H', head, offset + 4)[0]
         system, cpu = 'windows', PE_MACHINES.get(machine)
     elif head[:4] == b'\xcf\xfa\xed\xfe':  # 64ビットの Mach-O（リトルエンディアン）
+        if len(head) < 8:
+            raise ValueError('Truncated Mach-O executable header')
         machine = struct.unpack_from('<I', head, 4)[0]
         system, cpu = 'macos', MACHO_CPUS.get(machine)
     elif head[:4] == b'\xca\xfe\xba\xbe':  # 複数CPU向けをまとめた Mach-O（universal）
+        if len(head) < 8:
+            raise ValueError('Truncated universal Mach-O executable header')
         count = struct.unpack_from('>I', head, 4)[0]
+        if count == 0 or count > 64 or 8 + 20 * count > len(head):
+            raise ValueError('Unsupported CPU in universal Mach-O executable')
         cpus = {MACHO_CPUS.get(struct.unpack_from('>I', head, 8 + 20 * i)[0]) for i in range(count)}
         if None in cpus or not cpus:
             raise ValueError('Unsupported CPU in universal Mach-O executable')
@@ -114,7 +120,7 @@ def build_package(args):
     engine_hash = digest_file(args.engine)
     try:
         version = subprocess.run([str(args.engine.resolve()), '--version'], check=True,
-                                 capture_output=True, text=True, encoding='utf-8').stdout.strip()
+                                 capture_output=True, text=True, encoding='utf-8', timeout=30).stdout.strip()
     except OSError as error:
         raise RuntimeError(f'Cannot run the {SYSTEM_NAMES[system]} {cpu} engine here to read its version; '
                            f'package it on {SYSTEM_NAMES[system]}') from error

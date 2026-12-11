@@ -172,6 +172,10 @@ bool DiagnosticsRunner::handle(const std::vector<std::string>& tokens,
 
     if (tokens.size() == 2 && tokens[1] == "features") {
         if (before_run) before_run();
+        if (!position_valid) {
+            ProtocolOutput{} << "info string eval_features {\"error\":\"invalid_position\"}" << std::endl;
+            return true;
+        }
         const auto features = extract_evaluation_features(position);
         ProtocolOutput out;
         out << "info string eval_features ";
@@ -201,6 +205,10 @@ bool DiagnosticsRunner::handle(const std::vector<std::string>& tokens,
 
     if (tokens.size() == 1) {
         if (before_run) before_run();
+        if (!position_valid) {
+            ProtocolOutput{} << "info string eval invalid_position" << std::endl;
+            return true;
+        }
         ProtocolOutput{} << "info string eval " << evaluator.evaluate(position)
                          << " hce " << evaluator.evaluate_handcrafted(position)
                          << " progress " << evaluation_progress(position) << std::endl;

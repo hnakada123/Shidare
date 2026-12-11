@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <system_error>
 
 namespace shogi {
 
@@ -604,6 +605,23 @@ bool validate_evaluation_weights(const EvaluationWeights& weights, std::string* 
 }
 
 bool read_evaluation_weights(const std::filesystem::path& path, EvaluationWeights& weights, std::string& error) {
+    constexpr std::uint64_t kMaxWeightsFileBytes = 64ULL * 1024ULL;
+    std::error_code ec;
+    const auto status = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(status)) {
+        error = "Cannot open evaluation weights: " + path_to_text(path);
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        error = "Evaluation weights path is not a regular file: " + path_to_text(path);
+        return false;
+    }
+    const auto file_bytes = std::filesystem::file_size(path, ec);
+    if (ec || file_bytes > kMaxWeightsFileBytes) {
+        error = "Evaluation weights file is too large: " + path_to_text(path);
+        return false;
+    }
+
     std::ifstream input(path);
     if (!input) { error = "Cannot open evaluation weights: " + path_to_text(path); return false; }
     std::string magic;

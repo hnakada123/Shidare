@@ -16,7 +16,8 @@ import zipfile
 
 from .book import read_book as read_book_text
 from .engines import Referee
-from .files import atomic_temp_path, connect_database, digest_file, read_json, write_json
+from .files import (atomic_temp_path, connect_database, digest_file, read_json,
+                    sqlite_readonly_uri, write_json)
 from .match import (FORFEITS, Replay, SIDES, candidate_summary, check_openings,
                     command_and_deadline, game_id, sprt_status)
 from .parallel import parallel_jobs
@@ -273,8 +274,11 @@ def read_book_moves(path: Path) -> dict:
 def verify_holdout_suite(suite: dict, work_db: Path, repo_root: Path) -> dict:
     """元棋譜単位の学習除外と、過去の検証集合との重複を確認する。"""
     excluded_positions, excluded_games = set(), set()
+    root = repo_root.resolve()
     for filename, sha in suite['exclusions'].items():
-        path = repo_root / filename
+        path = (root / filename).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f'Exclusion path escapes repository root: {filename!r}')
         if digest_file(path) != sha:
             raise ValueError('Previous opening suite hash differs')
         for opening in read_json(path)['openings']:
@@ -283,7 +287,7 @@ def verify_holdout_suite(suite: dict, work_db: Path, repo_root: Path) -> dict:
             if 'source_game' in opening:
                 excluded_games.add(opening['source_game'])
     seen_positions, seen_games = set(), set()
-    with connect_database(f'file:{work_db.resolve()}?mode=ro', uri=True) as db:
+    with connect_database(sqlite_readonly_uri(work_db), uri=True) as db:
         for opening in suite['openings']:
             if opening['group'] != 'holdout':
                 continue

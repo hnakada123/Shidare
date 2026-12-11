@@ -43,6 +43,13 @@ bool wait_pid_with_timeout(pid_t pid, int timeout_ms) noexcept {
 }
 #endif
 
+bool contains_unsafe_usi_char(const std::string& text) noexcept {
+    for (char ch : text) {
+        if (ch == '\r' || ch == '\n' || ch == '\0') return true;
+    }
+    return false;
+}
+
 // トークンベースで USI info 行から score cp / score mate を厳密抽出する。
 // info string や multipv > 1、lowerbound / upperbound の誤認を防止する。
 void parse_usi_info_line(const std::string& line, int mate_score_cp, UsiAnalysisResult& result) {
@@ -110,6 +117,13 @@ bool UsiSubprocessClient::start() {
     failed_ = true;
     return false;
 #else
+    for (const auto& [name, value] : cfg_.extra_options) {
+        if (name.empty() || contains_unsafe_usi_char(name) || contains_unsafe_usi_char(value)) {
+            failed_ = true;
+            return false;
+        }
+    }
+
     int in_pipe[2]{-1, -1};
     int out_pipe[2]{-1, -1};
     const auto close_all = [&]() {
@@ -134,12 +148,26 @@ bool UsiSubprocessClient::start() {
             return false;
         }
         if (pid == 0) {
-            dup2(in_pipe[0], STDIN_FILENO);
-            dup2(out_pipe[1], STDOUT_FILENO);
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-            close(out_pipe[0]);
-            close(out_pipe[1]);
+            if (out_pipe[1] == STDIN_FILENO) {
+                const int moved = fcntl(out_pipe[1], F_DUPFD_CLOEXEC, 3);
+                if (moved < 0) _exit(127);
+                close(out_pipe[1]);
+                out_pipe[1] = moved;
+            }
+            if (in_pipe[0] != STDIN_FILENO) {
+                if (dup2(in_pipe[0], STDIN_FILENO) < 0) _exit(127);
+                close(in_pipe[0]);
+            } else if (fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
+                _exit(127);
+            }
+            if (out_pipe[1] != STDOUT_FILENO) {
+                if (dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(127);
+                close(out_pipe[1]);
+            } else if (fcntl(STDOUT_FILENO, F_SETFD, 0) < 0) {
+                _exit(127);
+            }
+            if (in_pipe[1] != STDIN_FILENO && in_pipe[1] != STDOUT_FILENO) close(in_pipe[1]);
+            if (out_pipe[0] != STDIN_FILENO && out_pipe[0] != STDOUT_FILENO) close(out_pipe[0]);
             execl(cfg_.executable_path.c_str(), cfg_.executable_path.c_str(), nullptr);
             _exit(127);
         }
@@ -236,6 +264,10 @@ bool UsiSubprocessClient::wait_ready() {
 
 void UsiSubprocessClient::send(const std::string& command) {
     if (!to_child_ || failed_) return;
+    if (contains_unsafe_usi_char(command)) {
+        failed_ = true;
+        return;
+    }
     if (std::fputs(command.c_str(), to_child_) == EOF || std::fputc('\n', to_child_) == EOF ||
         std::fflush(to_child_) != 0) {
         failed_ = true;

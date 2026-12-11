@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <memory>
 #include <utility>
 
@@ -265,6 +266,7 @@ RootSearchController::RootSearchController(RootSearchContext& context,
                                            std::atomic_bool& stop,
                                            const std::function<void(const SearchInfo&)>& on_info)
     : context_(context), root_(root), options_(requested), on_info_(on_info), shared_(stop) {
+    options_.max_depth = std::clamp(options_.max_depth, 1, kMaxDepth);
     options_.apply_strength_limit();
     shared_.time.start(options_.time_budget(), std::chrono::steady_clock::now());
 
@@ -404,10 +406,16 @@ SearchResult RootSearchController::execute() {
 
 void RootSearchController::prepare_workers() {
     // 必要な最大スレッド数まで一度だけ拡張し、合法手が少ない局面でもチームを破棄しない。
-    if (!context_.team || context_.team->size() < worker_count_) {
-        context_.team = std::make_unique<ParallelTeam>(static_cast<int>(worker_count_));
+    try {
+        if (!context_.team || context_.team->size() < worker_count_) {
+            context_.team = std::make_unique<ParallelTeam>(static_cast<int>(worker_count_));
+        }
+        ensure_workers(worker_count_);
+    } catch (const std::exception&) {
+        worker_count_ = 1;
+        lazy_smp_ = false;
+        return;
     }
-    ensure_workers(worker_count_);
 
     SearchWorker::StartParams params;
     params.options = &options_;

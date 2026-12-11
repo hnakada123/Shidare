@@ -39,6 +39,8 @@ std::uint64_t parse_uint64(std::string_view token, std::uint64_t fallback = 0);
 bool parse_bool_option(std::string_view token, bool fallback = false);
 std::optional<EnteringKingRule> parse_entering_king_rule(std::string_view token);
 
+inline constexpr std::size_t kMaxPositionMoves = 16384;
+
 struct PositionLoadOptions {
     bool tsume = false;                  // 詰将棋の局面として読む（攻め方の玉がない局面も受け付ける）
     bool reject_after_terminal = false;  // 終局した局面に続く手を不正とする

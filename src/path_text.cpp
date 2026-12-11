@@ -1,5 +1,7 @@
 #include "path_text.h"
 
+#include <limits>
+
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,6 +18,7 @@ namespace shogi {
 namespace {
 // code_page として text を UTF-16 に変換する。strict なら不正なバイト列で失敗（false）にする。
 bool to_wide(const std::string& text, UINT code_page, bool strict, std::wstring& wide) {
+    if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
     const DWORD flags = strict ? MB_ERR_INVALID_CHARS : 0;
     const int size = static_cast<int>(text.size());
     const int length = MultiByteToWideChar(code_page, flags, text.data(), size, nullptr, 0);
@@ -43,7 +46,9 @@ std::filesystem::path path_from_text(const std::string& text) {
 std::string path_to_text(const std::filesystem::path& path) {
 #if defined(_WIN32)
     const std::wstring& wide = path.native();
-    if (wide.empty()) return {};
+    if (wide.empty() || wide.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return {};
+    }
     const int size = static_cast<int>(wide.size());
     const int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), size, nullptr, 0, nullptr, nullptr);
     if (length <= 0) return {};

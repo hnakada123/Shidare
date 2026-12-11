@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iterator>
+#include <limits>
 #include <new>
 #include <random>
 #include <string>
@@ -117,15 +118,19 @@ static void* open_files(const char** paths, int num_paths, int is_val, int val_p
             const int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
             if (fd < 0) return fail(paths[i], std::string("cannot open: ") + std::strerror(errno));
             struct stat st{};
-            if (fstat(fd, &st) != 0 || st.st_size < 0) {
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
                 close(fd);
-                return fail(paths[i], "cannot stat");
+                return fail(paths[i], "cannot stat regular file");
             }
             const std::uint64_t raw_size = static_cast<std::uint64_t>(st.st_size);
             if (raw_size == 0 || raw_size % sizeof(shogi::SdataRecord) != 0) {
                 close(fd);
                 return fail(paths[i], "size " + std::to_string(raw_size) + " is not a positive multiple of " +
                                           std::to_string(sizeof(shogi::SdataRecord)) + " bytes");
+            }
+            if (raw_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                close(fd);
+                return fail(paths[i], "file size exceeds addressable size_t range");
             }
             const std::uint64_t count = raw_size / sizeof(shogi::SdataRecord);
             if (count >= (1ULL << 40)) {
@@ -305,7 +310,8 @@ int sdata_next_batch(void* handle,
             int nstm_cnt = 0;
             shogi::decode_sdata_perspective(rec, nstm, mirror, nstm_tmp, kTmpCap, nstm_cnt);
 
-            if (stm_pos + stm_cnt > max_indices || nstm_pos + nstm_cnt > max_indices) {
+            if (stm_cnt < 0 || nstm_cnt < 0 ||
+                stm_cnt > max_indices - stm_pos || nstm_cnt > max_indices - nstm_pos) {
                 if (emitted == 0) {
                     set_last_error("sdata feature buffer max_indices is too small for a single record");
                     if (out_stm_len) *out_stm_len = 0;

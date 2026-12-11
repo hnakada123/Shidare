@@ -1,6 +1,8 @@
 #include "usi_controller.h"
 
 #include <algorithm>
+#include <exception>
+#include <system_error>
 
 #include "usi_protocol.h"
 
@@ -148,8 +150,15 @@ TsumeParallelDfpnSearch* MemoryBudgetCoordinator::acquire_dfpn_pool(int dfpn_thr
     if (!mate_dfpn_pool_ || tsume_dfpn_pool_threads(*mate_dfpn_pool_) != dfpn_threads ||
         mate_dfpn_pool_hash_mb_ != mate_hash_mb) {
         mate_dfpn_pool_.reset();
-        mate_dfpn_pool_ = create_tsume_dfpn_pool(dfpn_threads, mate_hash_mb);
-        mate_dfpn_pool_hash_mb_ = mate_hash_mb;
+        mate_dfpn_pool_hash_mb_ = 0;
+        try {
+            mate_dfpn_pool_ = create_tsume_dfpn_pool(dfpn_threads, mate_hash_mb);
+            mate_dfpn_pool_hash_mb_ = mate_hash_mb;
+        } catch (const std::exception&) {
+            mate_dfpn_pool_.reset();
+            mate_dfpn_pool_hash_mb_ = 0;
+            return nullptr;
+        }
     }
     return mate_dfpn_pool_.get();
 }
@@ -179,11 +188,18 @@ void SearchController::launch(SearchMode mode, SearchWaitPolicy initial_wait,
         ponder_hit_time_->store(0, std::memory_order_release);
     }
 
-    worker_thread_ = std::thread([this, wait = std::move(initial_wait),
-                                  task = std::move(task),
-                                  publish = std::move(publish)]() mutable {
+    auto body = [this, wait = std::move(initial_wait),
+                 task = std::move(task),
+                 publish = std::move(publish)]() mutable {
         if (task) {
-            task(stop_requested_, wait);
+            try {
+                task(stop_requested_, wait);
+            } catch (const std::exception& error) {
+                usi::ProtocolOutput{} << "info string search error " << error.what() << std::endl;
+                wait.wait_infinite = false;
+                wait.wait_ponder = false;
+                wait.wait_until_deadline = false;
+            }
         }
 
         {
@@ -229,7 +245,22 @@ void SearchController::launch(SearchMode mode, SearchWaitPolicy initial_wait,
             }
         }
         cv_.notify_all();
-    });
+    };
+
+    try {
+        worker_thread_ = std::thread(std::move(body));
+    } catch (const std::system_error& error) {
+        usi::ProtocolOutput{} << "info string thread launch failed " << error.what() << std::endl;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            mode_ = SearchMode::Idle;
+            ponderhit_ = false;
+        }
+        cv_.notify_all();
+        if (publish) {
+            publish();
+        }
+    }
 }
 
 void SearchController::stop(bool report_result) {

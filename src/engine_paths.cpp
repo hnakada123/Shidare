@@ -97,18 +97,17 @@ std::filesystem::path resolve_engine_asset(AssetKind kind, const std::string& ra
     if (p.empty() || p.is_absolute()) {
         return p;
     }
-    if (kind != AssetKind::Book && is_existing_file(p)) {
-        return p;
-    }
     const fs::path& exe_dir = executable_directory();
     if (!exe_dir.empty()) {
         if (const fs::path found = find_in_exe_or_bundle(exe_dir, p); !found.empty()) {
             return found;
         }
-        if (kind == AssetKind::Book) {
-            if (is_existing_file(p)) return p;
-            return exe_dir / p;
-        }
+    }
+    if (is_existing_file(p)) {
+        return p;
+    }
+    if (kind == AssetKind::Book && !exe_dir.empty()) {
+        return exe_dir / p;
     }
     return p;
 }

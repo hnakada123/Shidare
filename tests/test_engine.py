@@ -5,6 +5,7 @@ Usage: python3 tests/test_engine.py build/shidare [--baseline OLD_ENGINE]
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -583,6 +584,57 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(any('book loaded ' in line for line in self.engine.until('readyok')))
             self.engine.send('position startpos\ngo depth 1')
             self.assertEqual(self.engine.until('bestmove ')[-1], 'bestmove 7g7f')
+
+    def test_security_input_bounds_and_invalid_position_guards(self):
+        # 1) perft / bench の過大な深さはクランプされ、スタック溢れや整数オーバーフローを起こさない。
+        checkmated = 'position sfen 8k/6G2/7G1/9/9/9/9/9/4K4 b R 1 moves R*1b'
+        self.engine.send(checkmated)
+        self.engine.send('perft depth 100000')
+        perft_line = self.engine.until('info string perft depth ')[-1]
+        self.assertIn('info string perft depth 16 nodes 0 ', perft_line)
+
+        self.engine.send('bench current depth 100000')
+        bench_lines = self.engine.until('info string bench total ')
+        self.assertTrue(any(' depth 64 ' in line for line in bench_lines), bench_lines)
+
+        # 2) 不正局面に対する perft / bench current / eval / eval features は安全に拒否される。
+        self.engine.send('position sfen invalid')
+        self.engine.until('info string invalid position')
+        self.engine.send('perft 1')
+        self.assertEqual(self.engine.until('info string perft ')[-1], 'info string perft invalid_position')
+        self.engine.send('bench current depth 1')
+        self.assertEqual(self.engine.until('info string bench ')[-1], 'info string bench invalid_position')
+        self.engine.send('eval')
+        self.assertEqual(self.engine.until('info string eval ')[-1], 'info string eval invalid_position')
+        self.engine.send('eval features')
+        feat = json.loads(self.engine.until('info string eval_features ')[-1].split('eval_features ', 1)[1])
+        self.assertEqual(feat, {'error': 'invalid_position'})
+
+        # 3) 上限を超える指し手列や過大入力行は安全に拒否され、エンジンは健全に動作し続ける。
+        self.engine.send('position startpos moves ' + ' '.join(['7g7f'] * 16385))
+        self.engine.until('info string invalid position')
+        self.engine.send('x' * (1024 * 1024 + 64))
+        self.engine.until('info string input line too long')
+        self.assertEqual(self.engine.ready(), ['readyok'])
+
+        # 4) 非通常ファイル（/dev/null やディレクトリ）や極端スコア定跡でも安全に処理される。
+        if os.name != 'nt':
+            self.engine.send('setoption name EvalFile value /dev/null')
+            self.assertIn('not a regular file', self.engine.until('info string EvalFile load failed: ')[-1])
+            self.engine.send('setoption name EvalWeights value /dev/null')
+            self.assertIn('not a regular file', self.engine.until('info string EvalWeights load failed: ')[-1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'shidare_book.db').write_text(
+                '#YANEURAOU-DB2016 1.00\n'
+                'sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n'
+                '7g7f 3c3d -2147483648 1 1\n'
+                '2g2f 3c3d -2147483647 1 1\n', encoding='utf-8')
+            self.engine.send(f'setoption name BookDir value {directory}\n'
+                             'setoption name USI_OwnBook value true\nisready')
+            self.assertTrue(any('book loaded ' in s for s in self.engine.until('readyok')))
+            self.engine.send('position startpos\ngo depth 1')
+            self.assertIn(self.engine.until('bestmove ')[-1], ('bestmove 7g7f', 'bestmove 2g2f'))
             self.engine.send('go infinite nodes 1000')
             self.engine.until('info depth ')
             self.assert_no_result()
@@ -904,6 +956,57 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(any('book loaded ' in s for s in self.engine.until('readyok')))
             self.engine.send('position startpos\ngo depth 1')
             self.assertEqual(self.engine.until('bestmove ')[-1], 'bestmove 7g7f')
+
+    def test_security_input_bounds_and_invalid_position_guards(self):
+        # 1) perft / bench の過大な深さはクランプされ、スタック溢れや整数オーバーフローを起こさない。
+        checkmated = 'position sfen 8k/6G2/7G1/9/9/9/9/9/4K4 b R 1 moves R*1b'
+        self.engine.send(checkmated)
+        self.engine.send('perft depth 100000')
+        perft_line = self.engine.until('info string perft depth ')[-1]
+        self.assertIn('info string perft depth 16 nodes 0 ', perft_line)
+
+        self.engine.send('bench current depth 100000')
+        bench_lines = self.engine.until('info string bench total ')
+        self.assertTrue(any(' depth 64 ' in line for line in bench_lines), bench_lines)
+
+        # 2) 不正局面に対する perft / bench current / eval / eval features は安全に拒否される。
+        self.engine.send('position sfen invalid')
+        self.engine.until('info string invalid position')
+        self.engine.send('perft 1')
+        self.assertEqual(self.engine.until('info string perft ')[-1], 'info string perft invalid_position')
+        self.engine.send('bench current depth 1')
+        self.assertEqual(self.engine.until('info string bench ')[-1], 'info string bench invalid_position')
+        self.engine.send('eval')
+        self.assertEqual(self.engine.until('info string eval ')[-1], 'info string eval invalid_position')
+        self.engine.send('eval features')
+        feat = json.loads(self.engine.until('info string eval_features ')[-1].split('eval_features ', 1)[1])
+        self.assertEqual(feat, {'error': 'invalid_position'})
+
+        # 3) 上限を超える指し手列や過大入力行は安全に拒否され、エンジンは健全に動作し続ける。
+        self.engine.send('position startpos moves ' + ' '.join(['7g7f'] * 16385))
+        self.engine.until('info string invalid position')
+        self.engine.send('x' * (1024 * 1024 + 64))
+        self.engine.until('info string input line too long')
+        self.assertEqual(self.engine.ready(), ['readyok'])
+
+        # 4) 非通常ファイル（/dev/null やディレクトリ）や極端スコア定跡でも安全に処理される。
+        if os.name != 'nt':
+            self.engine.send('setoption name EvalFile value /dev/null')
+            self.assertIn('not a regular file', self.engine.until('info string EvalFile load failed: ')[-1])
+            self.engine.send('setoption name EvalWeights value /dev/null')
+            self.assertIn('not a regular file', self.engine.until('info string EvalWeights load failed: ')[-1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'shidare_book.db').write_text(
+                '#YANEURAOU-DB2016 1.00\n'
+                'sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n'
+                '7g7f 3c3d -2147483648 1 1\n'
+                '2g2f 3c3d -2147483647 1 1\n', encoding='utf-8')
+            self.engine.send(f'setoption name BookDir value {directory}\n'
+                             'setoption name USI_OwnBook value true\nisready')
+            self.assertTrue(any('book loaded ' in s for s in self.engine.until('readyok')))
+            self.engine.send('position startpos\ngo depth 1')
+            self.assertIn(self.engine.until('bestmove ')[-1], ('bestmove 7g7f', 'bestmove 2g2f'))
 
 
 if __name__ == '__main__':

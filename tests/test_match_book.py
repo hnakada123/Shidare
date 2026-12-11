@@ -235,6 +235,29 @@ class BookChangeAnalysisTests(unittest.TestCase):
                     changes.run(args)
             self.assertFalse((root / 'out.json').exists())
 
+    def test_sqlite_readonly_uri_and_holdout_exclusion_bounds(self):
+        from shidare_tools.book_gen.store import BookStore
+        from shidare_tools.files import connect_database, sqlite_readonly_uri
+        from shidare_tools.match_validate import verify_holdout_suite
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # '?', '#', '%' を含むパスでも read-only SQLite URI で開けること。
+            special = root / 'book?v=1#frag%20.sqlite'
+            BookStore.create_database(special, {'schema_version': 1}, 'start', ['b'])
+            with BookStore(special, read_only=True) as store:
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM nodes').fetchone()[0], 1)
+            with connect_database(sqlite_readonly_uri(special), uri=True) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM metadata').fetchone()[0], 1)
+
+            # exclusions のパストラバーサルを拒否すること。
+            repo = root / 'repo'
+            repo.mkdir()
+            outside = root / 'secret.json'
+            outside.write_text('{"openings": []}\n', encoding='utf-8')
+            suite = {'exclusions': {'../secret.json': '0' * 64}, 'openings': []}
+            with self.assertRaisesRegex(ValueError, 'escapes repository root'):
+                verify_holdout_suite(suite, special, repo)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

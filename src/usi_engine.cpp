@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -24,6 +25,31 @@
 namespace shogi {
 
 using namespace usi;
+
+namespace {
+
+constexpr std::size_t kMaxUsiLineBytes = 1024ULL * 1024ULL;
+
+bool read_bounded_line(std::istream& in, std::string& out, std::size_t max_bytes, bool& truncated) {
+    out.clear();
+    truncated = false;
+    bool got_any = false;
+    int ch = 0;
+    while ((ch = in.get()) != std::char_traits<char>::eof()) {
+        got_any = true;
+        if (ch == '\n') {
+            return true;
+        }
+        if (out.size() < max_bytes) {
+            out.push_back(static_cast<char>(ch));
+        } else {
+            truncated = true;
+        }
+    }
+    return got_any;
+}
+
+}  // namespace
 
 UsiEngine::UsiEngine() : memory_(search_.hash_size_mb()) {
     build_options();
@@ -35,11 +61,20 @@ UsiEngine::~UsiEngine() {
 
 void UsiEngine::loop() {
     std::string line;
-    while (std::getline(std::cin, line)) {
+    bool truncated = false;
+    while (read_bounded_line(std::cin, line, kMaxUsiLineBytes, truncated)) {
+        if (truncated) {
+            ProtocolOutput{} << "info string input line too long" << std::endl;
+            continue;
+        }
         const auto first = line.find_first_not_of(" \t\r");
         if (first == std::string::npos) continue;
         line = line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
-        if (handle_line(line)) break;
+        try {
+            if (handle_line(line)) break;
+        } catch (const std::exception& error) {
+            ProtocolOutput{} << "info string error " << error.what() << std::endl;
+        }
     }
 }
 
@@ -102,13 +137,13 @@ bool UsiEngine::handle_line(const std::string& line) {
 
     if (cmd == "bench") {
         controller_.stop(false);
-        BenchRunner::run(tokens, position_, config_, search_, memory_);
+        BenchRunner::run(tokens, position_, position_valid_, config_, search_, memory_);
         return false;
     }
 
     if (cmd == "perft") {
         controller_.stop(false);
-        PerftRunner::run(tokens, position_, config_.search.threads);
+        PerftRunner::run(tokens, position_, position_valid_, config_.search.threads);
         return false;
     }
 
@@ -496,6 +531,11 @@ void UsiEngine::start_mate(const std::vector<std::string>& tokens) {
     const int threads = std::clamp(config_.search.threads, 1, kMaxThreads);
     const int dfpn_threads = tsume_dfpn_thread_count(threads);
     TsumeParallelDfpnSearch* dfpn_pool = memory_.acquire_dfpn_pool(dfpn_threads, search_);
+    if (!dfpn_pool) {
+        ProtocolOutput{} << "info string mate pool allocation failed" << std::endl;
+        ProtocolOutput{} << "checkmate timeout" << std::endl;
+        return;
+    }
 
     const TsumePostSearchLevel post_level = config_.tsume.post_search_level;
     const bool root_and_opt = config_.tsume.root_is_and_if_checked;

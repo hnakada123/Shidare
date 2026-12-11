@@ -111,6 +111,10 @@ const std::vector<OptionSpec>& option_table() {
          set_string(&DatagenConfig::usi_teacher_path)},
         {"--usi-option", "NAME=VALUE", "Extra USI option for --usi-teacher (repeatable)",
          [](DatagenConfig& cfg, const std::string& text) {
+             if (text.find_first_of("\r\n\0", 0, 3) != std::string::npos) {
+                 std::cerr << "Invalid --usi-option (control characters not allowed)\n";
+                 return false;
+             }
              const auto eq = text.find('=');
              if (eq == std::string::npos || eq == 0) {
                  std::cerr << "Invalid --usi-option (expected NAME=VALUE): " << text << "\n";

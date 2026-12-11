@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-from ..files import connect_database, output_lock
+from ..files import atomic_temp_path, connect_database, output_lock, sqlite_readonly_uri
 from ..usi import START_KEY, key, position_command
 from .minimax import compute_minimax
 
@@ -108,28 +108,24 @@ class BookStore:
     @classmethod
     def create_database(cls, target_path: Path, metadata: dict, root_sfen: str, sides: list[str]):
         """新規 work DB を一時ファイルへ原子的に構築して配置する。"""
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target_path.with_suffix('.init.sqlite')
-        if temporary.exists():
-            temporary.unlink()
-        with connect_database(temporary) as db:
-            db.executescript(_SCHEMA_SQL)
-            db.executemany('INSERT INTO metadata VALUES (?,?)',
-                           [(k, json.dumps(v, ensure_ascii=False)) for k, v in metadata.items()])
-            db.execute(
-                '''INSERT INTO nodes (key, sfen, history, ply, side, in_black, in_white, pinned, outcome)
-                   VALUES (?,?,?,?,?,?,?,?,?)''',
-                (START_KEY, root_sfen, '[]', 0, 'b',
-                 int('b' in sides), int('w' in sides), 0, 'none')
-            )
-        temporary.replace(target_path)
+        with atomic_temp_path(target_path) as temporary:
+            with connect_database(temporary) as db:
+                db.executescript(_SCHEMA_SQL)
+                db.executemany('INSERT INTO metadata VALUES (?,?)',
+                               [(k, json.dumps(v, ensure_ascii=False)) for k, v in metadata.items()])
+                db.execute(
+                    '''INSERT INTO nodes (key, sfen, history, ply, side, in_black, in_white, pinned, outcome)
+                       VALUES (?,?,?,?,?,?,?,?,?)''',
+                    (START_KEY, root_sfen, '[]', 0, 'b',
+                     int('b' in sides), int('w' in sides), 0, 'none')
+                )
 
     def __enter__(self):
         if not self.path.is_file():
             raise FileNotFoundError(f'Work DB not found: {self.path}')
         try:
             if self.read_only:
-                uri = f'file:{self.path.resolve()}?mode=ro'
+                uri = sqlite_readonly_uri(self.path)
                 self.db = self._stack.enter_context(connect_database(uri, uri=True))
             else:
                 lock_path = self.path.with_name(self.path.name + '.lock')

@@ -74,6 +74,19 @@ TEST_CASE(evaluation_weights) {
     std::filesystem::remove(path);
     CHECK(!loaded.load_weights(path.string(), error));
     CHECK_EQ(loaded.id(), loaded_id);
+
+    // ディレクトリおよび上限超過（>64 KiB）の重みファイルは拒否する。
+    const test_fixtures::TempPath dir_holder("-dir");
+    std::error_code ec;
+    std::filesystem::create_directories(dir_holder.path(), ec);
+    CHECK(!ec);
+    CHECK(!loaded.load_weights(dir_holder.path(), error));
+    CHECK(error.find("not a regular file") != std::string::npos);
+
+    write(std::string(70000, 'A'));
+    CHECK(!loaded.load_weights(path, error));
+    CHECK(error.find("too large") != std::string::npos);
+
     loaded.reset_weights();
     CHECK(loaded.default_weights());
     CHECK(loaded.id() != loaded_id);

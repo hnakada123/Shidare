@@ -69,27 +69,30 @@ DfpnConfig make_config_from_options(const TsumeDfpnSearch::SearchOptions& opts,
 
 TsumeDfpnSearch::TableLimits TsumeDfpnSearch::TableLimits::for_memory_mb(std::size_t memory_mb) {
     const std::size_t clamped_mb = std::clamp<std::size_t>(memory_mb, 1, 65536);
-    const std::size_t budget = clamped_mb * 1024ULL * 1024ULL;
+    const std::uint64_t max_budget = static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    const std::uint64_t budget =
+        std::min<std::uint64_t>(static_cast<std::uint64_t>(clamped_mb) * 1024ULL * 1024ULL, max_budget);
+    const auto share_slots = [budget](std::uint64_t pct, std::size_t unit_bytes) -> std::size_t {
+        const std::uint64_t bytes = (budget / 100ULL) * pct + ((budget % 100ULL) * pct) / 100ULL;
+        const std::uint64_t count = bytes / static_cast<std::uint64_t>(unit_bytes);
+        const std::size_t capped = static_cast<std::size_t>(
+            std::min<std::uint64_t>(count, static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())));
+        return floor_pow2_slots(capped, tsume_proof::kMinSlots);
+    };
 
     using PT = tsume_proof::ProofTable;
     TableLimits limits;
     // 配分合計 100%: 見積もり 35%、不詰結論 28%、詰み結論 26%、経路依存不詰 10%、仮定詰み 1%
     // すべての単価を ProofTable の sizeof(...) 定数から直接導出する。
-    limits.max_estimate_buckets =
-        floor_pow2_slots((budget * 35 / 100) / PT::kEstimateBucketBytes, tsume_proof::kMinSlots);
-    limits.max_refutation_slots = floor_pow2_slots(
-        (budget * 28 / 100) / (PT::kRefutationHeadSlotBytes + PT::kRefutationEntryBytes),
-        tsume_proof::kMinSlots);
+    limits.max_estimate_buckets = share_slots(35, PT::kEstimateBucketBytes);
+    limits.max_refutation_slots = share_slots(28, PT::kRefutationHeadSlotBytes + PT::kRefutationEntryBytes);
     limits.max_refutations = limits.max_refutation_slots;
-    limits.max_proof_slots = floor_pow2_slots(
-        (budget * 26 / 100) / (PT::kProofHeadSlotBytes + PT::kProofEntryBytes),
-        tsume_proof::kMinSlots);
+    limits.max_proof_slots = share_slots(26, PT::kProofHeadSlotBytes + PT::kProofEntryBytes);
     limits.max_proofs = limits.max_proof_slots;
-    limits.max_path_disproof_slots =
-        floor_pow2_slots((budget * 10 / 100) / PT::kPathDisproofSlotBytes, tsume_proof::kMinSlots);
+    limits.max_path_disproof_slots = share_slots(10, PT::kPathDisproofSlotBytes);
     limits.verdict_slots = std::min(
         tsume_proof::kMaxVerdictSlotsCap,
-        floor_pow2_slots((budget * 1 / 100) / PT::kVerdictSlotBytes, tsume_proof::kMinSlots));
+        share_slots(1, PT::kVerdictSlotBytes));
 
     limits.initial_slots = std::min({tsume_proof::kInitialSlots, limits.max_proof_slots,
                                      limits.max_refutation_slots, limits.verdict_slots});

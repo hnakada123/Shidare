@@ -414,4 +414,41 @@ TEST_CASE(nnue_stack_invalidates_root_on_model_switch) {
     CHECK_EQ(eval_after_switch, expected_b);
 }
 
+TEST_CASE(nnue_load_rejects_non_regular_and_forged_header_size) {
+    namespace fs = std::filesystem;
+    std::string error;
+
+    // ディレクトリ（非通常ファイル）はオープン前に拒否する。
+    const TempPath dir_holder("-dir");
+    std::error_code ec;
+    fs::create_directories(dir_holder.path(), ec);
+    CHECK(!ec);
+    CHECK(NnueModel::load(dir_holder.path(), error) == nullptr);
+    CHECK(error.find("not a regular file") != std::string::npos);
+
+    // 36 バイトだけの偽装ヘッダ（巨大 L1=1024 を主張）をメモリ確保前にサイズ不一致で拒否する。
+    const TempPath forged(".nnue");
+    {
+        std::ofstream out(forged.path(), std::ios::binary);
+        const char magic[8] = {'S', 'H', 'I', 'D', 'N', 'N', '0', '1'};
+        out.write(magic, 8);
+        auto write_u32 = [&](std::uint32_t v) {
+            const char b[4] = {
+                static_cast<char>(v & 0xFFU), static_cast<char>((v >> 8) & 0xFFU),
+                static_cast<char>((v >> 16) & 0xFFU), static_cast<char>((v >> 24) & 0xFFU),
+            };
+            out.write(b, 4);
+        };
+        write_u32(3U);                                                      // version
+        write_u32(static_cast<std::uint32_t>(kNnueV3FeatureCount));         // feature_count
+        write_u32(1024U);                                                   // l1_half (max)
+        write_u32(32U | (32U << 8) | (8U << 16));                           // dims
+        write_u32(127U | (64U << 8) | (16U << 16) | (128U << 24));          // scales
+        write_u32(216526980U);                                              // expected payload size for L1=1024
+        write_u32(0U);                                                      // crc
+    }
+    CHECK(NnueModel::load(forged.path(), error) == nullptr);
+    CHECK(!error.empty());
+}
+
 }  // namespace

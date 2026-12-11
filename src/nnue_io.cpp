@@ -8,7 +8,10 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <new>
+#include <system_error>
 #include <utility>
 
 namespace shogi {
@@ -314,6 +317,27 @@ std::shared_ptr<const NnueModel> NnueModel::create_v3(NnueV3Parameters parameter
 
 std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& path, std::string& error) {
     error.clear();
+    constexpr std::uint64_t kMaxNnueFileBytes = 256ULL * 1024ULL * 1024ULL;
+    std::error_code ec;
+    const auto status = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(status)) {
+        error = "Cannot read NNUE header: " + path_to_text(path);
+        return {};
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        error = "NNUE path is not a regular file: " + path_to_text(path);
+        return {};
+    }
+    const auto file_bytes = std::filesystem::file_size(path, ec);
+    if (ec) {
+        error = "Cannot read NNUE header: " + path_to_text(path);
+        return {};
+    }
+    if (file_bytes > kMaxNnueFileBytes) {
+        error = "NNUE file size outside supported range: " + path_to_text(path);
+        return {};
+    }
+
     std::ifstream file(path, std::ios::binary);
     std::array<std::uint8_t, 36> header{};
     if (!file.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()))) {
@@ -355,48 +379,60 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         error = "Unsupported NNUE format, dimensions or quantization";
         return {};
     }
-
-    NnueV3Parameters p;
-    p.l1_half = static_cast<int>(l1_half);
-    p.l2 = use_l2;
-    p.activation = act;
-    const std::size_t l1 = static_cast<std::size_t>(p.l1_half);
-    const std::size_t l2_sz = static_cast<std::size_t>(p.l2);
-    const std::size_t fc1_in =
-        static_cast<std::size_t>(nnue_detail::v3_fc1_input_dim(p.l1_half, p.activation));
-    p.ft_bias.resize(l1);
-    p.ft_weights.resize(static_cast<std::size_t>(kNnueV3FeatureCount) * l1);
-    p.psqt_weights.resize(static_cast<std::size_t>(kNnueV3FeatureCount) * kNnueV3Buckets);
-
-    CheckedBinaryReader reader(file, expected_size);
-    bool ok = reader.read_i16_array(p.ft_bias.data(), p.ft_bias.size()) &&
-              reader.read_i16_array(p.ft_weights.data(), p.ft_weights.size()) &&
-              reader.read_i32_array(p.psqt_weights.data(), p.psqt_weights.size());
-    for (int b = 0; ok && b < kNnueV3Buckets; ++b) {
-        auto& bk = p.buckets[b];
-        bk.fc1_bias.resize(l2_sz);
-        bk.fc1_weights.resize(l2_sz * fc1_in);
-        bk.fc2_weights.resize(static_cast<std::size_t>(kNnueV3L3) * l2_sz);
-        ok = reader.read_i32_array(bk.fc1_bias.data(), bk.fc1_bias.size()) &&
-             reader.read_i8_array(bk.fc1_weights.data(), bk.fc1_weights.size()) &&
-             reader.read_i32_array(bk.fc2_bias.data(), bk.fc2_bias.size()) &&
-             reader.read_i8_array(bk.fc2_weights.data(), bk.fc2_weights.size()) &&
-             reader.read_i32(bk.fc3_bias) &&
-             reader.read_i16_array(bk.fc3_weights.data(), bk.fc3_weights.size());
-    }
-    std::int32_t tempo = 0;
-    ok = ok && reader.read_i32(tempo);
-    p.tempo = tempo;
-    if (!ok || !reader.at_exact_end()) {
+    if (file_bytes != 36ULL + static_cast<std::uint64_t>(expected_size)) {
         error = "NNUE payload size mismatch";
         return {};
     }
-    const std::uint32_t actual_crc = reader.crc32();
-    if (actual_crc != expected_crc) {
-        error = "NNUE checksum mismatch";
+
+    try {
+        NnueV3Parameters p;
+        p.l1_half = static_cast<int>(l1_half);
+        p.l2 = use_l2;
+        p.activation = act;
+        const std::size_t l1 = static_cast<std::size_t>(p.l1_half);
+        const std::size_t l2_sz = static_cast<std::size_t>(p.l2);
+        const std::size_t fc1_in =
+            static_cast<std::size_t>(nnue_detail::v3_fc1_input_dim(p.l1_half, p.activation));
+        p.ft_bias.resize(l1);
+        p.ft_weights.resize(static_cast<std::size_t>(kNnueV3FeatureCount) * l1);
+        p.psqt_weights.resize(static_cast<std::size_t>(kNnueV3FeatureCount) * kNnueV3Buckets);
+
+        CheckedBinaryReader reader(file, expected_size);
+        bool ok = reader.read_i16_array(p.ft_bias.data(), p.ft_bias.size()) &&
+                  reader.read_i16_array(p.ft_weights.data(), p.ft_weights.size()) &&
+                  reader.read_i32_array(p.psqt_weights.data(), p.psqt_weights.size());
+        for (int b = 0; ok && b < kNnueV3Buckets; ++b) {
+            auto& bk = p.buckets[b];
+            bk.fc1_bias.resize(l2_sz);
+            bk.fc1_weights.resize(l2_sz * fc1_in);
+            bk.fc2_weights.resize(static_cast<std::size_t>(kNnueV3L3) * l2_sz);
+            ok = reader.read_i32_array(bk.fc1_bias.data(), bk.fc1_bias.size()) &&
+                 reader.read_i8_array(bk.fc1_weights.data(), bk.fc1_weights.size()) &&
+                 reader.read_i32_array(bk.fc2_bias.data(), bk.fc2_bias.size()) &&
+                 reader.read_i8_array(bk.fc2_weights.data(), bk.fc2_weights.size()) &&
+                 reader.read_i32(bk.fc3_bias) &&
+                 reader.read_i16_array(bk.fc3_weights.data(), bk.fc3_weights.size());
+        }
+        std::int32_t tempo = 0;
+        ok = ok && reader.read_i32(tempo);
+        p.tempo = tempo;
+        if (!ok || !reader.at_exact_end()) {
+            error = "NNUE payload size mismatch";
+            return {};
+        }
+        const std::uint32_t actual_crc = reader.crc32();
+        if (actual_crc != expected_crc) {
+            error = "NNUE checksum mismatch";
+            return {};
+        }
+        return create_v3_with_crc(std::move(p), actual_crc, true, error);
+    } catch (const std::bad_alloc&) {
+        error = "Out of memory loading NNUE: " + path_to_text(path);
+        return {};
+    } catch (const std::exception& ex) {
+        error = std::string("Failed to load NNUE: ") + ex.what();
         return {};
     }
-    return create_v3_with_crc(std::move(p), actual_crc, true, error);
 }
 
 bool NnueModel::save(const std::filesystem::path& path, std::string& error) const {

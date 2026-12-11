@@ -176,8 +176,15 @@ class PackageTests(unittest.TestCase):
             for header, expected in cases:
                 path.write_bytes(header)
                 self.assertEqual(package.engine_target(path), expected, header[:8])
-            for header, message in ((elf(9, 0x3E), 'Unsupported ELF'), (elf(0, 0x03), 'Unsupported CPU'),
-                                    (b'MZ' + bytes(0x3E), 'no PE header'), (b'#!/bin/sh\n', 'Unknown executable')):
+            for header, message in (
+                    (elf(9, 0x3E), 'Unsupported ELF'),
+                    (elf(0, 0x03), 'Unsupported CPU'),
+                    (b'MZ' + bytes(0x3E), 'no PE header'),
+                    (b'MZ' + bytes(0x3A) + struct.pack('<I', 0xFFFFFFFC), 'no PE header'),
+                    (b'\xcf\xfa\xed\xfe\x00', 'Truncated Mach-O'),
+                    (struct.pack('>II', 0xCAFEBABE, 0xFFFFFFFF), 'Unsupported CPU in universal Mach-O'),
+                    (struct.pack('>II', 0xCAFEBABE, 2), 'Unsupported CPU in universal Mach-O'),
+                    (b'#!/bin/sh\n', 'Unknown executable')):
                 path.write_bytes(header)
                 with self.assertRaisesRegex(ValueError, message): package.engine_target(path)
         self.assertIn(package.engine_target(ENGINE)[0], package.SYSTEM_NAMES)
@@ -267,10 +274,16 @@ class PackageTests(unittest.TestCase):
             self.assertIn('option name EvalFile type string default eval/shidare.nnue', res1.stdout)
             self.assertIn('info string evaluation NNUE', res1.stdout)
             # 2) Explicit relative setoption (as sent by GUIs echoing defaults) and explicit reset to <empty>
+            #    Even if the unrelated CWD contains an attacker-controlled ./eval/shidare.nnue, the bundled
+            #    NNUE next to the executable must take precedence over CWD.
+            decoy_eval = outside / 'eval' / 'shidare.nnue'
+            decoy_eval.parent.mkdir(parents=True)
+            decoy_eval.write_bytes(b'corrupted decoy nnue')
             res2 = subprocess.run([str(engine)],
                                   input='usi\nsetoption name EvalFile value eval/shidare.nnue\nisready\n'
                                         'setoption name EvalFile value <empty>\nisready\nquit\n',
                                   **TEXT, capture_output=True, check=True, cwd=outside)
+            self.assertNotIn('EvalFile load failed', res2.stdout)
             self.assertIn('info string evaluation NNUE', res2.stdout)
             self.assertIn('info string evaluation handcrafted', res2.stdout)
             # 3) 手順に反して探索中に最初の isready が届いても、探索を止めて bestmove を返してから

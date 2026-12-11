@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -67,14 +68,14 @@ struct PerftStats {
     }
 };
 
-PerftStats perft_stats(Position& position, int depth) {
+PerftStats perft_stats(Position& position, int depth, std::vector<MoveList>& move_lists, int ply) {
     PerftStats stats;
     if (depth <= 0) {
         stats.nodes = 1;
         return stats;
     }
 
-    MoveList moves;
+    MoveList& moves = move_lists[static_cast<std::size_t>(ply)];
     movegen::generate_moves<GenType::All>(position, moves);
     if (depth == 1) {
         Position::CheckInfo check_info;
@@ -97,7 +98,7 @@ PerftStats perft_stats(Position& position, int depth) {
     for (const CompactMove move : moves) {
         StateInfo st;
         position.do_move(move, st);
-        stats += perft_stats(position, depth - 1);
+        stats += perft_stats(position, depth - 1, move_lists, ply + 1);
         position.undo_move(move);
     }
     return stats;
@@ -118,7 +119,8 @@ PerftStats perft_stats_for_root_move(const Position& position, CompactMove move,
         }
         return stats;
     }
-    return perft_stats(child, depth - 1);
+    std::vector<MoveList> move_lists(static_cast<std::size_t>(depth - 1));
+    return perft_stats(child, depth - 1, move_lists, 0);
 }
 
 const std::array<BenchCase, 6>& bench_suite() {
@@ -142,6 +144,7 @@ const std::array<BenchCase, 6>& bench_suite() {
 
 void BenchRunner::run(const std::vector<std::string>& tokens,
                       const Position& current_position,
+                      bool position_valid,
                       const EngineConfig& config,
                       Search& search,
                       MemoryBudgetCoordinator& memory) {
@@ -160,14 +163,14 @@ void BenchRunner::run(const std::vector<std::string>& tokens,
     std::uint64_t node_limit = 0;
     for (std::size_t i = 1; i < tokens.size(); ++i) {
         if (tokens[i] == "depth" && i + 1 < tokens.size()) {
-            depth = std::max(1, parse_int(tokens[++i], depth));
+            depth = std::clamp(parse_int(tokens[++i], depth), 1, kMaxDepth);
             depth_explicit = true;
         } else if (tokens[i] == "nodes" && i + 1 < tokens.size()) {
             node_limit = std::max<std::uint64_t>(1, parse_uint64(tokens[++i], 0));
         } else if (tokens[i] == "current") {
             current_only = true;
         } else if (i == 1) {
-            depth = std::max(1, parse_int(tokens[i], depth));
+            depth = std::clamp(parse_int(tokens[i], depth), 1, kMaxDepth);
             depth_explicit = true;
         }
     }
@@ -182,6 +185,10 @@ void BenchRunner::run(const std::vector<std::string>& tokens,
 
     std::vector<BenchWorkItem> items;
     if (current_only) {
+        if (!position_valid) {
+            ProtocolOutput{} << "info string bench invalid_position" << std::endl;
+            return;
+        }
         items.push_back(BenchWorkItem{"current", current_position});
     } else {
         for (const BenchCase& entry : bench_suite()) {
@@ -300,16 +307,22 @@ void BenchRunner::run_tsume(const std::vector<std::string>& tokens, int threads)
 
 void PerftRunner::run(const std::vector<std::string>& tokens,
                       const Position& position,
+                      bool position_valid,
                       int threads) {
+    if (!position_valid) {
+        ProtocolOutput{} << "info string perft invalid_position" << std::endl;
+        return;
+    }
+
     int depth = 1;
     bool divide = false;
     for (std::size_t i = 1; i < tokens.size(); ++i) {
         if (tokens[i] == "depth" && i + 1 < tokens.size()) {
-            depth = std::max(0, parse_int(tokens[++i], depth));
+            depth = std::clamp(parse_int(tokens[++i], depth), 0, kMaxDepth);
         } else if (tokens[i] == "divide") {
             divide = true;
         } else if (i == 1) {
-            depth = std::max(0, parse_int(tokens[i], depth));
+            depth = std::clamp(parse_int(tokens[i], depth), 0, kMaxDepth);
         }
     }
 
@@ -323,13 +336,20 @@ void PerftRunner::run(const std::vector<std::string>& tokens,
         movegen::generate_moves<GenType::All>(snapshot, moves);
         std::vector<PerftStats> results(moves.size());
         const int count = depth >= 3 ? std::min(requested_threads, static_cast<int>(moves.size())) : 1;
+        bool parallel_ran = false;
         if (count > 1) {
             // 常駐スレッドをエンジンに保持せず、必要時だけ生成して終了時に確実に回収する。
-            ParallelTeam team(count);
-            team.run(moves.size(), [&](std::size_t index, std::size_t) {
-                results[index] = perft_stats_for_root_move(snapshot, moves[index], depth);
-            });
-        } else {
+            try {
+                ParallelTeam team(count);
+                team.run(moves.size(), [&](std::size_t index, std::size_t) {
+                    results[index] = perft_stats_for_root_move(snapshot, moves[index], depth);
+                });
+                parallel_ran = true;
+            } catch (const std::exception&) {
+                parallel_ran = false;
+            }
+        }
+        if (!parallel_ran) {
             for (std::size_t i = 0; i < moves.size(); ++i) {
                 results[i] = perft_stats_for_root_move(snapshot, moves[i], depth);
             }
@@ -344,7 +364,8 @@ void PerftRunner::run(const std::vector<std::string>& tokens,
                              << " mates " << child_stats.mates << std::endl;
         }
     } else {
-        total = perft_stats(snapshot, depth);
+        std::vector<MoveList> move_lists(static_cast<std::size_t>(depth));
+        total = perft_stats(snapshot, depth, move_lists, 0);
     }
 
     const auto end = std::chrono::steady_clock::now();
