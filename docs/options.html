@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>エンジンオプション解説 — Shidare</title>
-<meta name="description" content="ShogiGUI・将棋所・ShogiHome などの USI 対応将棋 GUI で設定できる Shidare の全エンジンオプション（全 42 項目）の型・既定値・設定の目安を詳しく解説します。">
+<meta name="description" content="ShogiGUI・将棋所・ShogiHome などの USI 対応将棋 GUI で設定できる Shidare の全エンジンオプション（全 32 項目）の型・既定値・設定の目安を詳しく解説します。">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/shidare-icon-small.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
@@ -34,7 +34,7 @@
     <p class="breadcrumb"><a href="index.html">Shidare</a> / エンジンオプション解説</p>
     <h1 class="page-title">エンジンオプション解説</h1>
     <p class="page-lead">
-      ShogiGUI・将棋所・ShogiHome などの USI 対応将棋ソフト（GUI）のエンジン設定画面から変更できる、Shidare の全 42 個の公開オプションを解説します。自分の PC で<a href="#tuning">棋力を引き上げるための設定手順</a>と、<a href="#safety">PC の破損・故障を防ぐための安全上の注意</a>もあわせて確認してください。
+      ShogiGUI・将棋所・ShogiHome などの USI 対応将棋ソフト（GUI）のエンジン設定画面から変更できる、Shidare の全 32 個の公開オプションを解説します。自分の PC で<a href="#tuning">棋力を引き上げるための設定手順</a>と、<a href="#safety">PC の破損・故障を防ぐための安全上の注意</a>もあわせて確認してください。
     </p>
     <ul class="toc-list" aria-label="ページ内目次">
       <li><a href="#tuning">棋力を高める設定</a></li>
@@ -87,7 +87,7 @@
       <li>
         <h3>棋力を下げる設定が入っていないか確認する</h3>
         <p>対局で最大棋力を出すには、<code>MultiPV=1</code>、<code>USI_LimitStrength=false</code>、<code>USI_AnalyseMode=false</code>、<code>USI_ShowRefutations=false</code> にしてください。</p>
-        <p>また、標準枝刈り（<code>UseReverseFutility</code>・<code>UseNullMove</code>・<code>UseQsearchPruning</code>）は必ず <code>true</code>（既定）のままにします。実験用 <code>Use*</code> オプションをむやみに有効化しても、通常モデルでは棋力が下がることがあります。</p>
+        <p>また、標準枝刈り（<code>UseReverseFutility</code>・<code>UseNullMove</code>・<code>UseQsearchPruning</code>）は必ず <code>true</code>（既定）のままにします。</p>
       </li>
     </ol>
 
@@ -138,7 +138,7 @@
       <ul>
         <li><strong>CPU の過熱とハードウェア破損のリスク（<code>Threads</code>・<code>USI_Ponder</code>）</strong>：物理コア数や冷却能力を超える <code>Threads</code> を設定したり、<code>USI_Ponder=true</code> で休みなく高負荷探索を続けたりすると、CPU が長時間高温になり続けます。とくに冷却余力の小さい<strong>ノート PC・薄型 PC・通気口が塞がった環境・ホコリが溜まった PC</strong>では、サーマルスロットリング（自動的な速度低下）だけでなく、<strong>突然の強制シャットダウン、内蔵バッテリーの膨張・劣化、冷却ファンや基板などパーツの寿命低下・故障・破損につながるおそれ</strong>があります。</li>
         <li><strong>メモリ不足によるフリーズ・データ消失・SSD の消耗（<code>Hash</code> / <code>USI_Hash</code>）</strong>：PC の空きメモリを超える大きな <code>Hash</code>（例：搭載メモリ 8 GB の PC に 8192 MB や 16384 MB など）を設定すると、OS がディスクへ大量のスワップを発生させて PC 全体が極端に重くなったりフリーズしたりします。メモリ不足（OOM）で将棋 GUI や他の作業中アプリが強制終了して未保存データが失われる危険があるほか、<strong>大量のスワップ書き込みが長時間続くと SSD の寿命を不必要に消耗させる原因</strong>にもなります。</li>
-        <li><strong><code>Hash</code> 以外のメモリ消費にも余裕を残す</strong>：実際には <code>Hash</code> に加えて、OS・GUI・NNUE モデル・各探索スレッドの作業領域・詰み探索（<code>go mate</code> の df-pn は 1 スレッドあたり最大約 110 MB）もメモリを消費します。<strong>搭載メモリの半分以下、かつ常に数 GB の空きが残る値</strong>に抑えてください。</li>
+        <li><strong><code>Hash</code> 以外のメモリ消費にも余裕を残す</strong>：実際には <code>Hash</code> に加えて、OS・GUI・NNUE モデル・各探索スレッドの作業領域もメモリを消費します（詰み探索 <code>go mate</code> の df-pn は <code>Hash</code> の上限内に収まるよう自動按分され、探索中は通常探索用置換表を一時退避します）。<strong>搭載メモリの半分以下、かつ常に数 GB の空きが残る値</strong>に抑えてください。</li>
         <li><strong>スペック超過は棋力面でも逆効果</strong>：論理スレッド数を超える <code>Threads</code> や過熱によるクロック低下、メモリ不足によるスワップが発生すると、1 秒あたりの探索局面数（NPS）が急落して、控えめな設定よりもかえって弱くなります。</li>
       </ul>
     </div>
@@ -249,7 +249,7 @@
           <tr id="opt-EvalFile">
             <td><code class="opt-name">EvalFile</code></td>
             <td><div class="opt-meta"><span class="opt-type">string</span><span>既定: <code>eval/shidare.nnue</code> または <code>&lt;empty&gt;</code></span></div></td>
-            <td>読み込む NNUE 評価関数モデル（Shidare 独自の <code>SHIDNN01</code> 形式、v1〜v6 対応）のファイルパスを指定します。実行ファイルと同じ場所に <code>eval/shidare.nnue</code> がある配布 ZIP では既定値が <code>eval/shidare.nnue</code> になり、指定しなくても自動で読み込みます。ファイルが存在しない環境（ソース直下ビルドなど）では既定値が <code>&lt;empty&gt;</code> となり、既定の手作り評価関数（HCE）で動作します。<span class="opt-note">別のモデルを指定するときは、GUI の作業ディレクトリに左右されない絶対パスを推奨します（相対パスは作業ディレクトリ、次いで実行ファイルのあるフォルダー基準で探します）。<code>&lt;empty&gt;</code> または空欄にすると HCE に戻ります。他エンジン向けの NNUE ファイルは読み込めません。変更に成功すると置換表と探索履歴がリセットされます。</span></td>
+            <td>読み込む NNUE 評価関数モデル（Shidare 独自の <code>SHIDNN01</code> 形式、v3/v4 対応）のファイルパスを指定します。実行ファイルと同じ場所に <code>eval/shidare.nnue</code> がある配布 ZIP では既定値が <code>eval/shidare.nnue</code> になり、指定しなくても自動で読み込みます。ファイルが存在しない環境（ソース直下ビルドなど）では既定値が <code>&lt;empty&gt;</code> となり、既定の手作り評価関数（HCE）で動作します。<span class="opt-note">別のモデルを指定するときは、GUI の作業ディレクトリに左右されない絶対パスを推奨します（相対パスは作業ディレクトリ、次いで実行ファイルのあるフォルダー基準で探します）。<code>&lt;empty&gt;</code> または空欄にすると HCE に戻ります。他エンジン向けの NNUE ファイルは読み込めません。変更に成功すると置換表と探索履歴がリセットされます。</span></td>
           </tr>
           <tr id="opt-EvalWeights">
             <td><code class="opt-name">EvalWeights</code></td>
@@ -284,8 +284,8 @@
           </tr>
           <tr id="opt-BookFile">
             <td><code class="opt-name">BookFile</code></td>
-            <td><div class="opt-meta"><span class="opt-type">combo</span><span>既定: <code>shidare_book.db</code></span><span class="opt-range">選択肢: <code>no_book</code>, <code>shidare_book.db</code></span></div></td>
-            <td><code>BookDir</code> 内から読み込む定跡ファイル名です。<code>shidare_book.db</code> は Shidare 自身が生成した同梱定跡、<code>no_book</code> を選ぶと定跡を使用しません。<span class="opt-note">UI 上の選択肢は 2 つですが、USI の <code>setoption</code> では DB2016 形式の任意のファイル名も受け付けます。</span></td>
+            <td><div class="opt-meta"><span class="opt-type">string</span><span>既定: <code>shidare_book.db</code></span></div></td>
+            <td><code>BookDir</code> 内から読み込む定跡ファイル名です。<code>shidare_book.db</code> は Shidare 自身が生成した同梱定跡で、DB2016 形式の任意のファイル名を指定できます。<code>no_book</code> または空欄を指定すると定跡を使用しません。</td>
           </tr>
         </tbody>
       </table>
@@ -331,7 +331,7 @@
           <tr id="opt-USI_ShowRefutations">
             <td><code class="opt-name">USI_ShowRefutations</code></td>
             <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>ルートの各候補手に対する相手の有力な応手（反駁手順、<code>info refutation</code>）を出力します。<span class="opt-note">有効にすると、複数スレッド時の探索方式が Lazy SMP ではなくルート分割並列に切り替わり、ルート LMR や終盤詰み延長（<code>UseEndgameMateProbe</code>）も無効になるため、通常対局では <code>false</code> を推奨します。</span></td>
+            <td>ルートの各候補手に対する相手の有力な応手（反駁手順、<code>info refutation</code>）を出力します。<span class="opt-note">有効にすると、複数スレッド時の探索方式が Lazy SMP ではなくルート分割並列に切り替わり、ルート LMR も無効になるため、通常対局では <code>false</code> を推奨します。</span></td>
           </tr>
         </tbody>
       </table>
@@ -471,8 +471,8 @@
     <h2 id="experimental-title">探索・枝刈り（実験・検証向け）</h2>
     <p class="section-lead">探索アルゴリズムの検証やアブレーション比較のためのスイッチ群です。</p>
     <div class="callout">
-      <p><strong>通常の対局・検討では、このセクションの項目はすべて既定値のままでお使いください。</strong></p>
-      <p>既定 <code>true</code> の 3 項目は標準で有効な重要枝刈り（オフにすると大幅に弱くなります）、既定 <code>false</code> の 10 項目は特定条件や検証モデル向けのオプトイン実験機能です。多くの項目は変更すると置換表と探索履歴がリセットされます。</p>
+      <p><strong>通常の対局・検討では、このセクションの項目はすべて既定値（<code>true</code>）のままでお使いください。</strong></p>
+      <p>以下の 3 項目は標準で有効な重要枝刈り（オフにすると大幅に弱くなります）です。変更すると置換表と探索履歴がリセットされます。</p>
     </div>
 
     <h3>標準の枝刈りスイッチ（既定 <code>true</code>）</h3>
@@ -500,67 +500,6 @@
         </tbody>
       </table>
     </div>
-
-    <h3>オプトインの実験・拡張機能（既定 <code>false</code>）</h3>
-    <div class="table-wrap">
-      <table class="option-ref-table">
-        <thead>
-          <tr><th scope="col">オプション名</th><th scope="col">型・既定値</th><th scope="col">解説と動作条件</th></tr>
-        </thead>
-        <tbody>
-          <tr id="opt-UseMoveHints">
-            <td><code class="opt-name">UseMoveHints</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>置換表にヒットしなかった局面でも、別途保持する手ヒント表から最善手候補を補完して手の並べ替えに使います。<span class="opt-note">有効にすると手ヒント表のメモリを追加確保します（既定 <code>false</code> では通常置換表の容量を優先）。変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UseEndgameMateProbe">
-            <td><code class="opt-name">UseEndgameMateProbe</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>通常探索前の 5 手詰確認のあと、終盤の有利局面（最大深さ 7 以上・王手されていない・静的評価 0 以上・終盤位相バケット 5 以上・単一 PV）に限り、残り予算で 7 手詰および小型 df-pn による最大 15 手詰まで追加確認します。<span class="opt-note">終盤の詰み逃しを減らす実験機能です（棋力制限・<code>searchmoves</code>・<code>USI_ShowRefutations</code> 時は動作しません）。</span></td>
-          </tr>
-          <tr id="opt-UsePrecisionCorrection">
-            <td><code class="opt-name">UsePrecisionCorrection</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>静的評価の補正表（歩・非歩・玉・連続手）に誤差のばらつき（MAD）による独立 SNR 信頼度重み付けを導入し、Reverse Futility Pruning の余裕幅も残差の大きさに応じて微調整します。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UseReplicaTempering">
-            <td><code class="opt-name">UseReplicaTempering</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>複数スレッドの Lazy SMP 探索時（<code>Threads &gt;= 2</code>）、補助スレッドごとに異なる枝刈り強さ（温度帯）を割り当て、枝刈りを緩めたスレッドが見つけた有望な別手順（PV）を主スレッドへ共有します。<span class="opt-note">単一スレッド（<code>Threads=1</code>）では動作しません。変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UseEligibilityHistory">
-            <td><code class="opt-name">UseEligibilityHistory</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>探索中の大きな評価値改善や詰みを導いた 2 手前・4 手前の静かな布石手に対して、履歴スコア（長期履歴を含む）を遡及的に加点・減点します。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UseFreeEnergyRoot">
-            <td><code class="opt-name">UseFreeEnergyRoot</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>反復深化の完了後（深さ 5 以上・単一 PV・非確定スコア）、最善手と 30 cp 以内の接戦になっている有力な対抗手について、自由エネルギー（評価値＋エントロピー補正）で最終着手を選び直します。</td>
-          </tr>
-          <tr id="opt-UseRgPruning">
-            <td><code class="opt-name">UseRgPruning</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>くりこみ群（RG）ベータ関数ヘッドの出力に応じて、安定局面では枝刈りを締め、浅深乖離が大きい局面では枝刈りを緩めます。<span class="opt-note">動作条件: RG ヘッドを備えた実験用 NNUE モデル（<code>SHIDNN01</code> v5/v6）を読み込んでいるときのみ有効です。標準モデルでは無効になります。変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UsePercolationPruning">
-            <td><code class="opt-name">UsePercolationPruning</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>双玉周辺の囲いの断熱性・決壊臨界度（浸透圧）をビットボードで近似計算し、囲いが危険な局面では枝刈りを保護し、安全な駒組み局面では枝刈りを締めます（深さ 2〜8 の非 PV ノード）。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UseTempoPruning">
-            <td><code class="opt-name">UseTempoPruning</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>同じ局面を手番反転して再評価することで「手番の価値（テンポ価格）」を見積もり、仕掛けの急所では枝刈りを緩め、膠着局面では枝刈りを締めます（深さ 2〜8 の非 PV ノード）。<span class="opt-note">動作条件: 多層 NNUE（v3 以上）でのみ動作します。テンポ校正済みの学習モデル向けであり、未校正モデルでは棋力が落ちる場合があります。変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-          <tr id="opt-UsePhaseGainSchedule">
-            <td><code class="opt-name">UsePhaseGainSchedule</code></td>
-            <td><div class="opt-meta"><span class="opt-type">check</span><span>既定: <code>false</code></span></div></td>
-            <td>深さ 11 以上の探索において、盤面の進行度（位相バケット）に応じて枝刈り強度を切り替えます（序中盤の穏やかな局面は締め、終盤の寄せ合いは緩める）。<span class="opt-note">変更時に置換表・探索履歴をリセットします。</span></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
   </div>
 </section>
 
@@ -571,9 +510,9 @@
     <ul class="limit-list">
       <li><strong><code>Hash</code> と <code>USI_Hash</code> が両方表示される</strong>：どちらも同じ置換表の容量です。GUI によっては両方が設定欄に並びますが、同じ値にしておくと意図どおりの容量になります。</li>
       <li><strong>配布 ZIP とソースビルドで <code>EvalFile</code> の既定値が違う</strong>：実行ファイル横の <code>eval/shidare.nnue</code> がある配布 ZIP では自動で NNUE が読み込まれます。リポジトリからビルドした直後は <code>eval/</code> がないため HCE（<code>&lt;empty&gt;</code>）が既定になります。</li>
-      <li><strong>定跡・評価ファイルの反映タイミング</strong>：<code>BookDir</code> と <code>BookFile</code> は変更後の <code>isready</code>（新規対局開始時など）に読み込まれます。<code>EvalFile</code> や <code>EvalWeights</code>、および多くの <code>Use*</code> 探索フラグは変更直後に探索を止めて置換表と履歴をリセットします。</li>
+      <li><strong>定跡・評価ファイルの反映タイミング</strong>：<code>BookDir</code> と <code>BookFile</code> は変更後の <code>isready</code>（新規対局開始時など）に読み込まれます。<code>EvalFile</code> や <code>EvalWeights</code>、および <code>UseReverseFutility</code> などの枝刈りフラグは変更直後に探索を止めて置換表と履歴をリセットします。</li>
       <li><strong><code>USI_AnalyseMode=true</code> が優先する設定</strong>：解析モード中は <code>USI_OwnBook</code>、<code>USI_LimitStrength</code>、<code>ResignValue</code> による自動投了、および <code>USI_Ponder</code> の予想手出力が自動的に停止します。</li>
-      <li><strong>詰み探索（<code>go mate</code>）の最大手数とメモリ使用量</strong>：証明数探索（df-pn）の最大探索深さは 4096 手（最大 4095 手詰）です。<code>Hash</code> / <code>USI_Hash</code> が既定（<code>16</code> MB）のときは 1 ワーカーあたり最大約 150 MB（短手数では数 MB から遅延拡張）を使い、<code>Hash</code> / <code>USI_Hash</code> を <code>16</code> MB より大きく設定すると総メモリ上限がその値に連動して df-pn ワーカー間で自動按分されます（詰み探索中は通常探索用置換表を退避して二重確保を防ぎます）。</li>
+      <li><strong>詰み探索（<code>go mate</code>）の最大手数とメモリ使用量</strong>：証明数探索（df-pn）の最大探索深さは 4096 手（最大 4095 手詰）です。総メモリ上限は <code>Hash</code> / <code>USI_Hash</code> の設定値（最小 16 MB）に単調連動し、共有結論表と各ワーカー表へ自動按分されます（詰み探索中は通常探索用置換表を一時退避して二重確保を防ぎます）。</li>
       <li><strong>設定値が範囲外のとき</strong>：数値（<code>spin</code>）オプションに範囲外の値や読めない文字列が渡された場合は、範囲内に丸められるか既定値として扱われます。</li>
     </ul>
   </div>
@@ -582,24 +521,14 @@
 <section class="home-section" id="quick-index" aria-labelledby="quick-index-title">
   <div class="home-section-inner">
     <h2 id="quick-index-title">オプション名から探す（GUI 表示順）</h2>
-    <p class="section-lead">Shidare が <code>usi</code> コマンドで GUI に返す全 42 項目の並び順です。GUI の設定画面と見比べながら該当の項目へ移動できます。</p>
+    <p class="section-lead">Shidare が <code>usi</code> コマンドで GUI に返す全 32 項目の並び順です。GUI の設定画面と見比べながら該当の項目へ移動できます。</p>
     <ul class="quick-index">
       <li><a href="#opt-USI_Ponder">USI_Ponder</a></li>
       <li><a href="#opt-MultiPV">MultiPV</a></li>
       <li><a href="#opt-USI_ShowCurrLine">USI_ShowCurrLine</a></li>
       <li><a href="#opt-USI_ShowRefutations">USI_ShowRefutations</a></li>
       <li><a href="#opt-USI_LimitStrength">USI_LimitStrength</a></li>
-      <li><a href="#opt-UseMoveHints">UseMoveHints</a></li>
-      <li><a href="#opt-UseEndgameMateProbe">UseEndgameMateProbe</a></li>
-      <li><a href="#opt-UsePrecisionCorrection">UsePrecisionCorrection</a></li>
       <li><a href="#opt-UseStateSpaceTime">UseStateSpaceTime</a></li>
-      <li><a href="#opt-UseReplicaTempering">UseReplicaTempering</a></li>
-      <li><a href="#opt-UseEligibilityHistory">UseEligibilityHistory</a></li>
-      <li><a href="#opt-UseFreeEnergyRoot">UseFreeEnergyRoot</a></li>
-      <li><a href="#opt-UseRgPruning">UseRgPruning</a></li>
-      <li><a href="#opt-UsePercolationPruning">UsePercolationPruning</a></li>
-      <li><a href="#opt-UseTempoPruning">UseTempoPruning</a></li>
-      <li><a href="#opt-UsePhaseGainSchedule">UsePhaseGainSchedule</a></li>
       <li><a href="#opt-UseReverseFutility">UseReverseFutility</a></li>
       <li><a href="#opt-UseNullMove">UseNullMove</a></li>
       <li><a href="#opt-UseQsearchPruning">UseQsearchPruning</a></li>

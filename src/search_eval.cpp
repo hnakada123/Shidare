@@ -35,9 +35,8 @@ int SearchEvaluator::evaluate_position(const Position& position) const {
     return clamp_static(evaluator_.evaluate(position));
 }
 
-int SearchEvaluator::evaluate(const Position& position, int ply, int* out_rg_beta) {
-    if (out_rg_beta) *out_rg_beta = 0;
-    if (nnue_.active()) return clamp_static(nnue_.evaluate(position, ply, out_rg_beta));
+int SearchEvaluator::evaluate(const Position& position, int ply) {
+    if (nnue_.active()) return clamp_static(nnue_.evaluate(position, ply));
     const std::uint64_t key = position.position_key();
     auto& entry = cache_[key & (kCacheSize - 1)];
     if (entry.generation == cache_generation_ && entry.key == key) return entry.score;
@@ -48,11 +47,6 @@ int SearchEvaluator::evaluate(const Position& position, int ply, int* out_rg_bet
     return score;
 }
 
-int SearchEvaluator::evaluate_flipped(const Position& position, int ply) {
-    if (nnue_.active()) return clamp_static(nnue_.evaluate_flipped(position, ply));
-    return 0;
-}
-
 void SearchEvaluator::refresh(const Position& position, int ply) {
     if (nnue_.active()) nnue_.refresh(position, ply);
 }
@@ -60,6 +54,10 @@ void SearchEvaluator::refresh(const Position& position, int ply) {
 void SearchEvaluator::enter_root_child(const Position& root, const Position& child, const Move& move,
                                        int captured) {
     if (nnue_.active()) nnue_.enter_root_child(root, child, move, captured);
+}
+
+void SearchEvaluator::push_dirty(const DirtyPiece& dirty, int ply) {
+    if (nnue_.active()) nnue_.push_dirty(dirty, ply);
 }
 
 void SearchEvaluator::push_move(const Position& child, const Move& move, int captured, int ply) {

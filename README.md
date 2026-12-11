@@ -28,7 +28,7 @@ ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行�
 | `src/` | エンジン本体（USI、探索、評価、詰み探索、学習データ形式） | 管理 |
 | `tests/` | C++ 単体テストと、USI・各ツールの検証（CTest から実行） | 管理 |
 | `tools/` | 教師生成・学習・比較対局・定跡・配布の Python ツール。共有部品は `tools/shidare_tools/` | 管理 |
-| `tools/native/` | C++ 製ツール（`shidare_datagen`、`shidare_match_referee`、`shidare_book_positions`、`libshidare_sdata.so`） | 管理 |
+| `tools/native/` | C++ 製ツール（`shidare_datagen`、`shidare_sdata_tool`、`shidare_match_referee`、`shidare_book_positions`、`libshidare_sdata.so`） | 管理 |
 | `bench/` | 速度計測（旧版の実行ファイルとの比較） | 管理 |
 | `assets/` | README 冒頭のバナー（`banner/`、文字をアウトライン化した SVG と 2 倍解像度の PNG。配布 ZIP と `cmake --install` にも README と同じ位置関係で入る）とアイコン（`icon/`、SVG、16〜1024px の PNG、`favicon.ico`。48px 以下は葉を省いた `shidare-icon-small.svg` から書き出す） | 管理 |
 | `docs/index.html`、`docs/options.html`、`docs/assets/` | 紹介ページ・エンジンオプション解説ページ（GitHub Pages 用）と、そのスタイルシート・アイコン（`assets/icon/shidare-icon-small.svg` の写し） | 管理 |
@@ -93,7 +93,7 @@ go btime 60000 wtime 60000 binc 1000 winc 1000
 
 固定予算は `go nodes 50000`、`go movetime 1000`、`go depth 5` で指定できます。時間の単位はミリ秒です。探索中断は `stop`、終了は `quit`、詰み探索は `go mate 1000` です。`USI_LimitStrength=true` のときだけ `USI_Strength` による探索量制限が有効になります。段級位表記は目安です。
 
-`go mate <ミリ秒|infinite>` は、現在の手番を攻方として王手の連続による詰みを調べ、`checkmate` に続けて詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）を返します。詰まないと確かめたときは `checkmate nomate`、時間内に分からなかったときは `checkmate timeout` です。反復深化の探索と証明数探索（df-pn）を同時に動かすので、`Threads=1` でも 2 本のスレッドを使います（`Threads >= 2` では証明数探索が空間ピグー混雑課金＋獲得免疫結論共有＋ポートフォリオを用いた常駐並列 df-pn として最大 8 本を使い、反復深化の探索が残りまたは 1 本を使います）。証明数探索の表は `USI_Hash` とは別にワーカーごとに確保します（1 スレッドあたり最大で約 110MB）。
+`go mate <ミリ秒|infinite>` は、現在の手番を攻方として王手の連続による詰みを調べ、`checkmate` に続けて詰みまでの手順（攻方は最短で詰ませる手、玉方は最長抵抗の応手）を返します。詰まないと確かめたときは `checkmate nomate`、時間内に分からなかったときは `checkmate timeout` です。反復深化の探索と証明数探索（df-pn）を同時に動かすので、`Threads=1` でも 2 本のスレッドを使います（`Threads >= 2` では証明数探索が空間ピグー混雑課金＋ロックフリー Bloom 前置付きシャード結論共有＋ポートフォリオを用いた常駐並列 df-pn として最大 8 本を使い、反復深化の探索が残りまたは 1 本を使います）。証明数探索の総メモリ上限は `Hash` / `USI_Hash`（最小 16MB）に単調連動し、探索中は通常探索用置換表を一時退避して二重確保を防ぎます。
 
 `setoption name UseLearnedTsumeOrder value true` を送ると、次の `go mate` から証明数探索が学習済みの重みで王手の優先順位を決めます。既定は `false` です。
 
@@ -115,7 +115,7 @@ isready
 
 両方を指定した場合、通常の評価には NNUE が使われます。HCE に戻すには `setoption name EvalFile value <empty>`、HCE の重みも既定に戻すには `setoption name EvalWeights value <empty>` を送ります。読み込み成功時は置換表と探索の学習状態をリセットします。`load failed` が出た場合は以前の設定が保持されるため、対局前に応答を確認してください。比較対局ツールはこの読み込み失敗をエラーにします。
 
-NNUE は玉位置を条件とする量子化ネットワークで、従来の単層モデル（バージョン 1/2、32〜512 ユニット）に加え、多層アーキテクチャ **バージョン 3（`HalfKA_hm` + Pairwise CReLU + 8 位相バケット + PSQT、`l1_half` 最大 1024）** および **バージョン 4（SCReLU / 可変 `l2` 対応）** をサポートします。探索中は遅延差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD 非ゼロ探索（NNZ）による高速推論を行います。ファイル形式は **Shidare 独自の `SHIDNN01`** で、v1/v2/v3/v4 のすべてを読み込めます。他エンジン向けの評価関数モデルをそのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
+NNUE は玉位置を条件とする多層量子化ネットワークで、**バージョン 3（`HalfKA_hm` + Pairwise CReLU + 8 位相バケット + PSQT、`l1_half` 64〜1024）** および **バージョン 4（SCReLU / 可変 `l2` 対応）** をサポートします。探索中は遅延差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD 非ゼロ探索（NNZ）による高速推論を行います。ファイル形式は **Shidare 独自の `SHIDNN01`（v3/v4）** で、他エンジン向けの評価関数モデルをそのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
 
 ## 教師データから候補を作る
 
@@ -135,10 +135,9 @@ python tools/generate_teacher.py \
   --games 4 --plies 40 --random-plies 8 --sample-every 2 --depth 2 \
   --seed 2026 --output work/experiments/strength/pilot.jsonl
 
-python tools/train_nnue.py \
-  --data work/experiments/strength/pilot.jsonl --output work/experiments/strength/pilot.nnue \
-  --epochs 3 --batch-size 64 --learning-rate 0.003 \
-  --validation-fraction 0.25 --seed 2026
+./build/shidare_sdata_tool \
+  --convert-jsonl work/experiments/strength/pilot.jsonl \
+  --output work/experiments/strength/pilot.sdata
 
 python tools/tune_evaluation.py \
   --engine build/shidare --data work/experiments/strength/pilot.jsonl \
@@ -146,7 +145,7 @@ python tools/tune_evaluation.py \
   --validation-fraction 0.25 --ridge 0.01 --seed 2026
 ```
 
-`generate_teacher.py` は標準ライブラリで動き、NNUE 学習には NumPy、HCE の10係数の調整には NumPy と SciPy が必要です。HCE の調整は既定の係数1を基準に正則化し、係数を0～4に制限します。NNUE は検証誤差でチェックポイントを選ぶため、最終評価にはさらに別のデータ・対局が必要です。
+`generate_teacher.py` は標準ライブラリで動き、HCE の10係数の調整には NumPy と SciPy、NNUE v3/v4 の学習（`tools/train_nnue_gpu.py`）には PyTorch と NumPy が必要です。HCE の調整は既定の係数1を基準に正則化し、係数を0～4に制限します。NNUE は検証誤差でチェックポイントを選ぶため、最終評価にはさらに別のデータ・対局が必要です。
 
 教師を変更するときは `--engine /absolute/path/to/teacher` に置き換え、必要に応じて `--option EvalDir=/absolute/path/to/eval` などを追加します。指定したオプションは教師の USI 応答に存在する必要があります。異なるスコア尺度の教師には `--score-scale` で換算を指定できます。既存局面を分析する場合は、`sfen` と `source_game` を含む JSONL を `--positions` に渡します。この入力は SFEN から開始するため、それ以前の千日手履歴は復元しません。
 
@@ -165,17 +164,13 @@ python tools/generate_teacher_batch.py \
   --shards 64 --games 64 --workers 4 --nodes 10000 \
   --seed 71000 --output work/experiments/strength/teacher-run1
 
-python tools/prepare_nnue_data.py \
-  --data work/experiments/strength/teacher-run1/shard-*.jsonl \
-  --output work/experiments/strength/dataset-run1 --validation-fraction 0.2 --seed 32026
-
-python tools/train_nnue.py \
-  --data work/experiments/strength/dataset-run1 --hidden 256 \
-  --epochs 10 --batch-size 128 --learning-rate 0.003 \
-  --seed 2026 --output work/experiments/strength/candidate256.nnue
+cat work/experiments/strength/teacher-run1/shard-*.jsonl > work/experiments/strength/teacher-run1.jsonl
+./build/shidare_sdata_tool \
+  --convert-jsonl work/experiments/strength/teacher-run1.jsonl \
+  --output work/experiments/strength/teacher-run1.sdata
 ```
 
-データ準備ではSQLiteを使って重複局面を除き、対局IDのハッシュで学習・検証を分離します。手数や持駒の表記順だけが違う局面、および左右反転した局面も同一と扱い、学習時の反転で検証局面が混入するのを防ぎます。準備済みディレクトリの学習はメモリマップとブロック単位のシャッフルを使い、全局面の特徴量や並べ替え添字を一括保持しません。分割は準備時に固定されるため、学習側の `--validation-fraction` は準備済みデータには適用しません。`tools/train_nnue.py` は CPU/NumPy 向けの v1/v2 学習ツールです。
+変換後の `.sdata`（112 バイト固定長レコード）は、C++ 共有ライブラリ `libshidare_sdata.so` によって対局 ID（`game_id % 100 < val_percent`）単位で学習・検証に分離され、オンザフライの左右反転拡張と並列プリフェッチを行いながら `tools/train_nnue_gpu.py` へ供給されます。`.sdata` の統計・件数確認には `./build/shidare_sdata_tool --inspect <file.sdata>` を使用できます。
 
 ### ネイティブ自己対局と PyTorch GPU 学習（NNUE v3/v4）
 
@@ -204,7 +199,7 @@ bash tools/setup_gpu_venv.sh
   --eval-weight 0.88 --cp-loss-weight 0.08 --loss-type bce --swa-epochs 4
 ```
 
-`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。全オプション（判定勝ち・判定引き分けの閾値、`--usi-depth` など）は `shidare_datagen --help` で確認できます。外部で作った教師データ（JSONL）は `--convert-jsonl` で `.sdata` に変換できます。`score_cp` と `wdl`（1=勝ち、0.5=引き分け、0=負け）は同じ視点の値として扱い、`"perspective": "black"` なら後手番の局面で両方を手番側の視点に直します。また `train_nnue_gpu.py` は `--resume` によるファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）のSHA-256は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue_v3.py`、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
+`shidare_datagen` は `--usi-teacher /absolute/path/to/engine` を指定することで外部 USI 教師による初期データ生成にも対応します。全オプション（判定勝ち・判定引き分けの閾値、`--usi-depth` など）は `shidare_datagen --help` で確認できます。外部で作った教師データ（JSONL）は `shidare_sdata_tool --convert-jsonl`（または互換の `shidare_datagen --convert-jsonl`）で `.sdata` に変換できます。`score_cp` と `wdl`（1=勝ち、0.5=引き分け、0=負け）は同じ視点の値として扱い、`"perspective": "black"` なら後手番の局面で両方を手番側の視点に直します。Retrace TD(λ) のターゲット学習には `tools/build_td_sidecars.py` で `.td.i16` サイドカーを作成し、`train_nnue_gpu.py --td-sidecars ... --td-blend ...` で読み込みます。また `train_nnue_gpu.py` は `--resume` によるアーキテクチャ検証付きファインチューニングや `--activation screlu` / `--l2 64` による v4 モデル出力にも対応しています。学習の設定と入力（`.sdata`、`.td.i16`、`libshidare_sdata.so`、`--resume` のチェックポイント、学習コード）の SHA-256 は `<output>.manifest.json` に固定され、同じ出力先へ異なる設定で学習し直すには新しい出力先か `--force` が必要です。SHIDNN01 v3/v4 の量子化・書き出しは PyTorch に依存しない `tools/shidare_tools/nnue/format.py`（互換再エクスポート `tools/shidare_tools/nnue_v3.py`）、`.sdata` ローダーの結合は `tools/shidare_tools/sdata.py` にあり、テストはこれらで書き出したモデルをエンジンに読ませて評価値を照合します。
 
 教師には情報出力の間隔を0に設定し、短い探索でも評価値を採取します。初期化失敗や定跡使用を検出した場合は停止します。各分割の生成中はその分割の局面をメモリに保持するため、`--games` を小さくして `--shards` を増やすことでメモリを抑えられます。局面数やネットワーク幅の増加だけでは棋力向上を保証しません。
 
@@ -226,13 +221,11 @@ python tools/generate_teacher_batch.py \
 
 `--sample-every 2` など偶数間隔で同じ手番だけを採らないよう、採取開始位置を対局ごとに変えます。間隔数と同じ対局数のブロック内で全ての開始位置を使い、その順序は乱数種から再現可能に決まります。着手選択の乱数には影響しません。間隔1では従来どおり全局面が採取対象です。報告の `sampling.game_offsets` と手番別の採取・採用・除外件数で確認できます。品質フィルターや早い終局による先後の件数差は残るため、学習・検証の両方で手番と評価値帯の分布も確認してください。生成器の修正前に作ったデータは変わらず、再生成には新しい出力先が必要です。
 
-NNUE学習は既定で「駒の種類」「玉位置に依存しない駒位置」「玉位置ごとの差分」の重みを共有・合成します。盤上と持駒の同じ種類にも共通の重みを使います。少ない出現例からも他の玉位置や駒位置へ学習を反映するためです。学習時だけ共通特徴を加え、出力時に既存の特徴へ合成する手法は [StockfishのNNUE解説](https://github.com/official-stockfish/nnue-pytorch/blob/master/docs/nnue.md#feature-factorization) を参考にしています。実行時のファイル形式・特徴数・探索処理は変わりません。
+NNUE v3/v4 の学習（`tools/train_nnue_gpu.py`）は既定で仮想ファクタライザ（玉位置に依存しない `FT_base`、玉相対位置 `FT_krel`、玉領域 `FT_kzone`、自玉バイアス `FT_king`）を `HalfKA_hm` 固有の `FT_spec` と合成して学習し、書き出し時に単一の `SHIDNN01` v3/v4 重みへ厳密に畳み込みます。学習時だけ共通特徴を加え、出力時に既存の特徴へ合成する手法は [Stockfish の NNUE 解説](https://github.com/official-stockfish/nnue-pytorch/blob/master/docs/nnue.md#feature-factorization) を参考にしています。実行時のファイル形式・特徴数・探索処理は変わりません。
 
-既定の損失は600 CPを境に外れ値の影響を抑えるHuber損失で、`--loss mse` または `--loss sigmoid` も比較できます。sigmoidの値は教師スコアの有界変換で、実測の勝率ではありません。玉位置ごとの差分の学習率は共通部分の0.1倍（`--residual-lr`）、駒種類の共有を使う場合の駒位置部分は0.25倍です。少ない局面で過学習する場合は `--residual-lr 0.01` なども比較してください。学習率をcosineで減らし、各特徴の更新回数に応じてAdamの補正を行います。**量子化後の検証損失**が最小のモデルを保存し、改善が `--patience` 回（既定4回）続けて得られなければ停止します。
+主損失は WDL ターゲット（探索評価 `sigmoid(score_cp/600)` と勝敗 `wdl` の加重平均）に対する BCE（`--loss-type bce`、`wdl_mse` / `sf25` も選択可）に Huber CP アンカー（`--cp-loss-weight`）を組み合わせます。検証損失が最小のエポックを自動保存し、`--swa-epochs` で上位チェックポイントの重み平均（SWA）、`--patience` で早期打ち切りを行います。`--no-factorizer`・`--no-kzone` で仮想ファクタライザを外した比較もできます。
 
-`--no-factorized`、`--no-piece-factors`、`--no-mirror` で各改良を外した比較ができます。左右反転の重複除去がない古い準備済みデータは再準備するか、`--no-mirror` を指定してください。学習報告には選択したepoch、量子化前後の誤差、検証局面に現れる未学習特徴の割合も記録します。
-
-最終評価用の対局・教師局面は、モデル選択用の検証データと別に確保します。次のツールはエンジン自身の静的評価を測り、`--exclude` に渡した学習・検証用JSONLと同じ対局ID、同一局面、左右反転局面を除外します。`--eval-file` を省略すると既定評価との比較になります。
+最終評価用の対局・教師局面は、モデル選択用の検証データと別に確保します。次のツールはエンジン自身の静的評価を測り、`--exclude` に渡した学習・検証用 JSONL と同じ対局 ID、同一局面、左右反転局面を除外します。`--eval-file` を省略すると既定評価との比較になります。
 
 ```sh
 python tools/score_teacher.py \
@@ -274,14 +267,12 @@ python tools/generate_leaf_teacher.py \
   --exclude work/experiments/strength/reserved-test.jsonl \
   --workers 4 --output work/experiments/strength/leaf-teacher
 
-python tools/prepare_nnue_data.py \
-  --data work/experiments/strength/leaf-teacher/data.jsonl --score-clip 6000 \
-  --output work/experiments/strength/leaf-dataset --seed 32026
+./build/shidare_sdata_tool \
+  --convert-jsonl work/experiments/strength/leaf-teacher/data.jsonl \
+  --output work/experiments/strength/leaf-dataset.sdata
 ```
 
-教師生成はSQLiteのキャッシュから再開でき、各末端までの手順を審判で検証します。派生局面は元の `source_game` を維持し、対局データの先後交換は同じ開始局面ファミリーにまとめます。`--exclude` は対局ID・同一局面・反転局面を、元局面と末端の両方で除外します。最終評価用の教師も別に変換し、変換後の重複が学習データにないことを `score_teacher.py --exclude` で再確認してください。
-
-評価値のクリップ幅は準備時の `--score-clip` に固定されます（既定3000 CP、上限20000 CP）。準備済みデータの学習ではその値が使われます。大きな値まで扱う場合も、詰みなどの確定スコアを通常のCPへ変換して混ぜてはいけません。
+教師生成は SQLite のチェックサム付きキャッシュ（`ResultCache`）から再開でき、各末端までの手順を審判で検証します。派生局面は元の `source_game` を維持し、対局データの先後交換は同じ開始局面ファミリーにまとめます。`--exclude` は対局 ID・同一局面・反転局面を、元局面と末端の両方で除外します。最終評価用の教師も別に変換し、変換後の重複が学習データにないことを `score_teacher.py --exclude` で再確認してください。
 
 ### 外部比較用の開始局面を作る
 
@@ -386,20 +377,18 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 
 通常探索は、反復深化・PVS・段階拡張型 aspiration window・SEE・静止探索・null move pruning（適応削減および深部検証）・LMR・王手延長・IIR・Singular Extension / Multi-Cut・ProbCut・Razoring・LMP・Futility / History / SEE 枝刈りを組み合わせています。reverse futility pruning は、王手されていない非PVノードの残り深さ1～7で静的評価がβを十分上回る場合に探索を省きます（余裕は `90 + 115 × 残り深さ - 60 × improving` CP、詰み・入玉などの確定スコア付近には適用しません）。これらは選択的探索のヒューリスティックであり、全幅探索との一致を保証するものではありません。
 
-置換表はロックレス XOR 方式の 64 バイト整列クラスタで構成され、通常ノードでは盤面・持駒・手番・ルール（および引き分け手数上限付近の手数）に基づく位置キーで合流局面を再利用します。履歴中に千日手候補が現れた局面や探索中に反復を検出した経路では履歴込みキー・保存抑止に切り替えることで千日手・連続王手の千日手の誤判定を防ぎます。`UseMoveHints=true` を有効にすると、別途保持する手ヒント表から最善手候補を補完します（既定 `false`）。
+置換表はロックレス XOR 方式の 64 バイト整列クラスタで構成され、通常ノードでは盤面・持駒・手番・ルール（および引き分け手数上限付近の手数）に基づく位置キーで合流局面を再利用します。履歴中に千日手候補が現れた局面や探索中に反復を検出した経路では履歴込みキー・保存抑止に切り替えることで千日手・連続王手の千日手の誤判定を防ぎます。
 
-通常探索の USI オプション `UseEndgameMateProbe=true` は、5手詰の事前確認を終えたあと、その時間・ノード予算の残りで7手詰を調べます。対象は指定された最大探索深さが7以上で、手番側が王手を受けておらず静的評価が0以上、持駒・成駒から求めた位相バケットが5以上の終盤です。単一PVで、棋力制限・初手制限・反駁手順表示がないときに動作します。既定は `false` です。
+3〜51手詰の25,000題を使った検証は[詰み探索の王手順序の学習](docs/dev/tsume_ordering.md)、自己対局による NNUE 候補の対局成績は[実戦終盤の強化実験](docs/dev/endgame_51.md)にまとめています。
 
-3〜51手詰の25,000題を使った検証は[詰み探索の王手順序の学習](docs/dev/tsume_ordering.md)、通常探索の7手詰確認と自己対局によるNNUE候補の対局成績は[実戦終盤の強化実験](docs/dev/endgame_51.md)にまとめています。
-
-並列探索では、通常の単一 PV 探索に深さスタッガリングを用いた Lazy SMP を採用し、複数スレッドがロックレス置換表を共有して独立に反復深化します（MultiPV・反駁手順表示・棋力制限などでは従来のルート並列探索を使用します）。補助スレッドは主スレッドと同じ根の探索部品（手の並べ替え・aspiration window・根での LMR と再探索）を使い、`UseMoveHints=true` の手ヒントも同じように参照します。手生成は置換表の手→得な駒取り・成り→静かな手→損な駒取りの段階的生成と部分選択を行い、キラー手・カウンター手・2手先読みの continuation / followup history・capture history で並べ替えます。評価関数は既定 HCE の静的評価キャッシュをワーカーごとに保持し、持ち時間対局では進行度に応じた残り手数見積もり・最善手の安定性・評価下落・ルート手ノード比率・強制手／詰み確定の早期終了を組み合わせて目標時間を調整します。
+並列探索では、通常の単一 PV 探索に深さスタッガリングを用いた Lazy SMP を採用し、複数スレッドがロックレス置換表を共有して独立に反復深化します（MultiPV・反駁手順表示・棋力制限などでは従来のルート並列探索を使用します）。補助スレッドは主スレッドと同じ根の探索部品（手の並べ替え・aspiration window・根での LMR と再探索）を使います。手生成は置換表の手→得な駒取り・成り→静かな手→損な駒取りの段階的生成と部分選択を行い、キラー手・カウンター手・2手先読みの continuation / followup history・capture history で並べ替えます。評価関数は既定 HCE の静的評価キャッシュをワーカーごとに保持し、持ち時間対局では状態空間カルマンフィルタ（`UseStateSpaceTime`）と進行度に応じた残り手数見積もり・最善手の安定性・評価下落・ルート手ノード比率・強制手／詰み確定の早期終了を組み合わせて目標時間を調整します。
 
 詰み探索（`go mate`）は、性質の違う 2 つの探索を同時に動かし、先に出た結論を使います。
 
 | 探索 | 調べ方 | 得意・不得意 |
 | --- | --- | --- |
 | 反復深化の探索（`TsumeSearch`） | 深さを 1、3、5… と延ばしながら、全部の王手と応手を調べる | 短い問題はすぐ解ける。調べるのは 63 手までで、長手数の問題は時間内に調べきれない。「何手かけても詰まない」ことは、王手が尽きる局面でしか確かめられない |
-| 証明数探索（`TsumeDfpnSearch`、df-pn） | 結論に近い手から調べる | 長手数の詰み（255 手まで）と、王手が続くだけで詰まない局面の不詰を確かめられる。盤の空いた、合駒の多い局面は遅いことがある |
+| 証明数探索（`TsumeDfpnSearch`、df-pn） | 結論に近い手から調べる | 長手数の詰み（最大 4095 手まで）と、王手が続くだけで詰まない局面の不詰を確かめられる。盤の空いた、合駒の多い局面は遅いことがある |
 
 どちらの結論も「最短の手数の詰み」か「不詰」なので、食い違いません。同じ手数の詰みが複数あるときに手順が実行のたびに変わらないよう、証明数探索が先に手順を出しても、開始から 0.5 秒までは反復深化の探索の結論を待ちます（短い問題は、いつも反復深化の探索の手順になります）。証明数探索は、まず手数を限らずに詰みか不詰かを調べ、詰みが見つかったら、それより 2 手短い手数では詰まないことを確かめて最短の手数を決めます。詰みの結論は、盤面と「その証明に要る攻方の持駒（証明駒）」で覚え、盤面が同じで攻方の持駒がそれ以上ある局面にも使います。独自拡張の `go tsume` と、ライブラリとしての `TsumeSearch` は、反復深化の探索だけを使います。
 
@@ -409,15 +398,13 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 
 | ファイル | 内容 |
 | --- | --- |
-| `src/search.cpp` | 探索の入口 `Search` と、1 回の探索の段取り（詰みの事前確認、反復深化、根の手の分担、Lazy SMP と投票） |
-| `src/search_root.cpp` | 根の探索部品（手の並べ替え、aspiration window、PVS・MultiPV、Lazy SMP の補助スレッドの反復深化） |
-| `src/search_worker.cpp` | ノード探索（negamax、静止探索、詰みの確認）と手の並べ替えの履歴表 |
-| `src/search_eval.cpp` | 探索中の静的評価（NNUE の差分更新、HCE の評価キャッシュ）。探索側は評価関数の形式を区別しない |
-| `src/search_params.h` | 評価関数の種類ごとの探索定数と、評価値の値域 |
-| `src/position.cpp` | 局面、指し手生成、千日手・終局判定。千日手判定用の履歴は局面ごとに 1 本の配列で持つ |
-| `src/tsume.cpp` | 詰み探索のうち、反復深化の探索 `TsumeSearch`（置換表、根の近くでの並列化） |
-| `src/tsume_dfpn.cpp`、`src/tsume_proof_table.cpp`、`src/tsume_proof_shared.h`、`src/tsume_parallel_dfpn.cpp` | 詰み探索のうち、証明数探索 `TsumeDfpnSearch` と常駐並列探索 `TsumeParallelDfpnSearch`、およびその表・ワーカー間共有機構（詰み/不詰の優越結論、見積もり表、空間ピグー混雑課金、結論共有ハブ） |
-| `src/tsume_solver.cpp` | 2 つの詰み探索を同時に動かして結論を 1 つにする `solve_tsume`（`go mate` が使う） |
+| `src/usi_protocol.cpp`、`src/usi_options.cpp`、`src/usi_controller.cpp` | USI トークン解析・型付きコマンドパース、宣言的オプション定義、実行制御・メモリ予算管理 |
+| `src/search.cpp`、`src/search_root.cpp`、`src/search_worker.cpp` | 通常探索の入口 `Search`、ルート探索（aspiration / PVS / MultiPV / Lazy SMP）、ノード探索（negamax / 静止探索 / 履歴表） |
+| `src/search_eval.cpp`、`src/nnue.cpp`、`src/nnue_simd.h`、`src/evaluation.cpp` | 探索中の静的評価、SHIDNN01 v3/v4 NNUE 推論（遅延差分更新・Finny キャッシュ・AVX2/SCALAR SIMD）、HCE 評価 |
+| `src/position.cpp`、`src/attacks.cpp`、`src/movegen.cpp`、`src/rules.cpp`、`src/notation.cpp`、`src/see.cpp` | 盤面・128-bit ビットボード・利き（Magic Bitboard）・指し手生成・千日手/入玉判定・SFEN/USI 表記・SEE |
+| `src/tsume.cpp` | 詰み探索のうち、反復深化の探索 `TsumeSearch`（64B 整列 4-way 置換表、並列探索） |
+| `src/tsume_dfpn.cpp`、`src/tsume_dfpn_core.cpp`、`src/tsume_line_resolver.cpp`、`src/tsume_proof_table.cpp`、`src/tsume_proof_store.cpp`、`src/tsume_parallel_dfpn.cpp` | 証明数探索 `TsumeDfpnSearch`・最短手順復元・SoA 優越結論表・512 シャードロックフリー Bloom 前置付き `SharedProofStore`・常駐並列 df-pn |
+| `src/tsume_session.cpp`、`src/tsume_solver.cpp` | 攻方・玉方両対応の二刀流詰み探索セッション管理と公開 `solve_tsume` API |
 
 単一スレッドの `bench` はノード数まで決定的です。ただし、同じ点数の手の並び順は C++ 標準ライブラリの `std::sort` の実装で変わるので、ノード数や評価値まで一致するのは、同じ標準ライブラリ（Linux の GCC の libstdc++、macOS の Apple clang の libc++、Windows の MSVC など）でビルドした実行ファイルどうしです（avx2 版と portable 版は一致します）。探索の構造を変えるときは、`bench depth 10` などのノード数が変わらないことを確かめると、意図しない挙動の変化を検出できます。
 

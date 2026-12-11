@@ -1,14 +1,23 @@
-"""対局・解析に使うプロセス: 審判（match_referee）と USI エンジン。
+"""対局・解析に使うプロセス: 審判（match_referee）、USI エンジン、自己修復プール、診断プロトコル。
 
 Engine が USI の初期化（オプション仕様の読取り、基本プロファイル＋上書き、isready の検査）と
-探索（go）を受け持つ。Player / Teacher / SearchPlayer は用途ごとのオプションプロファイルと結果の形。
+探索（go / analyze_result）を受け持つ。Player / Teacher / SearchPlayer は用途ごとの薄い設定層、
+EnginePool は並列探索向けの自己修復プロセスプール、ShidareDiagnostics は eval 系診断ラッパ。
 """
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
 from pathlib import Path
+import queue
 import re
+import threading
 import time
 
-from .usi import (LineProcess, MOVE, ResponseFailure, completed_iteration, exact_infos, is_book_hit,
-                  parse_info, position_command, principal, search_record, teacher_record)
+from .cli import parse_usi_options
+from .usi import (LineProcess, MOVE, ResponseFailure, completed_iteration, exact_by_depth,
+                  exact_infos, is_book_hit, parse_info, position_command, principal,
+                  search_record, searchmoves, teacher_record)
 
 READY_FAILURE = re.compile(r'\b(error|failed|failure|invalid)\b', re.I)
 
@@ -21,6 +30,24 @@ TEACHER_PROFILE = {'Threads': '1', 'Hash': '32', 'USI_Hash': '32', 'MultiPV': '1
 PLAYER_PROFILE = {'Threads': 1, 'Hash': 16, 'MultiPV': 1, 'USI_Ponder': 'false',
                   'USI_LimitStrength': 'false', 'ResignValue': 99999, 'MaxMovesToDraw': 0,
                   'EnteringKingRule': 'CSARule24'}
+# 自己探索定跡生成などの常駐解析プロセス用。
+SEARCH_ENGINE_PROFILE = {
+    'USI_OwnBook': 'false', 'OwnBook': 'false', 'USI_AnalyseMode': 'true',
+    'USI_LimitStrength': 'false', 'USI_Ponder': 'false', 'BookFile': 'no_book',
+    'ResignValue': '99999', 'PvInterval': '0', 'MaxMovesToDraw': '0',
+    'EnteringKingRule': 'CSARule24',
+}
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    """1 探索の型付き結果。"""
+    move: str | None
+    score: dict | None
+    lines: tuple[str, ...]
+    elapsed_ms: float
+    failure: str | None = None
+    book_hit: bool = False
 
 
 class Referee(LineProcess):
@@ -119,21 +146,27 @@ class Engine(LineProcess):
         return {'lines': lines, 'move': fields[1] if len(fields) > 1 else None,
                 'elapsed_ms': elapsed_ms, 'failure': failure}
 
+    def analyze_result(self, command, go, timeout) -> SearchResult:
+        """教師・解析の 1 探索を型付き SearchResult として返す（副作用属性を持たない）。"""
+        result = self.go(command, go, timeout)
+        lines = result['lines']
+        if result['failure']:
+            raise ResponseFailure(result['failure'], lines)
+        if is_book_hit(lines):
+            raise RuntimeError('Teacher used an opening book')
+        info = principal(lines)
+        score = (dict(depth=info.depth or 0, score_type='cp', score_cp=info.score.value)
+                 if info is not None and info.score.kind == 'cp' else None)
+        return SearchResult(move=result['move'], score=score, lines=tuple(lines),
+                            elapsed_ms=result['elapsed_ms'], failure=None, book_hit=False)
+
     def analyze(self, command, go, timeout):
         """教師の1探索 -> (bestmove, {depth, score_type: 'cp', score_cp} または None)。
 
         MultiPV 1 番の最も深い正確な評価値を使う。詰みや上下界だけなら None。定跡は RuntimeError。
         """
-        result = self.go(command, go, timeout)
-        self.last_lines = result['lines']
-        if result['failure']:
-            raise ResponseFailure(result['failure'], result['lines'])
-        if is_book_hit(result['lines']):
-            raise RuntimeError('Teacher used an opening book')
-        info = principal(result['lines'])
-        if info is None or info.score.kind != 'cp':
-            return result['move'], None
-        return result['move'], dict(depth=info.depth or 0, score_type='cp', score_cp=info.score.value)
+        result = Engine.analyze_result(self, command, go, timeout)
+        return result.move, result.score
 
 
 def move_score(lines, move):
@@ -141,6 +174,204 @@ def move_score(lines, move):
     _, infos = completed_iteration(lines)
     info = infos.get(move) or max(infos.values(), key=lambda i: i.score.ordinal, default=None)
     return search_record(info) if info else None
+
+
+def extract_multipv(lines, requested_k):
+    """Return (depth, entries) from the deepest exact completed MultiPV iteration."""
+    depths = exact_by_depth(lines)
+    if depths:
+        full = [d for d, infos in depths.items() if len(infos) >= requested_k]
+        if full:
+            chosen_depth = max(full)
+        else:
+            max_count = max(len(infos) for infos in depths.values())
+            chosen_depth = max(d for d, infos in depths.items() if len(infos) == max_count)
+        chosen_infos = depths[chosen_depth]
+    else:
+        info = principal(lines)
+        if info is None or not info.pv:
+            return None, []
+        chosen_depth = info.depth or 1
+        chosen_infos = {info.pv[0]: info}
+
+    entries = []
+    for move, info in chosen_infos.items():
+        rec = search_record(info)
+        rec['move'] = move
+        entries.append(rec)
+    entries.sort(key=lambda e: (-e['score'], e['move']))
+    return chosen_depth, entries
+
+
+def start_search_engine(executable, eval_file=None, threads=None, hash_mb=None,
+                        extra_options=None, multipv=1):
+    """常駐解析用の USI エンジンを起動し、指定された EvalFile の NNUE 読み込みを確認する。"""
+    profile = dict(SEARCH_ENGINE_PROFILE, MultiPV=str(multipv))
+    if threads is not None:
+        profile['Threads'] = str(threads)
+    if hash_mb is not None:
+        profile[('Hash', 'USI_Hash')] = str(hash_mb)
+    overrides = dict(extra_options or {})
+    if eval_file is not None:
+        path = Path(eval_file).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f'EvalFile not found: {path}')
+        overrides['EvalFile'] = str(path)
+    engine = Engine(executable, profile, overrides)
+    if eval_file is not None:
+        is_shidare = any(line.startswith('id name Shidare') for line in engine.identity)
+        if is_shidare and not any('evaluation NNUE' in line for line in engine.ready_output):
+            engine.close()
+            raise RuntimeError(f'Shidare did not confirm NNUE load: {engine.ready_output}')
+    return engine
+
+
+class EnginePool:
+    """異常終了・タイムアウト時に自動で再起動するスレッド安全な常駐 USI エンジンプール。"""
+
+    def __init__(self, count, executable, eval_file=None, threads=None, hash_mb=None,
+                 extra_options=None):
+        self._config = (executable, eval_file, threads, hash_mb, dict(extra_options or {}))
+        self._lock = threading.Lock()
+        self._closed = False
+        self._queue: queue.Queue[tuple[Engine, int]] = queue.Queue()
+        self._engines: list[Engine] = []
+        self.identity: list[str] = []
+        try:
+            for _ in range(count):
+                eng = self._spawn()
+                self._engines.append(eng)
+                self._queue.put((eng, 1))
+                if not self.identity:
+                    self.identity = list(eng.identity)
+        except BaseException:
+            self.close()
+            raise
+
+    def _spawn(self):
+        executable, eval_file, threads, hash_mb, extra_options = self._config
+        return start_search_engine(executable, eval_file, threads, hash_mb, extra_options, multipv=1)
+
+    def _replace_broken(self, broken: Engine):
+        try:
+            broken.close()
+        except Exception:
+            pass
+        with self._lock:
+            if broken in self._engines:
+                self._engines.remove(broken)
+            if self._closed:
+                return None
+        replacement = self._spawn()
+        with self._lock:
+            if self._closed:
+                replacement.close()
+                return None
+            self._engines.append(replacement)
+        return replacement
+
+    def search(self, history, nodes, multipv, restricted_moves=None, depth=None,
+               clear_hash=False, timeout=600):
+        eng, current_mpv = self._queue.get()
+        broken = False
+        try:
+            if clear_hash:
+                eng.send('usinewgame')
+            if multipv != current_mpv:
+                eng.send(f'setoption name MultiPV value {multipv}')
+                eng.send('isready')
+                eng.until('readyok', timeout=60)
+                current_mpv = multipv
+            cmd = f'go nodes {nodes}'
+            if depth:
+                cmd += f' depth {depth}'
+            if restricted_moves:
+                cmd += searchmoves(restricted_moves)
+            result = eng.go(position_command(history), cmd, timeout=timeout)
+            if result['failure']:
+                broken = True
+                raise ResponseFailure(result['failure'], result['lines'])
+            if is_book_hit(result['lines']):
+                raise RuntimeError('Search engine used an opening book while generating book')
+            done_depth, entries = extract_multipv(result['lines'], multipv)
+            return {'depth': done_depth or 0, 'entries': entries, 'bestmove': result['move'],
+                    'elapsed_ms': result['elapsed_ms']}
+        except BaseException:
+            broken = True
+            raise
+        finally:
+            if broken:
+                try:
+                    replacement = self._replace_broken(eng)
+                except Exception:
+                    replacement = None
+                if replacement is not None:
+                    self._queue.put((replacement, 1))
+            else:
+                self._queue.put((eng, current_mpv))
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            engines = list(self._engines)
+            self._engines.clear()
+        for eng in engines:
+            try:
+                eng.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class ShidareDiagnostics:
+    """Shidare 独自の診断コマンド（eval / eval qsearch / eval sample / eval features）の単一ラッパ。"""
+
+    @staticmethod
+    def eval_static(engine, command, timeout=30) -> int:
+        engine.send(command)
+        engine.send('eval')
+        prefix = 'info string eval '
+        line = engine.until(prefix, timeout=timeout)[-1]
+        return int(line[len(prefix):].split()[0])
+
+    @staticmethod
+    def eval_qsearch(engine, command, nodes, maxply, timeout=120) -> dict:
+        engine.send('usinewgame')
+        engine.send(command)
+        engine.send(f'eval qsearch nodes {nodes} maxply {maxply}')
+        prefix = 'info string qsearch '
+        line = engine.until(prefix, timeout=timeout)[-1]
+        return json.loads(line[len(prefix):])
+
+    @staticmethod
+    def eval_sample(engine, command, nodes, limit, seed, timeout=120) -> dict:
+        engine.send('usinewgame')
+        engine.send(command)
+        engine.send(f'eval sample nodes {nodes} limit {limit} seed {seed}')
+        prefix = 'info string samples '
+        line = engine.until(prefix, timeout=timeout)[-1]
+        return json.loads(line[len(prefix):])
+
+    @staticmethod
+    def eval_features(engine, sfen, feature_names, timeout=30) -> list[float]:
+        engine.send('position sfen ' + sfen)
+        engine.send('eval features')
+        prefix = 'info string eval_features '
+        lines = engine.until(prefix, timeout=timeout)
+        result = json.loads(lines[-1][len(prefix):])
+        if result.get('perspective') != 'black' or tuple(result.get('names', ())) != tuple(feature_names):
+            raise ValueError('Engine evaluation feature schema differs from tuner')
+        if result.get('sfen', '').split() != sfen.split():
+            raise ValueError('Engine rejected or changed the input SFEN: ' + sfen)
+        values = result.get('values', ())
+        if not isinstance(values, list) or len(values) != len(feature_names):
+            raise ValueError('Invalid feature vector returned by engine')
+        return values
 
 
 class Player(Engine):
@@ -177,12 +408,7 @@ class Teacher(Engine):
     label = 'Teacher'
 
     def __init__(self, executable, options):
-        overrides = {}
-        for setting in options:
-            if '=' not in setting:
-                raise ValueError('--option must be Name=Value')
-            name, value = setting.split('=', 1)
-            overrides[name] = value
+        overrides = parse_usi_options(options)
         super().__init__(executable, TEACHER_PROFILE, overrides)
 
 

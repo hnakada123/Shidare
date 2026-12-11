@@ -8,8 +8,8 @@ import argparse
 import json
 from pathlib import Path
 
-from shidare_tools.files import changed_sources, code_fingerprint, digest_files, option_files
-from shidare_tools.cli import positive
+from shidare_tools.files import changed_sources, code_fingerprint, digest_files, option_files, write_json
+from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.engines import Referee, Teacher
 from shidare_tools.usi import MOVE
 
@@ -34,7 +34,7 @@ def run(args):
         raise ValueError('Audit output already exists')
     options = args.option + ['GenerateAllLegalMoves=true']
     sources = digest_files((*args.data, args.engine, args.referee)) | code_fingerprint(__file__)
-    sources.update(option_files(dict(option.split('=', 1) for option in options)))
+    sources.update(option_files(parse_usi_options(options)))
     checked, mismatches = 0, []
     with Teacher(args.engine, options) as engine, Referee([str(args.referee.resolve())]) as referee:
         initial = referee.state('position startpos')
@@ -67,8 +67,7 @@ def run(args):
     result = dict(success=not mismatches, positions=checked, mismatches=mismatches,
                   reference=engine.identity, sources=sources, options=options,
                   limitation='Legal move generation only; terminal rules and strength are not verified')
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2) + '\n')
+    write_json(args.output, result)
     print(json.dumps(dict(success=result['success'], positions=checked, mismatches=len(mismatches))))
     return result
 

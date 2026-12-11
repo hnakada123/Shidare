@@ -1,10 +1,11 @@
 #pragma once
 
-// 空間ピグー混雑課金＋獲得免疫結論共有＋ポートフォリオによる常駐並列 df-pn 探索。
+// 空間ピグー混雑課金＋シャード分割共有証明ストア＋ポートフォリオによる常駐並列 df-pn 探索。
 
 #include "position.h"
 #include "tsume_dfpn.h"
 #include "tsume_proof_shared.h"
+#include "tsume_proof_store.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -19,13 +20,14 @@ namespace shogi {
 
 // 常駐ワーカースレッドプールによる並列証明数探索（df-pn）。
 //
-// 各ワーカーが確保済み ProofTable バッファを再利用し、以下の 3 機構を組み合わせて並列高速化する:
-//  1) 空間ピグー混雑課金（CongestionTable）: 浅層で他ワーカー探索中の枝へ課税し自動で別枝へ散開
-//  2) 獲得免疫結論共有（SharedLemmaHub）: 経路非依存の確定 Proof / Refutation を低頻度バッチ同期
+// 全ワーカーが単一の固定予算・シャード分割 SharedProofStore を共有し、
+// 以下の 3 機構を組み合わせてメモリ効率と並列スケーリングを両立する:
+//  1) 空間ピグー混雑課金（キャッシュライン整列 CongestionTable）: 浅層で他ワーカー探索中の枝へ課税し自動で別枝へ散開
+//  2) シャード分割共有証明／不詰ストア（SharedProofStore）: 256 シャードで即時共有し、8 倍メモリ複製と 131K 上限を撤廃
 //  3) ポートフォリオ多様化＋暫定最短手数共有（shared_best_plies）: Worker 0 は標準設定で下限性能を保証
 //
 // 全ワーカーは StopGroup で local_stop_ / job_stop_ / job_also_stop_ をポーリングなしで直接監視する。
-// プール使用中の同時呼び出しは、再利用可能な単一ソルバスロット（最大 2 基）へ即座にフォールバックする。
+// プール使用中の同時呼び出し・単スレッド時は、再利用可能な単一ソルバスロット（最大 2 基）へ即座にフォールバックする。
 class TsumeParallelDfpnSearch {
 public:
     using Result = TsumeDfpnSearch::Result;
@@ -68,23 +70,19 @@ public:
 
     int thread_count() const { return thread_count_; }
     const TsumeDfpnSearch::TableLimits& table_limits() const { return table_limits_; }
-    std::size_t last_shared_proofs() const { return hub_.shared_proof_count(); }
-    std::size_t last_shared_refs() const { return hub_.shared_ref_count(); }
+    std::size_t last_shared_proofs() const { return shared_store_.proof_count(); }
+    std::size_t last_shared_refs() const { return shared_store_.refutation_count(); }
 
-    // 進行中の探索へ永続的な中断を要求する（終了時クリーンアップ用）
     void request_abort();
 
-    // position から attacker が max_plies 手以内に詰ませられるかを並列 df-pn で調べる
     Result solve(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                  const std::atomic_bool& stop, const std::atomic_bool* also_stop = nullptr,
                  bool use_learned_order = false);
 
-    // solve() と同じに調べ、最短手数の詰みには手順 Result::line も求める
     Result solve_line(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                       const std::atomic_bool& stop, const std::atomic_bool* also_stop = nullptr,
                       bool use_learned_order = false);
 
-    // 拡張オプション付き探索（PostSearchLevel / NodesLimit / MultiPV 除外 / 進捗報告対応）
     Result solve_ex(const Position& position, Color attacker, int max_plies, int time_limit_ms,
                     const std::atomic_bool& stop, const std::atomic_bool* also_stop,
                     bool want_line, const RunOptions& run_options);
@@ -106,7 +104,7 @@ private:
     TsumeDfpnSearch::TableLimits table_limits_;
     std::mutex busy_mutex_;
 
-    tsume_proof::SharedLemmaHub hub_;
+    tsume_proof::SharedProofStore shared_store_;
     tsume_proof::CongestionTable congestion_;
     std::atomic<int> shared_best_plies_{tsume_proof::kUnlimited};
     std::atomic_bool aborted_permanently_{false};
@@ -114,14 +112,13 @@ private:
     std::atomic<int> winner_{-1};
 
     std::vector<TsumeDfpnSearch> solvers_;
+    std::vector<tsume_internal::DfpnConfig> worker_configs_;
     std::vector<Result> results_;
     std::vector<std::thread> threads_;
 
-    // プール使用中の同時呼び出し・単スレッド時の再利用ソルバスロット（ProofTable バッファを再利用）
     std::mutex fallback_mutex_;
     std::vector<std::unique_ptr<TsumeDfpnSearch>> fallback_idle_;
 
-    // 現在のジョブ引数（busy_mutex_ 保持中のみ更新）
     Position job_pos_;
     Color job_attacker_ = Color::Black;
     int job_max_plies_ = kNoPlyLimit;

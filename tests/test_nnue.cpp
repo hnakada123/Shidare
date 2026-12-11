@@ -24,13 +24,6 @@ using test_fixtures::TempPath;
 
 namespace {
 
-// 駒取り・成り・打ち・玉移動（全計算になる）を含む局面。
-const char* const kTacticalSfens[] = {
-    kStartposSfen,
-    "4k4/4+p4/4P4/9/9/9/9/9/4K4 b RBGSNL 1",
-    "4k4/9/9/4+r4/4R4/9/9/9/4K4 b P 1",
-};
-
 Position random_game(unsigned seed, int plies) {
     std::mt19937 rng(seed);
     Position position;
@@ -42,28 +35,6 @@ Position random_game(unsigned seed, int plies) {
     return position;
 }
 
-std::shared_ptr<const NnueModel> legacy_model() {
-    static const auto model = [] {
-        NnueParameters parameters;
-        parameters.input_weights.resize(kNnueFeatureCount * kNnueHidden);
-        std::uint32_t random = 2026;
-        for (auto& weight : parameters.input_weights) {
-            random = random * 1664525U + 1013904223U;
-            weight = static_cast<std::int16_t>(int((random >> 16) % 7) - 3);
-        }
-        for (int i = 0; i < kNnueHidden; ++i) {
-            parameters.bias[i] = 30 + i;
-            parameters.output_weights[i] = static_cast<std::int16_t>((i % 2 ? -1 : 1) * (100 + i * 11));
-        }
-        std::string error;
-        auto created = NnueModel::create(std::move(parameters), error);
-        CHECK_MSG(created != nullptr, error);
-        CHECK(error.empty());
-        return created;
-    }();
-    return model;
-}
-
 std::shared_ptr<const NnueModel> v3_model() {
     static const auto model = [] {
         std::string error;
@@ -73,25 +44,6 @@ std::shared_ptr<const NnueModel> v3_model() {
         return created;
     }();
     return model;
-}
-
-void check_incremental(const NnueModel& model, const Position& before, const Move& move,
-                       const NnueAccumulator& parent) {
-    Position after = before;
-    CHECK(after.do_move(move));
-    NnueAccumulator incremental, full, alias = parent;
-    model.update(after, move, move.drop ? 0 : before.piece_at(move.to), parent, incremental);
-    model.refresh(after, full);
-    CHECK_EQ(incremental.values, full.values);
-    CHECK_EQ(incremental.king_square, full.king_square);
-    CHECK_EQ(incremental.position_key, after.position_key());
-    CHECK_EQ(model.evaluate(after, incremental), model.evaluate(after, full));
-    model.update(before, move, after, alias, alias);
-    CHECK_EQ(alias.values, full.values);
-    Position reversed = rotate(after);
-    NnueAccumulator reverse_acc;
-    model.refresh(reversed, reverse_acc);
-    CHECK_EQ(model.evaluate(after, full), model.evaluate(reversed, reverse_acc));
 }
 
 bool same_v3_accumulator(const NnueAccumulator& a, const NnueAccumulator& b, int l1) {
@@ -132,59 +84,14 @@ void flip_byte(const std::filesystem::path& path, std::streamoff offset) {
 }
 
 // ---------------------------------------------------------------------------
-// 旧形式（v1/v2）
-
-TEST_CASE(nnue_incremental_matches_refresh) {
-    const auto model = legacy_model();
-    if (!model) return;
-    for (const char* sfen : kTacticalSfens) {
-        Position position;
-        CHECK(position.set_sfen(sfen));
-        NnueAccumulator parent;
-        model->refresh(position, parent);
-        for (const auto& move : position.generate_legal_moves()) check_incremental(*model, position, move, parent);
-        // パスは手番だけを変える。
-        const Position null = position.make_null_move();
-        NnueAccumulator null_acc;
-        model->refresh(null, null_acc);
-        CHECK_EQ(null_acc.values, parent.values);
-        CHECK_EQ(model->evaluate(null, null_acc) + model->evaluate(position, parent), 24);
-    }
-    Position missing;
-    missing.clear_board();
-    missing.set_piece(40, Color::Black, PieceType::Pawn);
-    NnueAccumulator missing_acc;
-    model->refresh(missing, missing_acc);
-    CHECK(NnueModel::active_features(missing, Color::Black).front() >= 81 * kNnueFeaturesPerKing);
-}
-
-TEST_CASE(nnue_random_game_incremental) {
-    const auto model = legacy_model();
-    if (!model) return;
-    std::mt19937 rng(42);
-    Position position;
-    NnueAccumulator parent;
-    model->refresh(position, parent);
-    for (int ply = 0; ply < 160; ++ply) {
-        const auto moves = position.generate_legal_moves();
-        if (moves.empty() || position.terminal_status().is_terminal()) break;
-        const auto move = moves[rng() % moves.size()];
-        check_incremental(*model, position, move, parent);
-        const int captured = move.drop ? 0 : position.piece_at(move.to);
-        CHECK(position.do_move(move));
-        model->update(position, move, captured, parent, parent);
-    }
-    NnueAccumulator full;
-    model->refresh(position, full);
-    CHECK_EQ(parent.values, full.values);
-}
+// v3（HalfKA_hm + Pairwise ClippedReLU + 3 層 MLP × 8 バケット + PSQT）
 
 TEST_CASE(nnue_evaluator_switches_models) {
-    const auto model = legacy_model();
+    const auto model = v3_model();
     if (!model) return;
     const Position position = random_game(42, 160);
     NnueAccumulator accumulator;
-    model->refresh(position, accumulator);
+    model->refresh(position, accumulator, nullptr);
     Evaluator evaluator;
     CHECK_EQ(evaluator.id(), 0U);
     evaluator.set_nnue_model(model);
@@ -198,55 +105,15 @@ TEST_CASE(nnue_evaluator_switches_models) {
     CHECK_EQ(evaluator.evaluate(position), evaluate_handcrafted_position(position));
 }
 
-TEST_CASE(nnue_save_load_and_corruption) {
-    const auto model = legacy_model();
-    if (!model) return;
-    const Position position = random_game(42, 160);
-    NnueAccumulator expected;
-    model->refresh(position, expected);
-    std::string error;
-    const TempPath path(".nnue");
-    CHECK_MSG(model->save(path.string(), error), error);
-    const auto restored = NnueModel::load(path.string(), error);
-    CHECK_MSG(restored != nullptr, error);
-    if (restored) {
-        NnueAccumulator loaded;
-        restored->refresh(position, loaded);
-        CHECK_EQ(loaded.values, expected.values);
-        CHECK_EQ(restored->evaluate(position, loaded), model->evaluate(position, expected));
-    }
-    // A bit flip in a valid-size payload must be rejected, not silently used.
-    flip_byte(path.path(), 100);
-    CHECK(!NnueModel::load(path.string(), error));
-    CHECK(error.find("checksum") != std::string::npos);
-    CHECK(model->save(path.string(), error));
-    {
-        std::fstream file(path.path(), std::ios::binary | std::ios::in | std::ios::out);
-        file.seekp(12);  // feature dimension in the format header
-        const char wrong_dimension = 0;
-        file.write(&wrong_dimension, 1);
-    }
-    CHECK(!NnueModel::load(path.string(), error));
-    CHECK(error.find("format") != std::string::npos);
-    {
-        std::ofstream file(path.path(), std::ios::binary | std::ios::trunc);
-        file << "SHIDNN01";
-    }
-    CHECK(!NnueModel::load(path.string(), error));
-    CHECK(!error.empty());
-    std::filesystem::remove(path.path());
-    CHECK(!NnueModel::load(path.string(), error));
-}
-
 // 日本語を含むフォルダーに置いたモデルも読み込める（Windows では幅広文字のパスで開くので、
 // ANSI コードページに依存しない）。パスと文字列の変換（path_to_text と path_from_text）も往復で戻る。
 TEST_CASE(nnue_load_from_non_ascii_directory) {
-    const auto model = legacy_model();
+    const auto model = v3_model();
     if (!model) return;
     namespace fs = std::filesystem;
     std::string error;
     const TempPath saved(".nnue");
-    CHECK_MSG(model->save(saved.string(), error), error);
+    CHECK_MSG(model->save(saved.path(), error), error);
     const TempPath base("-dir");
     const fs::path directory = base.path() / fs::u8path("評価関数 フォルダー");
     std::error_code ec;
@@ -262,39 +129,13 @@ TEST_CASE(nnue_load_from_non_ascii_directory) {
 
 TEST_CASE(nnue_rejects_invalid_parameters) {
     std::string error;
-    NnueParameters invalid;
-    CHECK(!NnueModel::create(std::move(invalid), error));
-    invalid.input_weights.assign(kNnueFeatureCount * kNnueHidden, 0);
-    invalid.input_weights.front() = 5000;
-    CHECK(!NnueModel::create(std::move(invalid), error));
+    NnueV3Parameters empty;
+    CHECK(!NnueModel::create_v3(std::move(empty), error));
+    auto out_of_range = random_v3_parameters(kNnueV3MinL1);
+    out_of_range.ft_weights.front() = 5000;
+    CHECK(!NnueModel::create_v3(std::move(out_of_range), error));
     CHECK(error.find("range") != std::string::npos);
 }
-
-TEST_CASE(nnue_wide_hidden_layer) {
-    // Exercise channels beyond the legacy width through make/unmake, including
-    // a king refresh and a promoted capture. Python tests cover the file ABI.
-    NnueParameters wide_parameters;
-    wide_parameters.hidden = kNnueMaxHidden;
-    wide_parameters.input_weights.resize(kNnueFeatureCount * kNnueMaxHidden);
-    for (std::size_t i = 0; i < wide_parameters.input_weights.size(); ++i)
-        wide_parameters.input_weights[i] = static_cast<std::int16_t>(int(i % 7) - 3);
-    for (int i = 0; i < kNnueMaxHidden; ++i) {
-        wide_parameters.bias[i] = 40;
-        wide_parameters.output_weights[i] = static_cast<std::int16_t>(i % 2 ? -100 : 100);
-    }
-    std::string error;
-    const auto wide = NnueModel::create(std::move(wide_parameters), error);
-    CHECK_MSG(wide != nullptr, error);
-    if (!wide) return;
-    Position test;
-    CHECK(test.set_sfen("4k4/4+p4/4P4/9/9/9/9/9/4K4 b RBGSNL 1"));
-    NnueAccumulator acc;
-    wide->refresh(test, acc);
-    for (const auto& move : test.generate_legal_moves()) check_incremental(*wide, test, move, acc);
-}
-
-// ---------------------------------------------------------------------------
-// v3（HalfKA_hm + Pairwise ClippedReLU + 3 層 MLP × 8 バケット + PSQT）
 
 TEST_CASE(nnue_v3_mirror_symmetry) {
     const auto model = v3_model();
@@ -354,14 +195,14 @@ TEST_CASE(nnue_v3_incremental_finny_and_scalar_parity) {
 }
 
 TEST_CASE(nnue_v3_lazy_accumulator_chain) {
-    // Random 160-ply game testing lazy accumulator chains (skipping plies + null moves + Finny).
+    // Random 160-ply game testing compact NnueEvalState lazy chains (skipping plies + null-move aliasing + 46-bucket Finny).
     const auto model = v3_model();
     if (!model) return;
-    NnueFinnyCache finny;
+    NnueEvalState state;
+    state.reset(model);
     std::mt19937 rng(777);
     Position game;
-    std::vector<NnueAccumulator> stack(65);
-    model->refresh(game, stack[0], &finny);
+    state.refresh(game, 0);
     int sply = 0;
     for (int step = 0; step < 160; ++step) {
         const auto moves = game.generate_legal_moves();
@@ -370,28 +211,28 @@ TEST_CASE(nnue_v3_lazy_accumulator_chain) {
         const int captured = move.drop ? 0 : game.piece_at(move.to);
         CHECK(game.do_move(move));
         if (sply >= 60) {
-            model->refresh(game, stack[0], &finny);
+            state.refresh(game, 0);
             sply = 0;
         } else {
-            model->mark_dirty(game, move, captured, stack[sply + 1]);
+            state.push_move(game, move, captured, sply);
             ++sply;
         }
-        // Deliberately resolve only every 3rd ply (or after a null move) to exercise lazy chains.
+        // Deliberately resolve only every 3rd ply (or after a null move) to exercise lazy chains and null aliasing.
         if (step % 3 != 2) continue;
         if (step % 9 == 8 && sply < 62 && !game.is_in_check(game.side_to_move())) {
             const Position null_pos = game.make_null_move();
-            model->mark_null(stack[sply], stack[sply + 1]);
-            model->ensure_v3(null_pos, stack.data(), sply + 1, &finny);
+            state.push_null(sply);
             NnueAccumulator ref_null;
             model->refresh(null_pos, ref_null, nullptr);
-            CHECK(same_v3_accumulator(stack[sply + 1], ref_null, kNnueV3DefaultL1));
-            CHECK_EQ(model->evaluate(null_pos, stack[sply + 1]), model->evaluate_v3_scalar(null_pos, ref_null));
+            const int expected_null = model->evaluate_v3_scalar(null_pos, ref_null);
+            CHECK_EQ(state.evaluate(null_pos, sply + 1), expected_null);
+            CHECK_EQ(state.evaluate_scalar(null_pos, sply + 1), expected_null);
         }
-        model->ensure_v3(game, stack.data(), sply, &finny);
         NnueAccumulator ref_full;
         model->refresh(game, ref_full, nullptr);
-        CHECK(same_v3_accumulator(stack[sply], ref_full, kNnueV3DefaultL1));
-        CHECK_EQ(model->evaluate(game, stack[sply]), model->evaluate_v3_scalar(game, ref_full));
+        const int expected = model->evaluate_v3_scalar(game, ref_full);
+        CHECK_EQ(state.evaluate(game, sply), expected);
+        CHECK_EQ(state.evaluate_scalar(game, sply), expected);
     }
 }
 
@@ -401,8 +242,8 @@ TEST_CASE(nnue_v3_save_load_and_corruption) {
     const Position game = random_game(777, 160);
     std::string error;
     const TempPath path("-v3.nnue");
-    CHECK_MSG(model->save(path.string(), error), error);
-    const auto loaded = NnueModel::load(path.string(), error);
+    CHECK_MSG(model->save(path.path(), error), error);
+    const auto loaded = NnueModel::load(path.path(), error);
     CHECK_MSG(loaded != nullptr, error);
     if (loaded) {
         CHECK(loaded->is_v3() && loaded->hidden_size() == kNnueV3DefaultL1);
@@ -413,8 +254,28 @@ TEST_CASE(nnue_v3_save_load_and_corruption) {
         CHECK_EQ(model->evaluate(game, a1), loaded->evaluate(game, a2));
     }
     flip_byte(path.path(), 128);
-    CHECK(!NnueModel::load(path.string(), error));
+    CHECK(!NnueModel::load(path.path(), error));
     CHECK(error.find("checksum") != std::string::npos);
+
+    CHECK(model->save(path.path(), error));
+    {
+        std::fstream file(path.path(), std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(12);  // feature dimension in the format header
+        const char wrong_dimension = 0;
+        file.write(&wrong_dimension, 1);
+    }
+    CHECK(!NnueModel::load(path.path(), error));
+    CHECK(error.find("format") != std::string::npos);
+
+    {
+        std::ofstream file(path.path(), std::ios::binary | std::ios::trunc);
+        file << "SHIDNN01";
+    }
+    CHECK(!NnueModel::load(path.path(), error));
+    CHECK(!error.empty());
+
+    std::filesystem::remove(path.path());
+    CHECK(!NnueModel::load(path.path(), error));
 }
 
 TEST_CASE(nnue_v3_rejects_saturating_weights) {
@@ -502,8 +363,8 @@ TEST_CASE(nnue_v4_scalar_parity_and_save_load) {
         model->refresh(game, accumulator, nullptr);
         CHECK_EQ(model->evaluate(game, accumulator), model->evaluate_v3_scalar(game, accumulator));
         const TempPath path("-v4-" + std::to_string(l2) + ".nnue");
-        CHECK_MSG(model->save(path.string(), error), error);
-        const auto loaded = NnueModel::load(path.string(), error);
+        CHECK_MSG(model->save(path.path(), error), error);
+        const auto loaded = NnueModel::load(path.path(), error);
         CHECK_MSG(loaded != nullptr, error);
         if (!loaded) continue;
         NnueAccumulator loaded_acc;
@@ -513,85 +374,44 @@ TEST_CASE(nnue_v4_scalar_parity_and_save_load) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// v5（くりこみ群 RG ベータ関数マルチヘッド）
-
-TEST_CASE(nnue_v5_rg_head_parity_and_save_load) {
-    const Position game = random_game(888, 120);
-    NnueV3Parameters params = random_v3_parameters(128, 32, NnueV3Activation::PairwiseCReLU, 0x55aa1234U);
-    params.has_rg_head = true;
-    for (int b = 0; b < kNnueV3Buckets; ++b) {
-        params.buckets[b].rg_bias = (b - 3) * 8192;
-        for (int i = 0; i < kNnueV3L3; ++i) {
-            params.buckets[b].rg_weights[i] = static_cast<std::int16_t>(((i * 37 + b * 19) % 400) - 200);
+TEST_CASE(nnue_stack_invalidates_root_on_model_switch) {
+    const Position root = random_game(31415, 24);
+    const auto moves = root.generate_legal_moves();
+    CHECK(!moves.empty());
+    Move mv{};
+    for (const Move& candidate : moves) {
+        if (candidate.piece != PieceType::King) {
+            mv = candidate;
+            break;
         }
     }
-    std::string error;
-    const auto model = NnueModel::create_v3(std::move(params), error);
-    CHECK_MSG(model != nullptr, error);
-    if (!model) return;
-    CHECK(model->has_rg_head());
-    NnueAccumulator acc;
-    model->refresh(game, acc, nullptr);
-    int beta_avx = 0;
-    int beta_scalar = 0;
-    const int eval_avx = model->evaluate(game, acc, &beta_avx);
-    const int eval_scalar = model->evaluate_v3_scalar(game, acc, &beta_scalar);
-    CHECK_EQ(eval_avx, eval_scalar);
-    CHECK_EQ(beta_avx, beta_scalar);
+    CHECK(mv.is_valid());
 
-    const TempPath path("-v5-rg.nnue");
-    CHECK_MSG(model->save(path.string(), error), error);
-    const auto loaded = NnueModel::load(path.string(), error);
-    CHECK_MSG(loaded != nullptr, error);
-    if (!loaded) return;
-    CHECK(loaded->has_rg_head());
-    NnueAccumulator loaded_acc;
-    loaded->refresh(game, loaded_acc, nullptr);
-    int beta_loaded = 0;
-    CHECK_EQ(loaded->evaluate(game, loaded_acc, &beta_loaded), eval_scalar);
-    CHECK_EQ(beta_loaded, beta_scalar);
-}
+    Position child = root;
+    MoveUndo undo;
+    child.make_move(mv, undo);
 
-// ---------------------------------------------------------------------------
-// v6（接触秩序変数バケット）および反対手番スワップ評価（テンポ価格）
+    std::string err;
+    const auto model_a = NnueModel::create_v3(
+        random_v3_parameters(128, 32, NnueV3Activation::PairwiseCReLU, 0x11112222U), err);
+    const auto model_b = NnueModel::create_v3(
+        random_v3_parameters(256, 32, NnueV3Activation::PairwiseCReLU, 0x33334444U), err);
+    CHECK(model_a != nullptr && model_b != nullptr);
 
-TEST_CASE(nnue_v6_contact_buckets_and_flipped_parity) {
-    const Position game = random_game(999, 70);
-    NnueV3Parameters params = random_v3_parameters(128, 32, NnueV3Activation::PairwiseCReLU, 0x66bb4321U);
-    params.contact_buckets = true;
-    std::string error;
-    const auto model = NnueModel::create_v3(std::move(params), error);
-    CHECK_MSG(model != nullptr, error);
-    if (!model) return;
-    CHECK(model->uses_contact_buckets());
+    NnueStack stack;
+    stack.reset(model_a);
+    stack.enter_root_child(root, child, mv, undo.captured);
+    (void)stack.evaluate(child, 1);
 
-    NnueAccumulator acc;
-    model->refresh(game, acc, nullptr);
-    const int eval_avx = model->evaluate(game, acc);
-    const int eval_scalar = model->evaluate_v3_scalar(game, acc);
-    const int flip_avx = model->evaluate_flipped(game, acc);
-    const int flip_scalar = model->evaluate_v3_scalar(game, acc, nullptr, true);
-    CHECK_EQ(eval_avx, eval_scalar);
-    CHECK_EQ(flip_avx, flip_scalar);
+    // 同一局面で別モデル（幅も重みも異なる）へ切り替えても、旧ルートアキュムレータが残らないこと。
+    stack.reset(model_b);
+    stack.enter_root_child(root, child, mv, undo.captured);
+    const int eval_after_switch = stack.evaluate(child, 1);
 
-    // 実際に手番だけ反転させた局面で通常評価した値と evaluate_flipped が一致することを検証。
-    Position flipped_pos = game;
-    flipped_pos.make_search_null_move();
-    NnueAccumulator flipped_acc;
-    model->refresh(flipped_pos, flipped_acc, nullptr);
-    CHECK_EQ(flip_avx, model->evaluate(flipped_pos, flipped_acc));
-
-    const TempPath path("-v6-contact.nnue");
-    CHECK_MSG(model->save(path.string(), error), error);
-    const auto loaded = NnueModel::load(path.string(), error);
-    CHECK_MSG(loaded != nullptr, error);
-    if (!loaded) return;
-    CHECK(loaded->uses_contact_buckets());
-    NnueAccumulator loaded_acc;
-    loaded->refresh(game, loaded_acc, nullptr);
-    CHECK_EQ(loaded->evaluate(game, loaded_acc), eval_scalar);
-    CHECK_EQ(loaded->evaluate_flipped(game, loaded_acc), flip_scalar);
+    NnueAccumulator fresh_acc;
+    model_b->refresh(child, fresh_acc, nullptr);
+    const int expected_b = model_b->evaluate(child, fresh_acc);
+    CHECK_EQ(eval_after_switch, expected_b);
 }
 
 }  // namespace

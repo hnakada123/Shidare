@@ -6,19 +6,18 @@ Raw records and the resumable analysis cache stay in the working SQLite database
 """
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 
-from shidare_tools.files import atomic_write, code_fingerprint, connect_database, digest_file, fingerprint
-from shidare_tools.cli import positive
+from shidare_tools.analysis import ANALYSIS_PROFILE, analyze_position, best_record, search_lines
 from shidare_tools.book import write_book
-from shidare_tools.engines import Engine
-from shidare_tools.usi import (LineProcess, ResponseFailure, START_KEY, completed_iteration, key, position_command,
-                               search_record, searchmoves)
+from shidare_tools.cli import positive
+from shidare_tools.files import atomic_write, code_fingerprint, connect_database, digest_file, fingerprint
+from shidare_tools.parallel import WorkerPool
+from shidare_tools.usi import LineProcess, START_KEY, key
 
 START_ROWS = [
     '-KY-KE-GI-KI-OU-KI-GI-KE-KY', '*-HI*****-KA*', '-FU' * 9,
@@ -29,9 +28,6 @@ MOVE_RE = re.compile(r'[+-](?:00|[1-9][1-9])[1-9][1-9](?:FU|KY|KE|GI|KI|KA|HI|OU
 GOOD_ENDINGS = {'%TORYO', '%SENNICHITE', '%JISHOGI', '%KACHI'}
 SCHEMA_VERSION = 1
 ANALYSIS_VERSION = 2
-# 定跡解析の探索条件（ANALYSIS_VERSION のキャッシュと一致させる）。
-ANALYSIS_PROFILE = {'USI_OwnBook': 'false', 'USI_AnalyseMode': 'true', 'USI_LimitStrength': 'false',
-                    'Threads': 1, 'Hash': 16}
 
 
 class Rejected(ValueError):
@@ -215,40 +211,6 @@ def collect_candidates(db, args):
     return candidates[:args.max_positions]
 
 
-def search_lines(executable, profile, position, command):
-    # A fresh process per search makes analysis independent of worker scheduling/TT history.
-    with Engine(executable, profile) as engine:
-        result = engine.go(position, command, timeout=120)
-        if result['failure']:
-            raise ResponseFailure(result['failure'], result['lines'])
-        return [line for line in engine.identity if line.startswith('id name ')], result['lines']
-
-
-def best_record(infos):
-    return search_record(max(infos.values(), key=lambda info: info.score.ordinal))
-
-
-def analyze_position(pos, executable, nodes):
-    position = position_command(pos['history'])
-    identity, lines = search_lines(executable, ANALYSIS_PROFILE, position, f'go nodes {nodes}')
-    _, infos = completed_iteration(lines)
-    if not infos:
-        return {'error': 'incomplete_search', 'engine': identity}
-    discovered = best_record(infos)
-    requested = [e['move'] for e in pos['entries']]
-    moves = sorted(set(requested) | {discovered['pv'][0]})
-    # 比較対象を同じ完了深さで測る。候補探索への置換表の持越しも避ける。
-    _, lines = search_lines(executable, dict(ANALYSIS_PROFILE, MultiPV=len(moves)), position,
-                            f'go nodes {nodes}' + searchmoves(moves))
-    depth, infos = completed_iteration(lines, moves)
-    if depth is None:
-        return {'error': 'incomplete_search', 'engine': identity}
-    return {'engine': identity, 'baseline': best_record(infos),
-            'candidates': {move: search_record(infos[move]) for move in requested},
-            'discovery': discovered, 'comparison_depth': depth,
-            'comparison_moves': moves}
-
-
 def evaluate_holdout(db, exported):
     per_ply = defaultdict(Counter)
     first_misses = Counter()
@@ -314,23 +276,14 @@ def export_book(args):
                 else:
                     pending.append((cache_id, pos))
             print(f'analysis: {len(analyses)} cached, {len(pending)} pending', flush=True)
-            with ThreadPoolExecutor(max_workers=args.workers) as pool:
-                futures = {pool.submit(analyze_position, pos, args.engine, analysis_budget(pos)): (cid, pos['key'])
-                           for cid, pos in pending}
-                try:
-                    for n, future in enumerate(as_completed(futures), 1):
-                        cid, k = futures[future]
-                        result = future.result()
-                        analyses[k] = result
-                        db.execute('INSERT OR REPLACE INTO analysis VALUES (?,?)', (cid, json.dumps(result)))
-                        db.commit()  # Checkpoint each completed position for resuming.
-                        if n % 100 == 0 or n == len(pending):
-                            print(f'analysis {n}/{len(pending)}', flush=True)
-                except BaseException:
-                    # On Ctrl-C or a worker failure, wait only for in-flight searches.
-                    for future in futures:
-                        future.cancel()
-                    raise
+            with WorkerPool(args.workers) as pool:
+                for n, ((cid, pos), result) in enumerate(pool.imap_unordered(
+                        pending, lambda item: analyze_position(item[1], args.engine, analysis_budget(item[1]))), 1):
+                    analyses[pos['key']] = result
+                    db.execute('INSERT OR REPLACE INTO analysis VALUES (?,?)', (cid, json.dumps(result)))
+                    db.commit()  # Checkpoint each completed position for resuming.
+                    if n % 100 == 0 or n == len(pending):
+                        print(f'analysis {n}/{len(pending)}', flush=True)
         exported, provenance = {}, []
         rejected = Counter()
         for pos in candidates:
@@ -364,7 +317,8 @@ def export_book(args):
         content = write_book(provenance, metadata['import_settings']['max_ply'])
         if args.engine and digest_file(args.engine) != engine_hash:
             raise RuntimeError('Engine changed during book generation')
-        report = dict(metadata, code_sha256=code_fingerprint(__file__), export_settings={
+        report = dict(metadata, source_type='corpus', max_ply=metadata['import_settings']['max_ply'],
+                      code_sha256=code_fingerprint(__file__), export_settings={
             'min_count': args.min_count, 'min_pairs': args.min_pairs, 'pair_cap': args.pair_cap,
             'max_positions': args.max_positions, 'max_candidates': args.max_candidates,
             'first_moves': args.first_moves, 'nodes_per_search': args.nodes if args.engine else 0,

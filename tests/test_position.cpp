@@ -1,6 +1,7 @@
 // Position の合法手生成・王手生成・make/unmake を、独立した単純な参照実装と突き合わせる。
 
 #include "position.h"
+#include "search_see.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -553,8 +554,12 @@ TEST_CASE(position_exchange_playouts) {
             if (moves.empty()) break;
             for (const auto& move : moves) {
                 if (position.piece_at(move.to) == 0 && !move.promote) continue;
-                CHECK_MSG(position.static_exchange_eval(move) == reference_exchange(position, move),
+                const int see = position.static_exchange_eval(move);
+                CHECK_MSG(see == reference_exchange(position, move),
                           position.to_sfen() + " " + position.move_to_usi(move));
+                CHECK_MSG(see_ge(position, move, see), position.move_to_usi(move));
+                CHECK_MSG(!see_ge(position, move, see + 1), position.move_to_usi(move));
+                CHECK_MSG(see_ge(position, move, see - 1), position.move_to_usi(move));
             }
             position.do_move(moves[rng() % moves.size()]);
         }
@@ -731,6 +736,103 @@ TEST_CASE(position_magic_bitboards_and_incremental_keys) {
         CHECK_EQ(game.non_pawn_key(Color::Black), nb_before);
         CHECK_EQ(game.non_pawn_key(Color::White), nw_before);
         game.do_move(mv);
+    }
+}
+
+TEST_CASE(position_handicap_entering_king_and_safety_guards) {
+    // 二枚落ち局面（先手飛角1枚ずつ存在、後手飛角各1枚欠損 -> 駒落ちボーナス +10 点）。
+    // 駒総数: 歩18(盤5+先5+後8), 香4(盤1+先3), 桂4(盤1+先3), 銀4(盤1+先1+後2), 金4(盤2+後2), 角1, 飛1。
+    // 後手敵陣（7〜9段目）に後手玉 + 小駒10枚（10点）、後手持駒に金2銀2歩8（12点） -> 素点22点。
+    // 平手規則（CSARule24=31点 / CSARule27=27点）では 22 で宣言不可、
+    // 駒落ち規則（CSARule24H / CSARule27H）では 22 + 10 = 32 >= 31/27 で宣言勝ちが成立する。
+    const std::string sfen = "BR2K4/9/9/9/9/9/4ppppp/ggl1n1s1k/9 w S3N3L5P2g2s8p 1";
+    Position p;
+    CHECK(p.set_sfen(sfen));
+    PositionRules rules;
+    rules.entering_king_rule = EnteringKingRule::CSARule24;
+    p.set_rules(rules);
+    CHECK(!p.can_declare_win());
+    rules.entering_king_rule = EnteringKingRule::CSARule27;
+    p.set_rules(rules);
+    CHECK(!p.can_declare_win());
+    rules.entering_king_rule = EnteringKingRule::CSARule24H;
+    p.set_rules(rules);
+    CHECK(p.can_declare_win());
+    rules.entering_king_rule = EnteringKingRule::CSARule27H;
+    p.set_rules(rules);
+    CHECK(p.can_declare_win());
+
+    // make_move 後の side_to_move_in_check() が history_.back() の古い値に引っ張られないこと。
+    Position check_pos;
+    CHECK(check_pos.set_sfen("4k4/9/4R4/9/9/9/9/9/4K4 b - 1"));
+    CHECK(!check_pos.side_to_move_in_check());
+    const Move giving_check = find_test_move(check_pos, "5c5b");
+    MoveUndo undo;
+    check_pos.make_move(giving_check, undo);
+    CHECK(check_pos.side_to_move_in_check());
+    check_pos.unmake_move(giving_check, undo);
+    CHECK(!check_pos.side_to_move_in_check());
+
+    // Move::is_valid() と hand_count() の境界防御。
+    const Move bad_from_neg{-1, 40, PieceType::Pawn, false, false};
+    const Move bad_from_hi{81, 40, PieceType::Pawn, false, false};
+    const Move bad_drop_promo{-1, 40, PieceType::Pawn, true, true};
+    const Move bad_drop_king{-1, 40, PieceType::King, false, true};
+    CHECK(!bad_from_neg.is_valid());
+    CHECK(!bad_from_hi.is_valid());
+    CHECK(!bad_drop_promo.is_valid());
+    CHECK(!bad_drop_king.is_valid());
+    CHECK_EQ(check_pos.hand_count(Color::Black, PieceType::King), 0);
+    CHECK_EQ(check_pos.hand_count(Color::White, PieceType::Empty), 0);
+
+    // null move 直後の局面へループバックした場合に search_terminal_status が 2 回目反復を検知すること。
+    Position null_loop;
+    CHECK(null_loop.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1"));
+    null_loop.make_search_null_move();
+    const std::array<const char*, 4> loop_moves = {"5a4a", "5i4i", "4a5a", "4i5i"};
+    std::array<Move, 4> ms;
+    std::array<MoveUndo, 4> us;
+    for (int i = 0; i < 4; ++i) {
+        ms[i] = find_test_move(null_loop, loop_moves[i]);
+        null_loop.make_search_move(ms[i], us[i]);
+    }
+    bool repeated = false;
+    const TerminalStatus st = null_loop.search_terminal_status(4, repeated);
+    CHECK(repeated);
+    CHECK_EQ(st.outcome, TerminalOutcome::Draw);
+    CHECK_EQ(st.reason, TerminalReason::Repetition);
+    for (int i = 3; i >= 0; --i) null_loop.unmake_search_move(ms[i], us[i]);
+    null_loop.unmake_search_null_move();
+
+    // 失敗した set_sfen が元の局面を破壊しないこと（原子的ロード）。
+    Position atomic_pos;
+    CHECK(atomic_pos.set_sfen("4k4/9/4R4/9/9/9/9/9/4K4 b P 7"));
+    const std::string before_fail = atomic_pos.to_sfen();
+    CHECK(!atomic_pos.set_sfen("invalid sfen string here"));
+    CHECK_EQ(atomic_pos.to_sfen(), before_fail);
+
+    // SWAR Hand::dominates と Bitboard::fill_occupied_files の基本検証。
+    Hand h1;
+    h1.add(PieceType::Pawn);
+    h1.add(PieceType::Pawn);
+    h1.add(PieceType::Gold);
+    Hand h2;
+    h2.add(PieceType::Pawn);
+    h2.add(PieceType::Gold);
+    CHECK(h1.dominates(h2));
+    CHECK(!h2.dominates(h1));
+    h2.add(PieceType::Silver);
+    CHECK(!h1.dominates(h2));
+    CHECK(!h2.dominates(h1));
+
+    Bitboard pawns;
+    pawns.set(make_square(6, 0));
+    pawns.set(make_square(3, 8));
+    const Bitboard filled = pawns.fill_occupied_files();
+    for (int r = 0; r < kBoardSize; ++r) {
+        CHECK(filled.test(make_square(r, 0)));
+        CHECK(filled.test(make_square(r, 8)));
+        for (int c = 1; c <= 7; ++c) CHECK(!filled.test(make_square(r, c)));
     }
 }
 

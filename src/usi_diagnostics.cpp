@@ -1,102 +1,215 @@
 // USI 拡張コマンド eval（評価値・特徴量・静止探索・学習用局面の診断）。
 
-#include "evaluation.h"
-#include "usi_engine.h"
+#include "usi_diagnostics.h"
+
+#include "search.h"
 #include "usi_protocol.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <ostream>
 #include <string>
+#include <string_view>
 
 namespace shogi {
 
 using namespace usi;
 
-bool UsiEngine::handle_diagnostic_command(const std::string& line) {
-    if (line == "eval sample" || line.rfind("eval sample ", 0) == 0) {
-        stop_search();
-        SearchOptions options = parse_go_options("go " + line.substr(11));
+namespace {
+
+class JsonWriter {
+public:
+    explicit JsonWriter(std::ostream& out) : out_(out) {}
+
+    void write_string(std::string_view s) {
+        out_.put('"');
+        for (char ch : s) {
+            switch (ch) {
+                case '"': out_ << "\\\""; break;
+                case '\\': out_ << "\\\\"; break;
+                case '\b': out_ << "\\b"; break;
+                case '\f': out_ << "\\f"; break;
+                case '\n': out_ << "\\n"; break;
+                case '\r': out_ << "\\r"; break;
+                case '\t': out_ << "\\t"; break;
+                default:
+                    if (static_cast<unsigned char>(ch) < 0x20U) {
+                        static constexpr char kHex[] = "0123456789abcdef";
+                        out_ << "\\u00" << kHex[(ch >> 4) & 0xF] << kHex[ch & 0xF];
+                    } else {
+                        out_.put(ch);
+                    }
+                    break;
+            }
+        }
+        out_.put('"');
+    }
+
+    void write_key(std::string_view key, bool leading_comma = false) {
+        if (leading_comma) out_.put(',');
+        write_string(key);
+        out_.put(':');
+    }
+
+    void write_bool(bool value) { out_ << (value ? "true" : "false"); }
+
+    template <typename Int>
+    void write_int(Int value) { out_ << value; }
+
+    void write_string_array(const std::vector<std::string>& items) {
+        out_.put('[');
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (i) out_.put(',');
+            write_string(items[i]);
+        }
+        out_.put(']');
+    }
+
+    std::ostream& raw() { return out_; }
+
+private:
+    std::ostream& out_;
+};
+
+}  // namespace
+
+bool DiagnosticsRunner::handle(const std::vector<std::string>& tokens,
+                               const Position& position,
+                               bool position_valid,
+                               const Evaluator& evaluator,
+                               const EngineConfig& config,
+                               const std::function<void()>& before_run) {
+    if (tokens.empty() || tokens[0] != "eval") {
+        return false;
+    }
+
+    if (tokens.size() >= 2 && tokens[1] == "sample") {
+        if (before_run) before_run();
+        SearchOptions options = config.parse_go_tokens(tokens, 2, position);
         options.node_limit = options.node_limit ? options.node_limit : 3000;
         std::size_t limit = 64;
         std::uint64_t seed = 1;
-        const auto tokens = split_tokens(line);
         for (std::size_t i = 2; i + 1 < tokens.size(); ++i) {
-            if (tokens[i] == "limit") limit = static_cast<std::size_t>(std::clamp(parse_int(tokens[++i], 64), 1, 1024));
-            else if (tokens[i] == "seed") seed = parse_uint64(tokens[++i], 1);
+            if (tokens[i] == "limit") {
+                limit = static_cast<std::size_t>(std::clamp(parse_int(tokens[++i], 64), 1, 1024));
+            } else if (tokens[i] == "seed") {
+                seed = parse_uint64(tokens[++i], 1);
+            }
         }
         std::atomic_bool stop{false};
-        Search diagnostic(evaluator_);
-        const auto result = position_valid_ ? diagnostic.sample_qsearch_positions(position_, options, stop, limit, seed)
-                                            : EvaluationSamples{};
+        // 通常探索の置換表を汚染しない隔離インスタンス（1 MiB）で診断する。
+        Search diagnostic(evaluator, 1);
+        const auto result = position_valid
+                                ? diagnostic.sample_qsearch_positions(position, options, stop, limit, seed)
+                                : EvaluationSamples{};
         ProtocolOutput out;
-        out << "info string samples {\"nodes\":" << result.nodes
-            << ",\"eligible_positions\":" << result.eligible_positions << ",\"positions\":[";
+        out << "info string samples ";
+        JsonWriter json(out);
+        json.raw() << '{';
+        json.write_key("nodes");
+        json.write_int(result.nodes);
+        json.write_key("eligible_positions", true);
+        json.write_int(result.eligible_positions);
+        json.write_key("positions", true);
+        json.raw() << '[';
         for (std::size_t i = 0; i < result.positions.size(); ++i) {
-            if (i) out << ',';
+            if (i) json.raw() << ',';
             const auto& sample = result.positions[i];
-            out << "{\"sfen\":\"" << sample.sfen << "\",\"score_cp\":" << sample.score_cp
-                << ",\"ply\":" << sample.ply << ",\"moves\":[";
-            for (std::size_t j = 0; j < sample.moves.size(); ++j) {
-                if (j) out << ',';
-                out << '\"' << sample.moves[j] << '\"';
-            }
-            out << "]}";
+            json.raw() << '{';
+            json.write_key("sfen");
+            json.write_string(sample.sfen);
+            json.write_key("score_cp", true);
+            json.write_int(sample.score_cp);
+            json.write_key("ply", true);
+            json.write_int(sample.ply);
+            json.write_key("moves", true);
+            json.write_string_array(sample.moves);
+            json.raw() << '}';
         }
-        out << "]}" << std::endl;
+        json.raw() << "]}" << std::endl;
         return true;
     }
-    if (line == "eval qsearch" || line.rfind("eval qsearch ", 0) == 0) {
-        stop_search();
-        SearchOptions options = parse_go_options("go " + line.substr(12));
+
+    if (tokens.size() >= 2 && tokens[1] == "qsearch") {
+        if (before_run) before_run();
+        SearchOptions options = config.parse_go_tokens(tokens, 2, position);
         options.node_limit = options.node_limit ? options.node_limit : 100000;
         int max_qply = 12;
-        const auto tokens = split_tokens(line);
-        for (std::size_t i = 2; i + 1 < tokens.size(); ++i)
-            if (tokens[i] == "maxply") max_qply = std::clamp(parse_int(tokens[++i], 12), 0, 12);
+        for (std::size_t i = 2; i + 1 < tokens.size(); ++i) {
+            if (tokens[i] == "maxply") {
+                max_qply = std::clamp(parse_int(tokens[++i], 12), 0, 12);
+            }
+        }
         std::atomic_bool stop{false};
-        Search diagnostic(evaluator_);
+        Search diagnostic(evaluator, 1);
         auto result = QsearchResult{};
-        if (position_valid_) result = diagnostic.qsearch_leaf(position_, options, stop, max_qply);
+        if (position_valid) result = diagnostic.qsearch_leaf(position, options, stop, max_qply);
         else result.reason = "invalid_position";
+
         ProtocolOutput out;
-        out << "info string qsearch {\"score_cp\":" << result.score_cp
-            << ",\"leaf_score_cp\":" << result.leaf_score_cp << ",\"pv\":[";
-        for (std::size_t i = 0; i < result.pv.size(); ++i) {
-            if (i) out << ',';
-            out << '\"' << result.pv[i] << '\"';
-        }
-        out << "],\"leaf_sfen\":\"" << result.leaf_sfen << "\",\"leaf_in_check\":"
-            << (result.leaf_in_check ? "true" : "false") << ",\"complete\":"
-            << (result.complete ? "true" : "false") << ",\"terminal\":"
-            << (result.terminal ? "true" : "false") << ",\"nodes\":" << result.nodes
-            << ",\"reason\":\"" << result.reason << "\"}" << std::endl;
+        out << "info string qsearch ";
+        JsonWriter json(out);
+        json.raw() << '{';
+        json.write_key("score_cp");
+        json.write_int(result.score_cp);
+        json.write_key("leaf_score_cp", true);
+        json.write_int(result.leaf_score_cp);
+        json.write_key("pv", true);
+        json.write_string_array(result.pv);
+        json.write_key("leaf_sfen", true);
+        json.write_string(result.leaf_sfen);
+        json.write_key("leaf_in_check", true);
+        json.write_bool(result.leaf_in_check);
+        json.write_key("complete", true);
+        json.write_bool(result.complete);
+        json.write_key("terminal", true);
+        json.write_bool(result.terminal);
+        json.write_key("nodes", true);
+        json.write_int(result.nodes);
+        json.write_key("reason", true);
+        json.write_string(result.reason);
+        json.raw() << '}' << std::endl;
         return true;
     }
-    if (line == "eval features") {
-        stop_search();
-        const auto features = extract_evaluation_features(position_);
+
+    if (tokens.size() == 2 && tokens[1] == "features") {
+        if (before_run) before_run();
+        const auto features = extract_evaluation_features(position);
         ProtocolOutput out;
-        out << "info string eval_features {\"perspective\":\"black\",\"names\":[";
+        out << "info string eval_features ";
+        JsonWriter json(out);
+        json.raw() << '{';
+        json.write_key("perspective");
+        json.write_string("black");
+        json.write_key("names", true);
+        json.raw() << '[';
         for (std::size_t i = 0; i < features.size(); ++i) {
-            if (i) out << ',';
-            out << '\"' << kEvaluationFeatureNames[i] << '\"';
+            if (i) json.raw() << ',';
+            json.write_string(kEvaluationFeatureNames[i]);
         }
-        out << "],\"values\":[";
+        json.raw() << ']';
+        json.write_key("values", true);
+        json.raw() << '[';
         for (std::size_t i = 0; i < features.size(); ++i) {
-            if (i) out << ',';
-            out << features[i];
+            if (i) json.raw() << ',';
+            json.write_int(features[i]);
         }
-        out << "],\"sfen\":\"" << position_.to_sfen() << "\"}" << std::endl;
+        json.raw() << ']';
+        json.write_key("sfen", true);
+        json.write_string(position.to_sfen());
+        json.raw() << '}' << std::endl;
         return true;
     }
-    if (line == "eval") {
-        stop_search();
-        ProtocolOutput{} << "info string eval " << evaluator_.evaluate(position_)
-                         << " hce " << evaluator_.evaluate_handcrafted(position_)
-                         << " progress " << evaluation_progress(position_) << std::endl;
+
+    if (tokens.size() == 1) {
+        if (before_run) before_run();
+        ProtocolOutput{} << "info string eval " << evaluator.evaluate(position)
+                         << " hce " << evaluator.evaluate_handcrafted(position)
+                         << " progress " << evaluation_progress(position) << std::endl;
         return true;
     }
+
     return false;
 }
 

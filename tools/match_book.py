@@ -6,69 +6,44 @@ processes, preserve full move history, and are adjudicated by match_referee.
 """
 import argparse
 from collections import Counter, defaultdict
-from contextlib import ExitStack
 import json
 from pathlib import Path
-import random
 import statistics
-import time
 
-from shidare_tools.files import connect_database, digest_file, fingerprint, frozen_manifest, read_json, write_json
 from shidare_tools.cli import positive
-from shidare_tools.usi import key
 from shidare_tools.engines import Player, Referee
-from shidare_tools.match import SIDES, check_openings, pair_means, play_game as play_moves
-from shidare_tools.stats import paired_interval
+from shidare_tools.files import digest_file, fingerprint, frozen_manifest, read_json, write_json
+from shidare_tools.match import SIDES, check_openings, pair_means
+from shidare_tools.match_runner import play_book_pair_game
+from shidare_tools.openings import collect_exclusions, sample_holdout_openings
 from shidare_tools.parallel import parallel_jobs
+from shidare_tools.stats import paired_interval
+from shidare_tools.usi import key
 
 VERSION = 1
 
 
 def prepare(args):
-    pools = {n: {} for n in (2, 4, 6, 8)}
     exclude_path = getattr(args, 'exclude_openings', None)
-    excluded = {key(o['sfen']) for o in read_json(exclude_path)['openings'] if 'sfen' in o} if exclude_path else set()
-    with connect_database(f'file:{args.work_db.resolve()}?mode=ro', uri=True) as db:
-        metadata = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM metadata')}
-        for game_id, moves_text, sfens_text in db.execute(
-                'SELECT id,moves,sfens FROM games WHERE holdout=1 ORDER BY id'):
-            moves, sfens = moves_text.split(), json.loads(sfens_text)
-            if moves[0] not in ('2g2f', '7g7f', '5g5f'):
-                continue
-            for n, pool in pools.items():
-                if n < len(sfens) and key(sfens[n]) not in excluded:
-                    pool.setdefault(key(sfens[n]), {'moves': moves[:n], 'sfen': sfens[n],
-                                                   'source_game': game_id})
-    rng = random.Random(args.seed)
-    shuffled = {}
-    for n, pool in pools.items():
-        shuffled[n] = [pool[k] for k in sorted(pool)]
-        rng.shuffle(shuffled[n])
-    openings = [{'id': 'startpos', 'group': 'startpos', 'moves': []}]
-    used = set()
-    while len(openings) <= args.pairs:
-        added = False
-        for n, pool in shuffled.items():
-            while pool and key(pool[-1]['sfen']) in used:
-                pool.pop()
-            if pool and len(openings) <= args.pairs:
-                opening = pool.pop()
-                used.add(key(opening['sfen']))
-                opening.update(id=f'holdout_{len(openings):03d}', group='holdout')
-                openings.append(opening)
-                added = True
-        if not added:
-            raise ValueError('Not enough distinct held-out opening positions')
+    excluded_positions, _ = collect_exclusions([exclude_path] if exclude_path else ())
+    openings, corpus, available, selected = sample_holdout_openings(
+        args.work_db,
+        args.pairs,
+        args.seed,
+        prefix_lengths=(2, 4, 6, 8),
+        excluded_positions=excluded_positions,
+        unique_source_games=False,
+    )
     output = {'schema_version': VERSION, 'seed': args.seed, 'pairs': args.pairs,
-              'source_corpus_sha256': metadata['corpus_sha256'],
+              'source_corpus_sha256': corpus,
               'source': 'held-out games only, first move 2g2f/7g7f/5g5f, SFEN-deduplicated',
               'sampling': 'round-robin prefix lengths 2/4/6/8, shuffled unique positions per length; no book-hit or score filter',
-              'available_by_prefix_length': {str(n): len(p) for n, p in pools.items()},
-              'selected_by_prefix_length': dict(Counter(str(len(p['moves'])) for p in openings[1:])),
+              'available_by_prefix_length': available,
+              'selected_by_prefix_length': selected,
               'openings': openings}
     if exclude_path:
         output['excluded_openings_sha256'] = digest_file(exclude_path)
-        output['excluded_position_count'] = len(excluded)
+        output['excluded_position_count'] = len(excluded_positions)
     if args.output.exists() and read_json(args.output) != output:
         raise ValueError('Refusing to replace a different frozen opening suite')
     write_json(args.output, output)
@@ -76,35 +51,16 @@ def prepare(args):
 
 
 def play_game(args, opening, nodes, book_side):
-    game_id = f'{nodes}-{opening["id"]}-{book_side}'
-    started = time.monotonic()
-    with ExitStack() as stack:
-        referee = stack.enter_context(Referee([str(args.referee.resolve())]))
-        players = {side: stack.enter_context(Player(args.engine, args.book if side == book_side else None))
-                   for side in SIDES}
-
-        def search(state, moves):
-            side = state['side']
-            result = players[side].search(moves, nodes)
-            if result['book_hit'] and side != book_side:
-                raise RuntimeError('Control player unexpectedly used a book')
-            result.update(ply=len(moves) + 1, side=side, player='book' if side == book_side else 'no_book')
-            return result, None
-
-        # Illegal moves and resignations abort the run: version-1 game records have no forfeits.
-        game = play_moves(referee, opening['moves'], args.max_plies, search)
-    events = game.events
-    hits = [e['ply'] for e in events if e['book_hit']]
-    misses = [e['ply'] for e in events if e['player'] == 'book' and not e['book_hit']]
-    first_miss = next((ply for ply in misses if hits and ply > hits[0]), None)
-    exit_ply = next((ply for ply in misses if hits and ply > hits[-1]), None)
-    return {'schema_version': VERSION, 'id': game_id, 'opening_id': opening['id'],
-            'group': opening['group'], 'opening_moves': opening['moves'], 'nodes_per_move': nodes,
-            'book_side': book_side, 'book_score': game.score(book_side), 'terminal_reason': game.reason,
-            'final_sfen': game.final['sfen'], 'plies': len(game.moves), 'moves': game.moves,
-            'book_hit_plies': hits, 'first_book_miss_ply': first_miss,
-            'permanent_exit_ply': exit_ply,
-            'elapsed_seconds': round(time.monotonic() - started, 3), 'events': events}
+    return play_book_pair_game(
+        opening=opening,
+        nodes=nodes,
+        book_side=book_side,
+        engine_path=args.engine,
+        book_path=args.book,
+        referee_path=args.referee,
+        max_plies=args.max_plies,
+        schema_version=VERSION,
+    )
 
 
 def run_matches(args):
@@ -121,7 +77,7 @@ def run_matches(args):
               'expected_games': len(suite['openings']) * 2 * len(args.nodes)}
     frozen_manifest(args.output / 'manifest.json', config)
     frozen_manifest(args.output / 'openings.json', suite)
-    jobs = [(o, n, side) for n in args.nodes for o in suite['openings'] for side in ('b', 'w')]
+    jobs = [(o, n, side) for n in args.nodes for o in suite['openings'] for side in SIDES]
     pending = [j for j in jobs if not (args.output / 'games' / f'{j[1]}-{j[0]["id"]}-{j[2]}.json').exists()]
     print(f'matches: {len(jobs)-len(pending)} cached, {len(pending)} pending', flush=True)
     for number, (_, result) in enumerate(parallel_jobs(
@@ -191,7 +147,7 @@ def audit(args):
             for offset in config['offsets']:
                 length = exit_ply - 1 + offset
                 if length >= len(game['moves']):
-                    window['points'][role][str(offset)] = None  # Ended before this sample.
+                    window['points'][role][str(offset)] = None
                     continue
                 history = game['moves'][:length]
                 aid = audit_key(history, manifest['engine_sha256'], args.nodes)
@@ -240,8 +196,6 @@ def exit_statistics(windows):
                 'non_cp_or_missing_score': sum(p.get(offset) is not None and p[offset].get('cp') is None for p in points),
                 'drops_at_least_200_cp': sum(d <= -200 for d in deltas),
                 'drop_rate': sum(d <= -200 for d in deltas) / len(deltas) if deltas else None}
-    # Matched changes are descriptive: the swapped leg has a different opponent
-    # book setting and may follow a different trajectory by the sampling ply.
     paired_changes = defaultdict(list)
     for w in windows:
         b, c = w['points']['book'], w['points']['control_same_color']
@@ -287,7 +241,8 @@ def summarize(output):
         condition = {name: match_statistics([g for g in group if g['group'] == name])
                      for name in ('holdout', 'startpos')}
         if windows is not None:
-            condition['post_exit'] = exit_statistics([w for w in windows if w['nodes_per_move'] == nodes and w['group'] == 'holdout'])
+            condition['post_exit'] = exit_statistics(
+                [w for w in windows if w['nodes_per_move'] == nodes and w['group'] == 'holdout'])
         result['conditions'][str(nodes)] = condition
     write_json(output / 'summary.json', result)
     print(json.dumps({n: r['holdout'] for n, r in result['conditions'].items()}, indent=2), flush=True)

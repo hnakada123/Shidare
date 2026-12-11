@@ -3,12 +3,12 @@
 import argparse
 from pathlib import Path
 
-from shidare_tools.files import digest_file, read_json, write_json
+from shidare_tools.analysis import analyze_position
 from shidare_tools.cli import positive
-from shidare_tools.usi import position_command
 from shidare_tools.engines import Referee, replay
+from shidare_tools.files import digest_file, read_json, write_json
 from shidare_tools.parallel import parallel_jobs
-from build_book import analyze_position
+from shidare_tools.usi import position_command
 
 
 def run(args):

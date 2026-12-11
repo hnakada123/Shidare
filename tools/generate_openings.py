@@ -9,8 +9,9 @@ import json
 from pathlib import Path
 import random
 
-from shidare_tools.files import changed_sources, code_fingerprint, digest_files, option_files
-from shidare_tools.cli import positive
+from shidare_tools.files import (atomic_write_text, changed_sources, code_fingerprint, digest_files,
+                                 option_files, write_json)
+from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.usi import multipv_candidates as candidates, position_command
 from shidare_tools.engines import Referee, Teacher
 from shidare_tools.match import check_openings
@@ -20,10 +21,11 @@ from shidare_tools.teacher_data import position_key
 def generate(args):
     if args.output.exists() or not 0 <= args.min_plies <= args.max_plies or args.margin < 0 or args.max_score < 0:
         raise ValueError('Invalid opening settings or output already exists')
-    if any(option.split('=', 1)[0] == 'MultiPV' for option in args.option):
+    parsed = parse_usi_options(args.option)
+    if 'MultiPV' in parsed:
         raise ValueError('Use --multipv instead of --option MultiPV')
     options = args.option + [f'MultiPV={args.multipv}']
-    files = option_files(dict(option.split('=', 1) for option in options))
+    files = option_files(parse_usi_options(options))
     inputs = [args.engine, args.referee, *args.exclude_openings]
     if args.prefixes:
         inputs.append(args.prefixes)
@@ -90,14 +92,11 @@ def generate(args):
         suite['provenance']['prefixes'] = str(args.prefixes)
     if args.exclude_openings:
         suite['provenance']['excluded_opening_suites'] = list(map(str, args.exclude_openings))
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temp = args.output.with_suffix(args.output.suffix + '.tmp')
     if args.format == 'sfen':
         provenance = json.dumps(suite['provenance'], ensure_ascii=True)
-        temp.write_text('# ' + provenance + '\n' + '\n'.join(sfens) + '\n')
+        atomic_write_text(args.output, '# ' + provenance + '\n' + '\n'.join(sfens) + '\n')
     else:
-        temp.write_text(json.dumps(suite, indent=2) + '\n')
-    temp.replace(args.output)
+        write_json(args.output, suite)
     return suite
 
 

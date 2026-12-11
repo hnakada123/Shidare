@@ -7,17 +7,20 @@ is a budgeted teacher diagnosis, not a proof of optimal play or of a causal bug.
 """
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
 
 from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, fingerprint,
                                  frozen_manifest, option_files, write_json)
-from shidare_tools.cli import positive
+from shidare_tools.cli import parse_usi_options, positive
+from shidare_tools.parallel import WorkerPool
+from shidare_tools.teacher_data import parse_sfen
 from shidare_tools.usi import (Score, compare_scores, completed_iteration, is_book_hit, position_command,
                                searchmoves, significant, teacher_record)
 from shidare_tools.engines import Referee, Teacher, replay, teacher_move_comparison
+
+_PIECE_VALUES = (100, 300, 320, 450, 550, 800, 1000, 550, 550, 550, 550, 950, 1150)
 
 VERSION = 2
 
@@ -54,32 +57,25 @@ def select_error(records, threshold):
 
 
 def position_features(sfen, side):
-    values = {'P': 100, 'L': 300, 'N': 320, 'S': 450, 'G': 550, 'B': 800, 'R': 1000,
-              '+P': 550, '+L': 550, '+N': 550, '+S': 550, '+B': 950, '+R': 1150, 'K': 0}
-    board = []
-    for rank, row in enumerate(sfen.split()[0].split('/')):
-        col, promotion = 0, ''
-        for token in row:
-            if token == '+':
-                promotion = '+'
-            elif token.isdigit():
-                col += int(token)
-            else:
-                owner = 'b' if token.isupper() else 'w'
-                board.append((owner, promotion + token.upper(), rank, col))
-                col += 1
-                promotion = ''
-    material = sum(values[kind] * (1 if owner == side else -1) for owner, kind, _, _ in board)
+    position = parse_sfen(sfen)
+    side_index = 0 if side == 'b' else 1
+    material = sum(_PIECE_VALUES[kind] * (1 if owner == side_index else -1)
+                   for owner, kind, _ in position.board)
     hand_count = 0
-    for count, token in re.findall(r'(\d*)([PLNSGBRplnsgbr])', sfen.split()[2]):
-        n = int(count) if count else 1
-        material += n * values[token.upper()] * (1 if token.isupper() == (side == 'b') else -1)
-        hand_count += n
-    king = next(((r, c) for owner, kind, r, c in board if owner == side and kind == 'K'), None)
-    nearby = sum(owner != side and max(abs(r - king[0]), abs(c - king[1])) <= 2
-                 for owner, kind, r, c in board if kind != 'K') if king else 0
+    for owner in (0, 1):
+        sign = 1 if owner == side_index else -1
+        for kind, count in enumerate(position.hands[owner]):
+            material += count * _PIECE_VALUES[kind] * sign
+            hand_count += count
+    king_sq = position.king_square(side_index)
+    if king_sq is not None:
+        kr, kc = divmod(king_sq, 9)
+        nearby = sum(owner != side_index and max(abs(sq // 9 - kr), abs(sq % 9 - kc)) <= 2
+                     for owner, _, sq in position.board)
+    else:
+        nearby = 0
     return dict(material_cp=material, enemy_pieces_near_king=nearby,
-                board_nonpawn_nonking=sum(kind not in ('P', 'K') for _, kind, _, _ in board),
+                board_nonpawn_nonking=sum(kind != 0 for _, kind, _ in position.board),
                 hand_pieces=hand_count)
 
 
@@ -191,7 +187,7 @@ def run(args):
     match_manifest = json.loads((args.matches / 'manifest.json').read_text())
     sources = digest_files((*paths, args.matches / 'manifest.json', args.teacher, args.referee))
     sources.update(code_fingerprint(__file__))
-    sources.update(option_files(dict(option.split('=', 1) for option in args.option)))
+    sources.update(option_files(parse_usi_options(args.option)))
     manifest = dict(schema_version=VERSION, sources=sources, nodes=args.nodes, compare_nodes=args.compare_nodes,
                     compare_depth=args.compare_depth,
                     threshold_cp=args.threshold, requested_regressions=args.regressions, options=args.option,
@@ -229,8 +225,8 @@ def run(args):
                                   selected_ply=selected['ply'] if selected else None)), flush=True)
             return result
 
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        results = list(pool.map(game_job, losses))
+    with WorkerPool(args.workers) as pool:
+        results = pool.map(losses, game_job)
     if changed_sources(sources):
         raise RuntimeError('Analysis sources changed during execution')
     selected, seen = [], set()

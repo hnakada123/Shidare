@@ -1,6 +1,6 @@
 #include "time_manager.h"
 
-#include "search.h"
+#include "search_params.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,25 +41,25 @@ TimeAllocation allocate_time(const ClockInput& clock, const TimeSettings& settin
     return allocation;
 }
 
-void TimeManager::start(const SearchOptions& options, std::chrono::steady_clock::time_point start_time) {
+void TimeManager::start(const TimeBudget& budget, std::chrono::steady_clock::time_point start_time) {
     start_time_ = start_time;
-    soft_ms_ = options.time_limit_ms;
-    hard_ms_ = options.hard_time_limit_ms;
-    adaptive_ = options.adaptive_time;
-    byoyomi_only_ = options.byoyomi_only;
-    infinite_ = options.infinite;
-    ponder_ = options.ponder;
-    use_state_space_ = options.use_state_space_time;
+    soft_ms_ = budget.soft_ms;
+    hard_ms_ = budget.hard_ms;
+    adaptive_ = budget.adaptive;
+    byoyomi_only_ = budget.byoyomi_only;
+    infinite_ = budget.infinite;
+    ponder_ = budget.ponder;
+    use_state_space_ = budget.use_state_space_time;
     kf_initialized_ = false;
     kf_level_ = 0.0;
     kf_velocity_ = 0.0;
     kf_odd_even_ = 0.0;
     kf_innovation_var_ = 900.0;
-    ponder_hit_time_ = options.ponder_hit_time;
+    ponder_hit_time_ = budget.ponder_hit_time;
 }
 
 void TimeManager::observe_iteration(const IterationSummary& it) {
-    if (!use_state_space_ || it.mate_found || Search::is_decisive_score(it.score_cp)) return;
+    if (!use_state_space_ || it.mate_found || is_decisive_score(it.score_cp)) return;
     const double y = static_cast<double>(it.score_cp);
     const double parity = (it.depth % 2 == 0) ? 1.0 : -1.0;
     if (!kf_initialized_) {

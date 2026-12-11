@@ -227,16 +227,26 @@ class PackageTests(unittest.TestCase):
             import numpy as np
         except ModuleNotFoundError:
             self.skipTest('numpy is not installed (needed to write the sample NNUE file)')
-        import train_nnue as trainer
+        from shidare_tools import nnue_v3
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             nnue = root / 'sample.nnue'
             rng = np.random.default_rng(7)
-            weights = rng.normal(0.0, 0.04, size=(trainer.FEATURES + 1, trainer.HIDDEN)).astype(np.float32)
-            weights[-1] = 0
-            bias = np.linspace(0.3, 0.7, trainer.HIDDEN, dtype=np.float32)
-            output = rng.normal(0.0, 0.1, size=trainer.HIDDEN).astype(np.float32)
-            trainer.export(nnue, weights, bias, output)
+            l1, l2, activation = 64, 32, 'pairwise'
+            fc1_in = nnue_v3.fc1_inputs(l1, activation)
+            weights = dict(
+                ft_bias=rng.uniform(0.05, 0.45, l1),
+                ft_weights=rng.normal(0.0, 0.03, (nnue_v3.FEATURES, l1)),
+                psqt=rng.normal(0.0, 0.02, (nnue_v3.FEATURES, nnue_v3.BUCKETS)),
+                fc1_w=rng.normal(0.0, 0.25, (nnue_v3.BUCKETS, l2, fc1_in)),
+                fc1_b=rng.normal(0.0, 0.05, (nnue_v3.BUCKETS, l2)),
+                fc2_w=rng.normal(0.0, 0.3, (nnue_v3.BUCKETS, nnue_v3.L3, l2)),
+                fc2_b=rng.normal(0.0, 0.05, (nnue_v3.BUCKETS, nnue_v3.L3)),
+                fc3_w=rng.normal(0.0, 0.05, (nnue_v3.BUCKETS, nnue_v3.L3)),
+                fc3_b=rng.normal(0.0, 0.05, nnue_v3.BUCKETS),
+            )
+            net, _, _ = nnue_v3.quantize(weights, activation)
+            nnue_v3.write(nnue, net)
             pkg = root / 'with_nnue.zip'
             args = SimpleNamespace(engine=ENGINE, eval_file=nnue, book=None, redistribution=None,
                                    purpose='release', output=pkg)

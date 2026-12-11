@@ -1,4 +1,4 @@
-// 空間ピグー混雑課金＋獲得免疫結論共有＋ポートフォリオによる常駐並列 df-pn 探索の実装。
+// 空間ピグー混雑課金＋シャード分割共有証明ストア＋ポートフォリオによる常駐並列 df-pn 探索の実装。
 
 #include "tsume_parallel_dfpn.h"
 
@@ -11,6 +11,12 @@ namespace shogi {
 namespace {
 
 constexpr std::size_t kMaxFallbackCache = 2;
+
+std::size_t ceil_pow2(std::size_t v) noexcept {
+    std::size_t p = 1;
+    while (p < v) p *= 2;
+    return p;
+}
 
 bool is_decisive(const TsumeDfpnSearch::Result& res, bool want_line, bool require_exact) {
     using Status = TsumeDfpnSearch::Status;
@@ -37,22 +43,40 @@ TsumeParallelDfpnSearch::TsumeParallelDfpnSearch(int threads, ParallelOptions op
                                                  TsumeDfpnSearch::TableLimits table_limits)
     : thread_count_(std::clamp(threads, 1, kMaxThreads)),
       options_(options),
-      table_limits_(table_limits),
-      results_(static_cast<std::size_t>(thread_count_)) {
-    // 共有レマハブの上限も表規模に応じてスケールする（131K〜2M 件）
-    const std::size_t ref_cap = table_limits_.max_refutations > 0
-                                    ? table_limits_.max_refutations
-                                    : table_limits_.verdict_slots;
-    hub_.set_limits(
-        std::clamp<std::size_t>(table_limits_.max_proofs / 4, tsume_proof::SharedLemmaHub::kMaxSharedProofs,
-                                std::size_t{1} << 21),
-        std::clamp<std::size_t>(ref_cap / 4, tsume_proof::SharedLemmaHub::kMaxSharedRefs,
-                                std::size_t{1} << 21));
+      table_limits_(table_limits) {
+    // thread_count == 1 では run_pooled_single を直接使うため solvers_[0] を無駄確保しない
+    if (thread_count_ <= 1) return;
+
+    const std::size_t ref_slots = table_limits_.max_refutation_slots > 0
+                                      ? table_limits_.max_refutation_slots
+                                      : table_limits_.verdict_slots;
+    const std::size_t ref_entries =
+        table_limits_.max_refutations > 0 ? table_limits_.max_refutations : ref_slots;
+    if (options_.enable_lemma_sharing) {
+        shared_store_.configure(table_limits_.max_proof_slots, table_limits_.max_proofs, ref_slots,
+                                ref_entries);
+    }
+
+    // 並列時のワーカー固有表（Estimate / PathDisproof）はワーカー数で分割し総予算内に収める
+    const std::size_t split_div = ceil_pow2(static_cast<std::size_t>(thread_count_));
+    TsumeDfpnSearch::TableLimits worker_limits = table_limits_;
+    worker_limits.max_estimate_buckets =
+        std::max(tsume_proof::kMinSlots, table_limits_.max_estimate_buckets / split_div);
+    worker_limits.max_path_disproof_slots =
+        std::max(tsume_proof::kMinSlots, table_limits_.max_path_disproof_slots / split_div);
+    worker_limits.initial_estimate_buckets =
+        std::min(worker_limits.initial_estimate_buckets, worker_limits.max_estimate_buckets);
+    worker_limits.initial_path_disproof_slots =
+        std::min(worker_limits.initial_path_disproof_slots, worker_limits.max_path_disproof_slots);
+
+    const bool use_local_conclusions = !options_.enable_lemma_sharing;
+    results_.resize(static_cast<std::size_t>(thread_count_));
+    worker_configs_.resize(static_cast<std::size_t>(thread_count_));
     solvers_.reserve(static_cast<std::size_t>(thread_count_));
     for (int t = 0; t < thread_count_; ++t) {
-        solvers_.emplace_back(table_limits_);
+        solvers_.emplace_back(worker_limits, use_local_conclusions);
     }
-    if (thread_count_ <= 1) return;
+
     configure_workers();
     threads_.reserve(static_cast<std::size_t>(thread_count_));
     try {
@@ -102,30 +126,18 @@ void TsumeParallelDfpnSearch::configure_workers() {
 
     for (int t = 0; t < thread_count_; ++t) {
         const std::size_t idx = static_cast<std::size_t>(t);
-        TsumeDfpnSearch::SearchOptions opts;
-        opts.worker_id = static_cast<std::uint16_t>(t);
-        if (options_.enable_lemma_sharing) {
-            opts.lemma_hub = &hub_;
-            opts.min_share_work = options_.min_share_work;
-            opts.sync_interval_mask = options_.sync_interval_mask;
-        }
-        if (options_.enable_shared_best_plies) {
-            opts.shared_best_plies = &shared_best_plies_;
-        }
-        if (options_.enable_pigou) {
-            opts.congestion = &congestion_;
-            opts.pigou_depth_limit = options_.pigou_depth_limit;
-            opts.pigou_mult = options_.pigou_mult;
-            opts.pigou_add = options_.pigou_add;
-        }
+        tsume_internal::DfpnConfig cfg;
+        cfg.pigou_depth_limit = options_.pigou_depth_limit;
+        cfg.pigou_mult = options_.pigou_mult;
+        cfg.pigou_add = options_.pigou_add;
         if (options_.enable_portfolio) {
-            opts.margin_div = kMargins[idx];
-            opts.attack_pn_variant = kAtkVariants[idx];
-            opts.use_settle_prev_pn_prior = kSettlePriors[idx];
-            opts.unguarded_drop_penalty = kUnguarded[idx];
-            opts.tie_break_seed = kSeeds[idx];
+            cfg.margin_div = kMargins[idx];
+            cfg.attack_pn_variant = kAtkVariants[idx];
+            cfg.use_settle_prev_pn_prior = kSettlePriors[idx];
+            cfg.unguarded_drop_penalty = kUnguarded[idx];
+            cfg.tie_break_seed = kSeeds[idx];
         }
-        solvers_[idx].set_search_options(opts);
+        worker_configs_[idx] = cfg;
     }
 }
 
@@ -165,26 +177,29 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_pooled_single(
             fallback_idle_.pop_back();
         }
     }
-    if (!solver) solver = std::make_unique<TsumeDfpnSearch>(table_limits_);
-    solver->set_use_learned_order(run_options.use_learned_order);
-    solver->set_node_limit(run_options.node_limit);
-    TsumeDfpnSearch::SearchOptions opts;
-    opts.verify_min_length = run_options.verify_min_length;
-    opts.excluded_root_moves = run_options.excluded_root_moves;
-    opts.shared_nodes = run_options.shared_nodes;
-    opts.shared_node_limit = run_options.shared_nodes != nullptr ? run_options.node_limit : 0;
-    opts.progress_depth = run_options.progress_depth;
-    opts.progress_hashfull = run_options.progress_hashfull;
-    opts.progress_best_plies = run_options.progress_best_plies;
-    solver->set_search_options(opts);
+    if (!solver) solver = std::make_unique<TsumeDfpnSearch>(table_limits_, true);
 
-    const tsume_proof::StopGroup stops{{{&aborted_permanently_, &stop, also_stop}}};
-    const Result result =
-        solver->solve_with_stops(position, attacker, max_plies, time_limit_ms, stops, want_line);
+    tsume_internal::DfpnConfig cfg;
+    cfg.use_learned_order = run_options.use_learned_order;
 
-    // 再利用時のポインタ残留を防ぐ
-    solver->set_node_limit(0);
-    solver->set_search_options(TsumeDfpnSearch::SearchOptions{});
+    tsume_internal::SolveRequest req;
+    req.max_plies = max_plies;
+    req.time_limit_ms = time_limit_ms;
+    req.node_limit = run_options.node_limit;
+    req.want_line = want_line;
+    req.verify_min_length = run_options.verify_min_length;
+    req.excluded_root_moves = run_options.excluded_root_moves;
+
+    tsume_internal::SolveObserver obs;
+    obs.stops = tsume_proof::StopGroup{{{&aborted_permanently_, &stop, also_stop}}};
+    obs.shared_nodes = run_options.shared_nodes;
+    obs.shared_node_limit = run_options.shared_nodes != nullptr ? run_options.node_limit : 0;
+    obs.progress_depth = run_options.progress_depth;
+    obs.progress_hashfull = run_options.progress_hashfull;
+    obs.progress_best_plies = run_options.progress_best_plies;
+
+    const Result result = solver->solve_request(position, attacker, cfg, req, obs);
+
     {
         std::lock_guard<std::mutex> lock(fallback_mutex_);
         if (fallback_idle_.size() < kMaxFallbackCache) {
@@ -204,7 +219,6 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
     }
     std::unique_lock<std::mutex> busy_lock(busy_mutex_, std::try_to_lock);
     if (!busy_lock.owns_lock()) {
-        // 別の重い探索が常駐並列プールを使用中なら、再利用単一ソルバスロットで即座に処理する
         return run_pooled_single(position, attacker, max_plies, time_limit_ms, stop, also_stop,
                                  want_line, run_options);
     }
@@ -213,10 +227,11 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
         (also_stop != nullptr && also_stop->load(std::memory_order_relaxed))) {
         Result cancelled;
         cancelled.status = Status::Cancelled;
+        cancelled.termination = TsumeDfpnSearch::TerminationReason::Cancelled;
         return cancelled;
     }
 
-    hub_.clear();
+    if (options_.enable_lemma_sharing) shared_store_.clear();
     congestion_.clear();
     shared_best_plies_.store(tsume_proof::kUnlimited, std::memory_order_relaxed);
     internal_shared_nodes_.store(0, std::memory_order_relaxed);
@@ -225,6 +240,7 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
         local_stop_.store(true, std::memory_order_release);
         Result cancelled;
         cancelled.status = Status::Cancelled;
+        cancelled.termination = TsumeDfpnSearch::TerminationReason::Cancelled;
         return cancelled;
     }
     winner_.store(-1, std::memory_order_relaxed);
@@ -261,6 +277,7 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
 
 TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::collect_result(
     bool want_line, bool require_exact, bool externally_stopped) const {
+    using Term = TsumeDfpnSearch::TerminationReason;
     int chosen = winner_.load(std::memory_order_acquire);
     if (chosen < 0) {
         chosen = 0;
@@ -280,9 +297,30 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::collect_result(
     Result out = results_[static_cast<std::size_t>(chosen)];
     if (externally_stopped && !is_decisive(out, want_line, require_exact)) {
         out.status = Status::Cancelled;
+        out.termination = Term::Cancelled;
+    } else if (!is_decisive(out, want_line, require_exact)) {
+        // 全ワーカーが TableOrDepthLimit で終了した場合のみ exhausted 扱いとする
+        bool all_table_or_depth = true;
+        for (const Result& r : results_) {
+            if (r.termination == Term::Timeout) {
+                out.termination = Term::Timeout;
+                all_table_or_depth = false;
+                break;
+            }
+            if (r.termination == Term::NodeLimit) {
+                out.termination = Term::NodeLimit;
+                all_table_or_depth = false;
+                break;
+            }
+            if (r.termination != Term::TableOrDepthLimit) {
+                all_table_or_depth = false;
+            }
+        }
+        if (all_table_or_depth) out.termination = Term::TableOrDepthLimit;
     }
+
     std::uint64_t total_nodes = 0;
-    std::uint64_t total_discarded = 0;
+    std::uint64_t total_discarded = options_.enable_lemma_sharing ? shared_store_.discarded_count() : 0;
     for (const Result& r : results_) {
         total_nodes += r.nodes;
         total_discarded += r.discarded_verdicts;
@@ -304,38 +342,35 @@ void TsumeParallelDfpnSearch::worker_loop(int worker_index) {
         }
         Result res;
         try {
-            TsumeDfpnSearch::SearchOptions opts = solvers_[idx].search_options();
-            opts.verify_min_length = job_run_options_.verify_min_length;
-            opts.excluded_root_moves = job_run_options_.excluded_root_moves;
-            opts.shared_nodes = job_run_options_.shared_nodes;
-            opts.shared_node_limit =
+            tsume_internal::DfpnConfig cfg = worker_configs_[idx];
+            cfg.use_learned_order = job_run_options_.use_learned_order;
+
+            tsume_internal::SolveRequest req;
+            req.max_plies = job_max_plies_;
+            req.time_limit_ms = job_time_limit_ms_;
+            req.node_limit = job_run_options_.node_limit;
+            req.want_line = job_want_line_;
+            req.verify_min_length = job_run_options_.verify_min_length;
+            req.excluded_root_moves = job_run_options_.excluded_root_moves;
+
+            tsume_internal::SolveObserver obs;
+            obs.stops = tsume_proof::StopGroup{{{&local_stop_, job_stop_, job_also_stop_}}};
+            obs.shared_nodes = job_run_options_.shared_nodes;
+            obs.shared_node_limit =
                 job_run_options_.shared_nodes != nullptr ? job_run_options_.node_limit : 0;
-            opts.progress_depth = job_run_options_.progress_depth;
-            opts.progress_hashfull = job_run_options_.progress_hashfull;
-            opts.progress_best_plies = job_run_options_.progress_best_plies;
-            solvers_[idx].set_search_options(opts);
-            solvers_[idx].set_use_learned_order(job_run_options_.use_learned_order);
-            solvers_[idx].set_node_limit(job_run_options_.node_limit);
-            const tsume_proof::StopGroup stops{{{&local_stop_, job_stop_, job_also_stop_}}};
-            res = solvers_[idx].solve_with_stops(job_pos_, job_attacker_, job_max_plies_,
-                                                 job_time_limit_ms_, stops, job_want_line_);
+            obs.progress_depth = job_run_options_.progress_depth;
+            obs.progress_hashfull = job_run_options_.progress_hashfull;
+            obs.progress_best_plies = job_run_options_.progress_best_plies;
+            if (options_.enable_shared_best_plies) obs.shared_best_plies = &shared_best_plies_;
+            if (options_.enable_pigou) obs.congestion = &congestion_;
+            if (options_.enable_lemma_sharing) obs.shared_store = &shared_store_;
+
+            res = solvers_[idx].solve_request(job_pos_, job_attacker_, cfg, req, obs);
         } catch (...) {
             res = Result{};
         }
-        {
-            TsumeDfpnSearch::SearchOptions clean = solvers_[idx].search_options();
-            clean.verify_min_length = true;
-            clean.excluded_root_moves = nullptr;
-            clean.shared_nodes = nullptr;
-            clean.shared_node_limit = 0;
-            clean.progress_depth = nullptr;
-            clean.progress_hashfull = nullptr;
-            clean.progress_best_plies = nullptr;
-            solvers_[idx].set_search_options(clean);
-            solvers_[idx].set_node_limit(0);
-        }
-        results_[idx] = res;
-        if (is_decisive(res, job_want_line_, job_run_options_.verify_min_length)) {
+        results_[idx] = std::move(res);
+        if (is_decisive(results_[idx], job_want_line_, job_run_options_.verify_min_length)) {
             int expected = -1;
             if (winner_.compare_exchange_strong(expected, worker_index, std::memory_order_acq_rel)) {
                 local_stop_.store(true, std::memory_order_release);

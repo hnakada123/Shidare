@@ -14,18 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
-SDATA_DTYPE = np.dtype([
-    ("pieces", "<u2", 40),
-    ("hands", "u1", (2, 7)),
-    ("king_sq", "i1", 2),
-    ("piece_count", "u1"),
-    ("stm", "u1"),
-    ("wdl", "u1"),
-    ("bucket", "u1"),
-    ("score_cp", "<i2"),
-    ("ply", "<u2"),
-    ("game_id", "<u8"),
-])
+from shidare_tools.files import atomic_write, digest_file, write_json
+from shidare_tools.sdata import SDATA_DTYPE
 
 
 def compute_td_sidecar(
@@ -93,16 +83,15 @@ def compute_td_sidecar(
 
     out = np.empty(n, dtype=np.int16)
     out[order] = td_stm
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.name + ".tmp")
-    out.tofile(tmp)
-    tmp.replace(out_path)
+    atomic_write(out_path, out.tobytes())
 
     delta = np.abs(out.astype(np.float32) - scores)
     mid_mask = (plies >= 25) & (plies <= 75) & (buckets <= 4)
     return {
         "input": str(sdata_path),
+        "input_sha256": digest_file(sdata_path),
         "output": str(out_path),
+        "output_sha256": digest_file(out_path),
         "records": int(n),
         "lam": lam,
         "gate_sigma": gate_sigma,
@@ -121,6 +110,7 @@ def main():
     ap.add_argument("--input", nargs="+", required=True, type=Path, help="Input .sdata file(s)")
     ap.add_argument("--output", type=Path, help="Output .td.i16 path (for single input)")
     ap.add_argument("--out-dir", type=Path, help="Output directory (writes <name>.td.i16 for each input)")
+    ap.add_argument("--manifest", type=Path, help="Optional JSON manifest path recording sidecar provenance")
     ap.add_argument("--lam", type=float, default=0.86, help="Per-ply discount lambda (default 0.86)")
     ap.add_argument("--gate-sigma", type=float, default=320.0, help="Gaussian Retrace gate sigma in cp (default 320)")
     ap.add_argument("--max-jump", type=float, default=600.0, help="Hard Retrace jump cutoff in cp (default 600)")
@@ -134,9 +124,13 @@ def main():
     else:
         raise SystemExit("Provide --output (for a single input) or --out-dir")
 
+    records = []
     for src, dst in pairs:
         stats = compute_td_sidecar(src, dst, args.lam, args.gate_sigma, args.max_jump, args.max_gap)
+        records.append(stats)
         print(json.dumps(stats, ensure_ascii=False), flush=True)
+    if args.manifest:
+        write_json(args.manifest, {"schema_version": 1, "sidecars": records})
 
 
 if __name__ == "__main__":

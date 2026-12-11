@@ -43,8 +43,10 @@ endif()
 # 2 つを同時に動かす解答（tsume_solver.cpp）と、詰み探索が依存する局面実装（position.cpp）を含む。
 # 名前は組み込み側から見た役割を表す。
 add_library(shidare_tsume STATIC
-    src/position.cpp src/tsume.cpp src/tsume_dfpn.cpp src/tsume_parallel_dfpn.cpp
-    src/tsume_proof_table.cpp src/tsume_solver.cpp)
+    src/attacks.cpp src/movegen.cpp src/notation.cpp src/position.cpp src/rules.cpp
+    src/search_see.cpp src/tsume.cpp src/tsume_dfpn.cpp src/tsume_dfpn_core.cpp
+    src/tsume_line_resolver.cpp src/tsume_parallel_dfpn.cpp src/tsume_proof_store.cpp
+    src/tsume_proof_table.cpp src/tsume_session.cpp src/tsume_solver.cpp)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(shidare_tsume PUBLIC src)
 else()
@@ -55,8 +57,10 @@ target_link_libraries(shidare_tsume PUBLIC Threads::Threads)
 
 # 通常探索と評価を本体・単体テストで共有し、同じソースの二重コンパイルを避ける。
 add_library(shidare_search STATIC
-    src/search.cpp src/search_root.cpp src/search_worker.cpp src/search_eval.cpp
-    src/time_manager.cpp src/evaluation.cpp src/nnue.cpp src/path_text.cpp)
+    src/search.cpp src/search_worker.cpp src/search_diagnostics.cpp
+    src/search_eval.cpp src/search_histories.cpp src/move_picker.cpp src/mate_prober.cpp
+    src/transposition.cpp src/time_manager.cpp src/evaluation.cpp src/nnue.cpp
+    src/path_text.cpp src/cpu_time.cpp)
 target_link_libraries(shidare_search PUBLIC shidare_tsume)
 
 # USI の字句・position コマンド・終局理由の表記。本体と対局審判（match_referee）で共有する。
@@ -68,6 +72,7 @@ add_executable(shidare
     src/book.cpp
     src/engine_paths.cpp
     src/usi_bench.cpp
+    src/usi_controller.cpp
     src/usi_diagnostics.cpp
     src/usi_engine.cpp
     src/usi_options.cpp
@@ -106,9 +111,11 @@ if(SHIDARE_BUILD_BOOK_TOOLS)
     target_link_libraries(shidare_match_referee PRIVATE shidare_usi)
     add_executable(shidare_tsume_corpus tools/native/tsume_corpus.cpp)
     target_link_libraries(shidare_tsume_corpus PRIVATE shidare_tsume)
-    add_executable(shidare_datagen tools/native/datagen.cpp)
-    target_link_libraries(shidare_datagen PRIVATE shidare_search)
-    list(APPEND SHIDARE_TARGETS shidare_book_positions shidare_match_referee shidare_datagen shidare_tsume_corpus)
+    add_executable(shidare_datagen tools/native/datagen.cpp tools/native/usi_subprocess.cpp)
+    target_link_libraries(shidare_datagen PRIVATE shidare_search shidare_usi)
+    add_executable(shidare_sdata_tool tools/native/sdata_tool.cpp)
+    target_link_libraries(shidare_sdata_tool PRIVATE shidare_search)
+    list(APPEND SHIDARE_TARGETS shidare_book_positions shidare_match_referee shidare_datagen shidare_sdata_tool shidare_tsume_corpus)
     if(UNIX)
         add_library(shidare_sdata SHARED tools/native/sdata_loader.cpp)
         target_include_directories(shidare_sdata PRIVATE src)

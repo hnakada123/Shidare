@@ -6,8 +6,16 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 
 TOOLS = Path(__file__).resolve().parents[1]
+REPO_ROOT = TOOLS.parent
+
+_PATH_OPTION_NAMES = frozenset({
+    'evalfile', 'evaldir', 'bookfile', 'bookdir', 'nnuefile',
+    'weightsfile', 'modelfile', 'syzygypath', 'openingbook', 'fvfile',
+})
+_PATH_OPTION_SUFFIXES = ('file', 'dir', 'path', 'book', 'nnue', 'model', 'weights')
 
 
 @contextmanager
@@ -39,22 +47,48 @@ def fingerprint(value, compact=True):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=separators).encode()).hexdigest()
 
 
+@contextmanager
+def atomic_temp_path(path):
+    """対象ファイルと同じディレクトリに一意一時パスを確保し、正常終了時に os.replace() で置換する。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='wb', dir=target.parent, prefix=f'.{target.name}.', suffix='.tmp', delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+        yield tmp_path
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def atomic_write(path, data):
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_bytes(data)
-    temporary.replace(path)
+    """一意の一時ファイルに書き出してから os.replace() で原子的に置き換える。"""
+    with atomic_temp_path(path) as tmp_path:
+        tmp_path.write_bytes(data)
+
+
+def atomic_write_text(path, text, encoding='utf-8'):
+    atomic_write(path, text.encode(encoding))
 
 
 def read_json(path):
-    return json.loads(path.read_text())
+    return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
 def write_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
+    atomic_write(path, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
 
 
 def frozen_manifest(path, config):
+    path = Path(path)
     if path.exists() and read_json(path) != config:
         raise ValueError(f'Configuration differs from frozen manifest: {path}')
     write_json(path, config)
@@ -63,7 +97,9 @@ def frozen_manifest(path, config):
 @contextmanager
 def output_lock(path):
     """出力ディレクトリの排他ロック。別プロセスが保持していれば待たずに RuntimeError。"""
-    with path.open('a') as lock:
+    lock_path = Path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a') as lock:
         try:
             if os.name == 'nt':
                 import msvcrt
@@ -75,18 +111,30 @@ def output_lock(path):
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise RuntimeError(f'Another generator is using this output directory: {path.parent}') from None
+            raise RuntimeError(f'Another generator is using this output directory: {lock_path.parent}') from None
         yield
 
 
+def _is_path_option(name):
+    lowered = name.strip().lower()
+    return lowered in _PATH_OPTION_NAMES or lowered.endswith(_PATH_OPTION_SUFFIXES)
+
+
 def option_files(options):
-    paths = {Path(value).resolve() for value in options.values() if Path(value).is_file()}
+    """既知のパス系 USI オプションが指す既存ファイルの {解決済みパス: sha256} を返す。"""
+    paths = set()
+    for name, value in options.items():
+        if not _is_path_option(name) or not isinstance(value, str) or not value:
+            continue
+        candidate = Path(value).expanduser()
+        if candidate.is_file():
+            paths.add(candidate.resolve())
     directory = Path(options.get('EvalDir', '.')).expanduser().resolve()
     if 'EvalDir' in options and directory.is_dir():
         paths.update(p.resolve() for p in directory.rglob('*') if p.is_file()
                      and (p.suffix in ('.bin', '.nnue', '.onnx') or p.name == 'eval'))
     if options.get('EvalFile'):
-        file = Path(options['EvalFile'])
+        file = Path(options['EvalFile']).expanduser()
         file = file if file.is_absolute() else directory / file
         if file.is_file():
             paths.add(file.resolve())
@@ -123,9 +171,25 @@ def _imported_files(path):
                     yield found
 
 
-def code_fingerprint(*entries):
-    """{絶対パス: sha256}: 入口スクリプトと、そこから静的に import される tools/ 配下の全モジュール。
+def normalize_source_key(path):
+    """リポジトリ配下のパスはリポジトリ相対 POSIX パスへ、外部パスは解決済み絶対パスへ正規化する。"""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(resolved)
 
+
+def resolve_source_path(path):
+    """normalize_source_key() のキーまたは絶対パスを実ファイル Path へ戻す。"""
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else (REPO_ROOT / candidate)
+
+
+def code_fingerprint(*entries):
+    """{正規化パス: sha256}: 入口スクリプトと、そこから静的に import される tools/ 配下の全モジュール。
+
+    リポジトリ内のファイルはマシンに依存しない相対 POSIX パスをキーにする。
     関数内の遅延 import も含める。CLI 実行でもテストからの in-process 呼び出しでも同じ結果になるよう、
     sys.modules ではなくソースの AST から閉包を求める。
     """
@@ -135,7 +199,8 @@ def code_fingerprint(*entries):
         if path not in seen:
             seen.add(path)
             pending.extend(_imported_files(path))
-    return {str(path): digest_file(path) for path in sorted(seen)}
+    keyed = sorted((normalize_source_key(path), path) for path in seen)
+    return {key: digest_file(path) for key, path in keyed}
 
 
 def digest_files(paths):
@@ -145,4 +210,4 @@ def digest_files(paths):
 
 def changed_sources(sources):
     """凍結した {パス: sha256} のうち、現在の内容と一致しないパスの一覧。"""
-    return [path for path, digest in sources.items() if digest_file(Path(path)) != digest]
+    return [path for path, digest in sources.items() if digest_file(resolve_source_path(path)) != digest]

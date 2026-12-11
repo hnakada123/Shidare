@@ -12,19 +12,17 @@ Use a sufficiently large, independently sampled held-out opening suite; the smal
 bundled development suite is for functional checks and exploratory comparisons.
 """
 import argparse
-from contextlib import ExitStack
 import math
 from pathlib import Path
 import re
 
+from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, frozen_manifest, option_files,
                                  read_json, write_json)
-from shidare_tools.cli import positive
-from shidare_tools.engines import Referee, SearchPlayer
-from shidare_tools.match import (FORFEITS, SIDES, candidate_summary as summarize, check_openings,
-                                 command_and_deadline, game_id, play_game, sprt_status)
-from shidare_tools.parallel import parallel_jobs
-from validate_matches import verify
+from shidare_tools.match import (SIDES, candidate_summary as summarize, command_and_deadline, game_id, sprt_status)
+from shidare_tools.match_runner import (Participant, TimeControl, play_search_game, run_paired_sprt_batches)
+from shidare_tools.match_validate import verify_match_game
+from shidare_tools.openings import load_openings
 
 VERSION = 2
 CONTROL_OPTIONS = {'Threads', 'Hash', 'USI_Hash', 'MultiPV', 'USI_MultiPV',
@@ -33,90 +31,53 @@ CONTROL_OPTIONS = {'Threads', 'Hash', 'USI_Hash', 'MultiPV', 'USI_MultiPV',
 
 
 def custom_options(values):
-    result = {}
-    for value in values:
-        if '=' not in value or '\n' in value or '\r' in value:
-            raise ValueError('Engine options must be NAME=VALUE without newlines')
-        name, setting = (part.strip() for part in value.split('=', 1))
-        if not name or not setting or name in result or name in CONTROL_OPTIONS:
-            raise ValueError(f'Duplicate, empty or runner-controlled engine option: {name}')
-        path = Path(setting).expanduser()
-        result[name] = str(path.resolve()) if path.is_file() else setting
-    return result
+    return parse_usi_options(
+        values,
+        forbidden=CONTROL_OPTIONS,
+        strip=True,
+        reject_duplicates=True,
+        resolve_files=True,
+        allow_empty_value=False,
+    )
 
 
 def conditions(args):
-    budgets = []
+    controls = []
     if args.movetime:
-        budgets = [{'mode': 'movetime', 'movetime_ms': n, 'key': f'movetime{n}'} for n in args.movetime]
+        for n in args.movetime:
+            for threads in args.threads:
+                controls.append(TimeControl(mode='movetime', movetime_ms=n, threads=threads).to_manifest_dict())
     elif args.time_control:
         base, increment = args.time_control
-        budgets = [{'mode': 'clock', 'base_ms': base, 'increment_ms': increment,
-                    'byoyomi_ms': args.byoyomi, 'key': f'clock{base}+{increment}+{args.byoyomi}'}]
+        for threads in args.threads:
+            controls.append(TimeControl(
+                mode='clock', base_ms=base, increment_ms=increment,
+                byoyomi_ms=args.byoyomi, threads=threads,
+            ).to_manifest_dict())
     else:
-        budgets = [{'mode': 'nodes', 'nodes': n, 'key': str(n)} for n in args.nodes]
-    return [dict(budget, threads=threads,
-                 id=budget['key'] if threads == 1 else f'{budget["key"]}-t{threads}')
-            for budget in budgets for threads in args.threads]
+        for n in args.nodes:
+            for threads in args.threads:
+                controls.append(TimeControl(mode='nodes', nodes=n, threads=threads).to_manifest_dict())
+    return controls
 
 
 def play(args, opening, condition, side):
-    clocks = {color: condition.get('base_ms', 0) for color in SIDES}
-    identities, settings = {}, {}
-    with ExitStack() as stack:
-        referee = stack.enter_context(Referee([str(args.referee.resolve())]))
-        players = {}
-        for color in SIDES:
-            candidate = color == side
-            role = 'candidate' if candidate else 'baseline'
-            players[color] = stack.enter_context(SearchPlayer(
-                args.engine if candidate else args.baseline, condition['threads'], args.hash_mb,
-                args.engine_options if candidate else args.baseline_options))
-            identities[role], settings[role] = players[color].identity, players[color].options
-
-        def search(state, moves):
-            color = state['side']
-            command, deadline, available = command_and_deadline(
-                condition, clocks, color, args.clock_tolerance_ms, args.response_timeout_ms)
-            result = players[color].search(moves, command, deadline)
-            result.update(ply=len(moves) + 1, side=color,
-                          engine='candidate' if color == side else 'baseline',
-                          clock_before_ms=clocks[color] if condition['mode'] == 'clock' else None,
-                          available_ms=available, applied=False)
-            failure = result['failure']
-            if available is not None and result['elapsed_ms'] > available + args.clock_tolerance_ms:
-                failure = 'timeout'
-            if result['book_hit']:
-                # Books invalidate a comparison rather than constitute a playing mistake.
-                raise RuntimeError(f'Unintended book use: {result}')
-            return result, failure
-
-        def accept(result):
-            result['applied'] = True
-            if condition['mode'] == 'clock':
-                color = result['side']
-                clocks[color] = max(0, clocks[color] - result['elapsed_ms']) + condition['increment_ms']
-                result['clock_after_ms'] = clocks[color]
-
-        game = play_game(referee, opening['moves'], args.max_plies, search, accept,
-                         forfeit=lambda result, failure: result.update(failure=failure), forfeits=FORFEITS)
-    return {'schema_version': VERSION, 'id': game_id(condition, opening, side),
-            'opening_id': opening['id'], 'group': opening['group'], 'opening_moves': opening['moves'],
-            'candidate_side': side, 'candidate_score': game.score(side),
-            'condition': condition, 'nodes_per_move': condition.get('nodes'),
-            'plies': len(game.moves), 'moves': game.moves, 'events': game.events,
-            'terminal_reason': game.reason, 'terminal_outcome': game.outcome, 'forfeit_side': game.forfeit_side,
-            'final_sfen': game.final['sfen'], 'identities': identities, 'engine_options': settings}
-
-
-def load_openings(path, referee_path):
-    suite = read_json(path)
-    openings = suite.get('openings', [])
-    if any(not isinstance(opening.get('group'), str) for opening in openings):
-        raise ValueError('Invalid opening group')
-    with Referee([str(referee_path.resolve())]) as referee:
-        check_openings(openings, referee)
-    return suite
+    candidate = Participant('candidate', args.engine, condition['threads'], args.hash_mb,
+                            options=args.engine_options)
+    baseline = Participant('baseline', args.baseline, condition['threads'], args.hash_mb,
+                           options=args.baseline_options)
+    return play_search_game(
+        opening=opening,
+        condition=condition,
+        candidate_side=side,
+        candidate=candidate,
+        baseline=baseline,
+        referee_path=args.referee,
+        max_plies=args.max_plies,
+        clock_tolerance_ms=args.clock_tolerance_ms,
+        response_timeout_ms=args.response_timeout_ms,
+        schema_version=VERSION,
+    )
 
 
 def run(args):
@@ -149,10 +110,6 @@ def run(args):
     if actual - expected:
         raise ValueError('Unexpected cached games in output directory')
     print(f'engine matches: {len(actual)} cached, {len(expected)-len(actual)} pending', flush=True)
-    all_games, statuses = [], {}
-    # Completed pairs are the scheduling, stopping, and bootstrap units. Batches
-    # have a fixed order, including after resume, so optional stopping is not
-    # biased toward whichever color/game happened to finish first.
 
     def play_pair(job):
         opening, config = job
@@ -165,7 +122,7 @@ def run(args):
                 if (game.get('id') != gid or game.get('condition') != config or
                         game.get('opening_id') != opening['id'] or game.get('candidate_side') != side):
                     raise ValueError(f'Cached game metadata mismatch: {gid}')
-                verify(args, game, opening, manifest)
+                verify_match_game(args.referee, game, opening, manifest)
             else:
                 game = play(args, opening, config, side)
                 write_json(path, game)
@@ -173,22 +130,18 @@ def run(args):
             games.append(game)
         return games
 
-    for config in configs:
-        games = []
-        for start in range(0, len(suite['openings']), args.workers):
-            batch = [(o, config) for o in suite['openings'][start:start + args.workers]]
-            completed = {job[0]['id']: result for job, result in parallel_jobs(batch, play_pair, args.workers)}
-            for opening, _ in batch:
-                games.extend(completed[opening['id']])
-            if args.sprt:
-                statuses[config['id']] = sprt_status(games, args.sprt_group, *args.sprt, args.sprt_alpha,
-                                                     args.sprt_beta, args.sprt_min_pairs)
-                write_json(args.output / 'sprt.json', statuses)
-                if statuses[config['id']]['status'] != 'running':
-                    break
-        if args.sprt and statuses[config['id']]['status'] == 'running':
-            statuses[config['id']]['status'] = 'inconclusive'
-        all_games.extend(games)
+    all_games, statuses = run_paired_sprt_batches(
+        configs=configs,
+        openings=suite['openings'],
+        workers=args.workers,
+        play_pair=play_pair,
+        sprt_args=tuple(args.sprt) if args.sprt else None,
+        sprt_group=args.sprt_group,
+        sprt_alpha=args.sprt_alpha,
+        sprt_beta=args.sprt_beta,
+        sprt_min_pairs=args.sprt_min_pairs,
+        sprt_path=args.output / 'sprt.json',
+    )
     for name in ('engine', 'baseline', 'referee', 'openings'):
         if digest_file(getattr(args, name)) != hashes[name + '_sha256']:
             raise RuntimeError(f'{name} changed during matches')

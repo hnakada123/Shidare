@@ -11,8 +11,8 @@ import math
 from pathlib import Path
 import tempfile
 
-from shidare_tools.files import changed_sources, code_fingerprint, connect_database, digest_files
-from shidare_tools.engines import Referee, Teacher
+from shidare_tools.files import changed_sources, code_fingerprint, connect_database, digest_files, write_json
+from shidare_tools.engines import Referee, ShidareDiagnostics, Teacher
 from shidare_tools.teacher_data import position_key, read_rows
 
 
@@ -55,10 +55,7 @@ def run(args):
                 if state['outcome'] != 'none':
                     skipped['terminal'] += 1
                     continue
-                engine.send('position sfen ' + state['sfen'])
-                engine.send('eval')
-                prefix = 'info string eval '
-                value = int(engine.until(prefix, timeout=30)[-1][len(prefix):].split()[0])
+                value = ShidareDiagnostics.eval_static(engine, 'position sfen ' + state['sfen'], timeout=30)
                 value *= 1 if state['side'] == 'b' else -1
                 target = row['score_cp']
                 error = value - target
@@ -82,8 +79,7 @@ def run(args):
     report = dict(schema_version=1, engine=engine.identity, options=options, sources=sources,
                   excluded_files=[str(p.resolve()) for p in args.exclude], skipped=dict(skipped), metrics=metrics,
                   limitation='Static teacher fit on these positions; sigmoid is not calibrated and scores are not Elo')
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + '\n')
+    write_json(args.output, report)
     print(json.dumps(metrics['all']))
     return report
 

@@ -13,8 +13,8 @@
 
 namespace shogi {
 
-// 呼び出し元を含めて N スレッドで実行する再利用可能なワーカー群。
-// run は同期的。同じインスタンスへの並行呼び出し・再帰呼び出しは不可。
+// 呼び出し元を含めて最大 N スレッドで実行する再利用可能なワーカー群。
+// active_workers 引数により、スレッドプールを破棄再生成せず稼働ワーカー数だけを動的に絞れる。
 class ParallelTeam {
 public:
     explicit ParallelTeam(int count) {
@@ -34,8 +34,14 @@ public:
     std::size_t size() const { return threads_.size() + 1; }
 
     void run(std::size_t count, std::function<void(std::size_t, std::size_t)> task) {
+        run(count, size(), std::move(task));
+    }
+
+    void run(std::size_t count, std::size_t active_workers,
+             std::function<void(std::size_t, std::size_t)> task) {
         if (count == 0) return;
-        if (threads_.empty() || count == 1) {
+        const std::size_t workers = std::clamp<std::size_t>(active_workers, 1, size());
+        if (workers <= 1 || count == 1) {
             for (std::size_t i = 0; i < count; ++i) task(i, 0);
             return;
         }
@@ -44,6 +50,7 @@ public:
             task_ = std::move(task);
             per_worker_ = false;
             count_ = count;
+            active_workers_ = workers;
             next_.store(0, std::memory_order_relaxed);
             failed_.store(false, std::memory_order_relaxed);
             error_ = nullptr;
@@ -55,13 +62,17 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return active_ == 0; });
         task_ = {};
-        // 例外が所有する資源を次の run やデストラクターまで保持しない。
         if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     }
 
-    // 各ワーカー（呼び出し元の 0 を含む）で task(worker_index) をちょうど 1 回ずつ実行する。
     void run_all(std::function<void(std::size_t)> task) {
-        if (threads_.empty()) {
+        run_all(size(), std::move(task));
+    }
+
+    // 0 .. active_workers-1 の各ワーカーで task(worker_index) をちょうど 1 回ずつ実行する。
+    void run_all(std::size_t active_workers, std::function<void(std::size_t)> task) {
+        const std::size_t workers = std::clamp<std::size_t>(active_workers, 1, size());
+        if (workers <= 1) {
             task(0);
             return;
         }
@@ -69,6 +80,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             per_worker_task_ = std::move(task);
             per_worker_ = true;
+            active_workers_ = workers;
             failed_.store(false, std::memory_order_relaxed);
             error_ = nullptr;
             active_ = threads_.size();
@@ -109,8 +121,9 @@ private:
             start_.wait(lock, [&] { return exiting_ || generation_ != generation; });
             if (exiting_) return;
             generation = generation_;
+            const bool participate = worker < active_workers_;
             lock.unlock();
-            execute(worker);
+            if (participate) execute(worker);
             lock.lock();
             if (--active_ == 0) done_.notify_one();
         }
@@ -133,7 +146,10 @@ private:
     bool per_worker_ = false;
     std::atomic_size_t next_{0};
     std::atomic_bool failed_{false};
-    std::size_t count_ = 0, active_ = 0, generation_ = 0;
+    std::size_t count_ = 0;
+    std::size_t active_ = 0;
+    std::size_t active_workers_ = 1;
+    std::size_t generation_ = 0;
     bool exiting_ = false;
     std::exception_ptr error_;
 };

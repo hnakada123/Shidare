@@ -1,7 +1,6 @@
 // 探索窓の境界値、再探索、初手制限による置換表への影響を検証する。
 #include "search.h"
 #include "evaluation.h"
-#include "percolation.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -123,17 +122,15 @@ TEST_CASE(search_pruning_option_tt_isolation) {
     SearchOptions ordinary;
     ordinary.max_depth = 3;
     for (int variant = 0; variant < 4; ++variant) {
-        CHECK(Search::set_hash_size_mb(1));
-        Search warm;
-        warm.find_best_move(root, ordinary, stop, [](const SearchInfo&) {});
+        Search search(1);
+        search.find_best_move(root, ordinary, stop, [](const SearchInfo&) {});
+        search.clear_learning();
         SearchOptions changed = ordinary;
         changed.use_reverse_futility = variant != 0 && variant != 3;
         changed.use_null_move = variant != 1 && variant != 3;
         changed.use_qsearch_pruning = variant != 2 && variant != 3;
-        Search probe;
-        const auto cached = probe.find_best_move(root, changed, stop, [](const SearchInfo&) {});
-        CHECK(Search::set_hash_size_mb(1));
-        Search clean;
+        const auto cached = search.find_best_move(root, changed, stop, [](const SearchInfo&) {});
+        Search clean(1);
         const auto fresh = clean.find_best_move(root, changed, stop, [](const SearchInfo&) {});
         CHECK_EQ(cached.score_cp, fresh.score_cp);
         CHECK_EQ(cached.pv, fresh.pv);
@@ -160,14 +157,13 @@ TEST_CASE(search_quiet_mate_beyond_frontier) {
         CHECK(mate.set_sfen("9/9/9/R8/4K4/9/1k2+S4/9/3+N5 b RG2b3g3s3n4l18p 1"));
         CHECK(mate.apply_usi_move("G*9g"));
         CHECK(mate.apply_usi_move("8g8h"));
-        Search search;
+        Search search(1);
         SearchOptions options;
         options.threads = threads;
         options.max_depth = 2;
         options.restrict_searchmoves = true;
         options.searchmoves = {"R*8g"};
         std::atomic_bool stop{false};
-        CHECK(Search::set_hash_size_mb(1));
         const auto result = search.find_best_move(mate, options, stop, [](const SearchInfo&) {});
         CHECK_EQ(Search::mate_distance(result.score_cp), 3);
         CHECK_EQ(result.pv, "R*8g 8h9i 9g9h");
@@ -177,71 +173,20 @@ TEST_CASE(search_quiet_mate_beyond_frontier) {
     }
 }
 
-// Gen2A 自己対局の終盤。5手では詰まず、7手なら全応手を読み切れる。
-TEST_CASE(search_bounded_endgame_mate_probe) {
-    Position root;
-    CHECK(root.set_sfen("lR5nl/3g2k2/1+Npppp1p1/8p/1S2P1g2/PSPP1P2P/1P2K2R1/2S2G2L/L3s1b2 b GN5Pbn 131"));
-    std::atomic_bool stop{false};
-    SearchOptions options;
-    options.use_endgame_mate_probe = true;
-    options.max_depth = 7;
-    options.node_limit = 16384;
-    const auto ignore_info = [](const SearchInfo&) {};
-    for (int threads : {1, 3}) {
-        Search search;
-        options.threads = threads;
-        const auto result = search.find_best_move(root, options, stop, ignore_info);
-        CHECK_EQ(Search::mate_distance(result.score_cp), 7);
-        CHECK(result.nodes <= options.node_limit / 16);
-        Position replay = root;
-        std::istringstream line(result.pv);
-        int plies = 0;
-        for (std::string move; line >> move; ++plies) CHECK(replay.apply_usi_move(move));
-        CHECK_EQ(plies, 7);
-        CHECK(replay.side_to_move_in_check() && !replay.has_legal_move());
-    }
-
-    Search search;
-    options.threads = 1;
-    options.restrict_searchmoves = true;
-    options.searchmoves = {"5g6g"};
-    const auto restricted = search.find_best_move(root, options, stop, ignore_info);
-    CHECK_EQ(root.move_to_usi(restricted.best_move), "5g6g");
-    options.restrict_searchmoves = false;
-
-    options.node_limit = 8;
-    const auto tiny = search.find_best_move(root, options, stop, ignore_info);
-    CHECK(tiny.has_best_move && tiny.nodes <= 8);
-    CHECK(!Search::mate_distance(tiny.score_cp));
-    options.node_limit = 16384;
-
-    PositionRules rules = root.rules();
-    // 6手目の応手の直後に手数引き分けになる場合は、末端の1手詰判定に渡さない。
-    rules.max_moves_to_draw = root.ply_count() + 6;
-    root.set_rules(rules);
-    CHECK(!Search::mate_distance(search.find_best_move(root, options, stop, ignore_info).score_cp));
-    // 上限に達した局面でも王手がかかっていれば局面ルールは詰みを優先する。
-    rules.max_moves_to_draw += 1;
-    root.set_rules(rules);
-    CHECK_EQ(Search::mate_distance(search.find_best_move(root, options, stop, ignore_info).score_cp), 7);
-}
-
 TEST_CASE(search_move_limit_horizon_isolation) {
     // Same board at a different move-limit horizon cannot reuse an exact score.
     {
-        Search search;
+        Search search(1);
         SearchOptions options;
         options.max_depth = 2;
-        options.use_move_hints = true;
         options.restrict_searchmoves = true;
         options.searchmoves = {"7g7f"};
         std::atomic_bool stop{false};
         Position opening, near_limit;
         CHECK(near_limit.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 499"));
-        CHECK(Search::set_hash_size_mb(1));
         search.find_best_move(opening, options, stop, [](const SearchInfo&) {});
         const auto cached = search.find_best_move(near_limit, options, stop, [](const SearchInfo&) {});
-        CHECK(Search::set_hash_size_mb(1));
+        CHECK(search.clear_hash());
         const auto fresh = search.find_best_move(near_limit, options, stop, [](const SearchInfo&) {});
         CHECK(cached.completed_depth == 2 && fresh.completed_depth == 2);
         CHECK(cached.score_cp == 0 && fresh.score_cp == 0);
@@ -258,9 +203,8 @@ TEST_CASE(search_root_options_and_callbacks) {
         options.max_depth = 4;
         options.aspiration_min_depth = 2;
         options.aspiration_window_cp = 1;
-        Search search;
+        Search search(1);
         std::atomic_bool stop{false};
-        CHECK(Search::set_hash_size_mb(1));
         std::vector<SearchInfo> reports;
         const auto result = search.find_best_move(root, options, stop, [&](const SearchInfo& info) {
             reports.push_back(info);
@@ -290,7 +234,7 @@ TEST_CASE(search_root_options_and_callbacks) {
             }
         }
         CHECK(lower && upper);
-        CHECK(Search::set_hash_size_mb(1));
+        CHECK(search.clear_hash());
         SearchOptions full_window = options;
         full_window.aspiration_window_cp = 0;
         const auto reference = search.find_best_move(root, full_window, stop, [](const SearchInfo&) {});
@@ -299,7 +243,7 @@ TEST_CASE(search_root_options_and_callbacks) {
                       " res=" + std::to_string(result.score_cp));
 
         // 境界値の通知直後に止めても、未完了の反復を確定結果にしない。
-        CHECK(Search::set_hash_size_mb(1));
+        CHECK(search.clear_hash());
         int interrupted_depth = 0;
         const auto interrupted = search.find_best_move(root, options, stop, [&](const SearchInfo& info) {
             if (info.score_bound != ScoreBound::Exact) {
@@ -315,7 +259,7 @@ TEST_CASE(search_root_options_and_callbacks) {
         SearchOptions restricted = full_window;
         restricted.restrict_searchmoves = true;
         restricted.searchmoves = {"9g9f"};
-        CHECK(Search::set_hash_size_mb(1));
+        CHECK(search.clear_hash());
         const auto selected = search.find_best_move(root, restricted, stop, [](const SearchInfo&) {});
         CHECK(selected.has_best_move && root.move_to_usi(selected.best_move) == "9g9f");
         const auto unrestricted = search.find_best_move(root, full_window, stop, [](const SearchInfo&) {});
@@ -325,6 +269,11 @@ TEST_CASE(search_root_options_and_callbacks) {
         CHECK(!empty.has_best_move);
     }
 
+    // aspiration_window_cp は std::optional<int> として未指定と明示 30 を区別する。
+    SearchOptions opt_default;
+    CHECK(!opt_default.aspiration_window_cp.has_value());
+    opt_default.aspiration_window_cp = 30;
+    CHECK(opt_default.aspiration_window_cp.has_value() && *opt_default.aspiration_window_cp == 30);
 }
 
 TEST_CASE(search_evaluation_revision_isolation) {
@@ -333,7 +282,7 @@ TEST_CASE(search_evaluation_revision_isolation) {
     {
         Evaluator evaluator;
         evaluator.set_nnue_model(nullptr);
-        Search search(evaluator);
+        Search search(evaluator, 1);
         SearchOptions normal;
         normal.max_depth = 4;
         normal.restrict_searchmoves = true;
@@ -345,7 +294,7 @@ TEST_CASE(search_evaluation_revision_isolation) {
         std::atomic_bool stop{false};
         search.find_best_move(position, normal, stop, [](const SearchInfo&) {});
         const auto cached = search.find_best_move(position, limited, stop, [](const SearchInfo&) {});
-        CHECK(Search::set_hash_size_mb(1));
+        CHECK(search.clear_hash());
         const auto fresh = search.find_best_move(position, limited, stop, [](const SearchInfo&) {});
         CHECK_EQ(cached.score_cp, fresh.score_cp);
         CHECK_EQ(cached.pv, fresh.pv);
@@ -370,20 +319,18 @@ TEST_CASE(search_strength_limit) {
 
     Position root;
     root.set_startpos();
-    Search search;
+    Search search(1);
     std::atomic_bool stop{false};
     SearchOptions strong;
     strong.max_depth = 5;
-    strong.use_move_hints = true;
     search.find_best_move(root, strong, stop, [](const SearchInfo&) {});
     SearchOptions weak;
-    weak.use_move_hints = true;
     weak.limit_strength = true;
     weak.strength = -9;
     // 強い探索の後でも、同じ弱い探索を繰り返しても、深い置換表を流用しない。
     const auto after_strong = search.find_best_move(root, weak, stop, [](const SearchInfo&) {});
     const auto repeated = search.find_best_move(root, weak, stop, [](const SearchInfo&) {});
-    CHECK(Search::set_hash_size_mb(1));
+    CHECK(search.clear_hash());
     const auto fresh = search.find_best_move(root, weak, stop, [](const SearchInfo&) {});
     CHECK(fresh.has_best_move);
     for (const auto& result : {after_strong, repeated}) {
@@ -445,90 +392,7 @@ TEST_CASE(search_qsearch_drop_mate_in_one) {
     }
 }
 
-TEST_CASE(search_science_options_and_percolation) {
-    // 浸透理論: 鉄壁の初期局面より敵駒が肉薄した危険局面の方が有効コンダクタンス・浸透圧ともに大きい。
-    Position safe;
-    Position danger;
-    CHECK(danger.set_sfen("4k4/9/9/9/9/9/4g4/4r4/4K4 b G2S 1"));
-    const float g_safe = percolation::compute_effective_conductance(safe, Color::Black);
-    const float g_danger = percolation::compute_effective_conductance(danger, Color::Black);
-    CHECK(g_danger > g_safe);
-    CHECK(percolation::king_percolation_pressure(danger, Color::Black) >
-          percolation::king_percolation_pressure(safe, Color::Black));
-
-    // 各科学探索オプションが単一スレッドで決定的に完走し、4T レプリカ交換も合法手を返す。
-    Position root;
-    CHECK(root.apply_usi_move("7g7f"));
-    CHECK(root.apply_usi_move("3c3d"));
-    for (int mode = 0; mode < 4; ++mode) {
-        Search s1;
-        Search s2;
-        s1.set_private_hash_mb(2);
-        s2.set_private_hash_mb(2);
-        SearchOptions opts;
-        opts.node_limit = 4000;
-        opts.use_precision_correction = (mode == 0);
-        opts.use_eligibility_history = (mode == 1);
-        opts.use_free_energy_root = (mode == 2);
-        opts.use_percolation_pruning = (mode == 3);
-        std::atomic_bool stop{false};
-        const auto r1 = s1.find_best_move(root, opts, stop, [](const SearchInfo&) {});
-        const auto r2 = s2.find_best_move(root, opts, stop, [](const SearchInfo&) {});
-        CHECK(r1.has_best_move && r2.has_best_move);
-        CHECK_EQ(root.move_to_usi(r1.best_move), root.move_to_usi(r2.best_move));
-        CHECK_EQ(r1.score_cp, r2.score_cp);
-    }
-    {
-        Search smp;
-        smp.set_private_hash_mb(2);
-        SearchOptions opts;
-        opts.threads = 4;
-        opts.node_limit = 8000;
-        opts.use_replica_tempering = true;
-        std::atomic_bool stop{false};
-        const auto r = smp.find_best_move(root, opts, stop, [](const SearchInfo&) {});
-        CHECK(r.has_best_move);
-        CHECK(root.is_legal_move(r.best_move));
-    }
-}
-
-// 終盤の小型 df-pn 延長プローブ（9〜15手詰）と、手数上限・千日手履歴の規則整合を検証する。
-TEST_CASE(search_endgame_dfpn_probe_and_rule_safety) {
-    // 5手・7手では詰まないが 9 手で詰む実戦終盤局面
-    Position root;
-    CHECK(root.set_sfen("lg1s1S1gk/4p+N3/1p3pnpg/p1B3p2/1+R7/8L/P1K1PP2L/1P7/L6+b1 b R2S2N7Pgp 147"));
-    std::atomic_bool stop{false};
-    SearchOptions options;
-    options.use_endgame_mate_probe = true;
-    options.max_depth = 15;
-    options.node_limit = 16384;
-    const auto ignore_info = [](const SearchInfo&) {};
-
-    Search search;
-    search.set_private_hash_mb(2);
-    const auto res = search.find_best_move(root, options, stop, ignore_info);
-    CHECK_EQ(Search::mate_distance(res.score_cp), 9);
-    CHECK(res.nodes <= options.node_limit / 16);
-    {
-        Position replay = root;
-        std::istringstream line(res.pv);
-        int plies = 0;
-        for (std::string mv; line >> mv; ++plies) CHECK(replay.apply_usi_move(mv));
-        CHECK_EQ(plies, 9);
-        CHECK(replay.side_to_move_in_check() && !replay.has_legal_move());
-    }
-
-    // 手数制限が 8 手先なら 9 手詰は採用せず、9 手先なら採用する。
-    PositionRules rules = root.rules();
-    rules.max_moves_to_draw = root.ply_count() + 8;
-    root.set_rules(rules);
-    const auto limited = search.find_best_move(root, options, stop, ignore_info);
-    CHECK(!Search::mate_distance(limited.score_cp));
-    rules.max_moves_to_draw = root.ply_count() + 9;
-    root.set_rules(rules);
-    const auto exact_limit = search.find_best_move(root, options, stop, ignore_info);
-    CHECK_EQ(Search::mate_distance(exact_limit.score_cp), 9);
-
+TEST_CASE(search_position_threefold_in_history) {
     // 同一局面の履歴回数検出（2 回以下は false、3 回出現で true）。
     Position rep;
     CHECK(!rep.has_threefold_in_history());

@@ -53,7 +53,7 @@
     <ul class="home-facts">
       <li><span class="fact-value">C++17</span><span class="fact-label">外部ライブラリ不要</span></li>
       <li><span class="fact-value">1〜128</span><span class="fact-label">探索スレッド数</span></li>
-      <li><span class="fact-value">v1〜v6</span><span class="fact-label">読み込める NNUE の版</span></li>
+      <li><span class="fact-value">v3 / v4</span><span class="fact-label">読み込める NNUE の版</span></li>
       <li><span class="fact-value">GPL-3.0</span><span class="fact-label">ソースコードのライセンス</span></li>
     </ul>
   </div>
@@ -67,7 +67,7 @@
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="5.5" r="2"/><circle cx="5" cy="12" r="2"/><circle cx="5" cy="18.5" r="2"/><circle cx="19" cy="8.5" r="2"/><circle cx="19" cy="15.5" r="2"/><path d="M7 5.5l10 3M7 5.5l10 10M7 12l10-3.5M7 12l10 3.5M7 18.5l10-10M7 18.5l10-3"/></svg></span>
         <h3>NNUE と HCE の評価関数</h3>
-        <p>既定は手作り評価関数（HCE）で、10 成分の係数を教師データから調整できます。NNUE は玉位置を条件とする量子化ネットワークで、単層の v1/v2 に加え、多層の v3（<code>HalfKA_hm</code>・Pairwise CReLU・8 位相バケット・PSQT）・v4（SCReLU・可変 <code>l2</code>）および実験用の v5/v6 を読み込みます。探索中は差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD で推論を速めます。</p>
+        <p>既定は手作り評価関数（HCE）で、10 成分の係数を教師データから調整できます。NNUE は玉位置を条件とする多層量子化ネットワークで、v3（<code>HalfKA_hm</code>・Pairwise CReLU・8 位相バケット・PSQT）および v4（SCReLU・可変 <code>l2</code>）を読み込みます。探索中は差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD で推論を速めます。</p>
         <ul class="tag-list"><li><code>EvalFile</code></li><li><code>EvalWeights</code></li><li><code>SHIDNN01</code></li></ul>
       </li>
       <li class="feature">
@@ -97,7 +97,7 @@
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M17.9 3v3.6h-3.6M6.1 21v-3.6h3.6"/></svg></span>
         <h3>教師生成・学習・比較対局</h3>
-        <p>外部の USI 教師や、C++ 製の自己対局生成器 <code>shidare_datagen</code> で教師データを作り、Retrace TD(λ) サイドカー（<code>build_td_sidecars.py</code>）と合わせて CPU（NumPy）または GPU（PyTorch CUDA）で NNUE を学習します。候補は先後を入れ替えた比較対局と SPRT で評価し、棋譜と集計は検証器で確かめ直します。</p>
+        <p>外部の USI 教師や、C++ 製の自己対局生成器 <code>shidare_datagen</code> で教師データを作り、Retrace TD(λ) サイドカー（<code>build_td_sidecars.py</code>）と合わせて GPU（PyTorch CUDA）で NNUE v3/v4 を学習します。候補は先後を入れ替えた比較対局と SPRT で評価し、棋譜と集計は検証器で確かめ直します。</p>
         <ul class="tag-list"><li><code>shidare_datagen</code></li><li><code>train_nnue_gpu.py</code></li><li><code>match_search.py</code></li></ul>
       </li>
     </ul>
@@ -115,11 +115,11 @@
         </thead>
         <tbody>
           <tr><th scope="row">目標</th><td>ソースを読んで仕組みを学べる最小構成</td><td>棋力の追求</td></tr>
-          <tr><th scope="row">評価関数</th><td>駒得・駒の働き・利き・玉の安全度などを見る簡易な手作り評価</td><td>手作り評価（HCE、10 成分の係数を調整できる）と NNUE（v1〜v6）</td></tr>
+          <tr><th scope="row">評価関数</th><td>駒得・駒の働き・利き・玉の安全度などを見る簡易な手作り評価</td><td>手作り評価（HCE、10 成分の係数を調整できる）と NNUE（v3/v4）</td></tr>
           <tr><th scope="row">探索</th><td>PVS・静止探索・置換表・null move・LMR・SEE・aspiration window</td><td>左の手法に加え、Singular Extension／Multi-Cut・ProbCut・Razoring・LMP・各種枝刈り・王手延長・IIR</td></tr>
           <tr><th scope="row">詰み探索</th><td>反復深化の探索（63 手まで）</td><td>反復深化の探索に加え、証明数探索（df-pn）で長手数の詰みと不詰を確かめる</td></tr>
           <tr><th scope="row">並列探索</th><td>通常探索・詰み確認・詰み探索・<code>perft</code> をスレッドで分担</td><td>深さをずらした Lazy SMP（MultiPV などでは根の手を分担）</td></tr>
-          <tr><th scope="row">教師データと学習</th><td>なし</td><td>教師生成（外部 USI 教師・自己対局）、NNUE の CPU／GPU 学習、HCE の係数調整</td></tr>
+          <tr><th scope="row">教師データと学習</th><td>なし</td><td>教師生成（外部 USI 教師・自己対局）、NNUE（v3/v4）の GPU 学習、HCE の係数調整</td></tr>
         </tbody>
       </table>
     </div>
@@ -196,7 +196,7 @@ readyok</code></pre>
 go mate 5000</code></pre>
     <p class="source-ref">応答</p>
 <pre><code>checkmate 3c5c+ 4d4e 1c4c P*4d 4c4d</code></pre>
-    <p>不詰を証明できたときは <code>checkmate nomate</code>、時間切れでは <code>checkmate timeout</code> を返します。反復深化の探索（63 手まで）と証明数探索（df-pn、255 手まで）を同時に動かし、先に出た結論を使います。</p>
+    <p>不詰を証明できたときは <code>checkmate nomate</code>、時間切れでは <code>checkmate timeout</code> を返します。反復深化の探索（63 手まで）と証明数探索（df-pn、最大 4095 手まで）を同時に動かし、先に出た結論を使います。</p>
   </div>
 </section>
 
@@ -226,7 +226,7 @@ go mate 5000</code></pre>
       </table>
     </div>
     <div class="hero-actions">
-      <a class="button primary" href="options.html">全 39 オプションの詳しい解説を見る</a>
+      <a class="button primary" href="options.html">全 32 オプションの詳しい解説を見る</a>
       <a class="button" href="options.html#tuning">棋力を高める設定・PC 安全上の注意</a>
     </div>
     <p class="more-link">全エンジンオプションの型・既定値・GUI 設定目安は <a href="options.html">エンジンオプション解説</a> に、USI 拡張コマンドや学習手順は <a href="https://github.com/hnakada123/Shidare#readme">README</a> にまとめています。</p>
@@ -249,7 +249,7 @@ go mate 5000</code></pre>
       <ol class="flow-list">
         <li><span class="flow-title"><span class="flow-num">1</span>教師データを作る</span><span class="flow-desc">外部 USI 教師（<code>generate_teacher_batch.py</code>）や自己対局（<code>shidare_datagen</code>）</span></li>
         <li><span class="flow-title"><span class="flow-num">2</span>データを整える</span><span class="flow-desc">重複・左右反転の局面を除き、対局単位で学習と検証に分ける</span></li>
-        <li><span class="flow-title"><span class="flow-num">3</span>学習する</span><span class="flow-desc">CPU の <code>train_nnue.py</code>、GPU の <code>train_nnue_gpu.py</code>（Retrace TD(λ) 併用可）</span></li>
+        <li><span class="flow-title"><span class="flow-num">3</span>学習する</span><span class="flow-desc">GPU の <code>train_nnue_gpu.py</code>（Retrace TD(λ) 併用可）</span></li>
         <li><span class="flow-title"><span class="flow-num">4</span>比較対局で選ぶ</span><span class="flow-desc"><code>match_search.py</code> で先後交換の対局と SPRT</span></li>
         <li><span class="flow-title"><span class="flow-num">5</span>結果を検証する</span><span class="flow-desc"><code>validate_matches.py</code> で棋譜・時計・集計を確かめ直す</span></li>
       </ol>
@@ -268,7 +268,7 @@ go mate 5000</code></pre>
       <li>USI には引き分けを返す <code>bestmove</code> がないため、千日手や持将棋で終局と判定した局面では <code>bestmove resign</code> を返します。</li>
     </ul>
     <ul class="link-grid">
-      <li><a href="options.html"><span class="title">エンジンオプション解説</span><span class="desc">全 39 項目の GUI 設定目安、棋力向上手順、PC 保護の注意</span></a></li>
+      <li><a href="options.html"><span class="title">エンジンオプション解説</span><span class="desc">全 32 項目の GUI 設定目安、棋力向上手順、PC 保護の注意</span></a></li>
       <li><a href="https://github.com/hnakada123/Shidare#readme"><span class="title">README</span><span class="desc">USI コマンド、学習と比較対局の手順</span></a></li>
       <li><a href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/nnue_reinforcement_learning.md"><span class="title">NNUE 強化学習の記録</span><span class="desc">アーキテクチャと Gen 0〜2A の学習・配布手順</span></a></li>
       <li><a href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/gen2b_td_2026_12_07.md"><span class="title">Gen 2B + Retrace TD(λ) 記録</span><span class="desc">3,835 万局面学習と v1.0.2 採用モデル検証</span></a></li>

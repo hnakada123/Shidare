@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fit Shidare's ten HCE weights to black-perspective teacher scores.
 
-Input JSONL is shared with generate_teacher.py/train_nnue.py:
+Input JSONL is shared with generate_teacher.py:
 {"sfen": "...", "score_cp": 123, "source_game": "game-id"}.
 A source game belongs entirely to training or validation. Duplicate positions
 are removed before splitting. The output is a candidate, never auto-installed;
@@ -16,8 +16,8 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import lsq_linear
 
-from shidare_tools.files import digest_file
-from shidare_tools.engines import Engine
+from shidare_tools.files import atomic_write_text, digest_file, write_json
+from shidare_tools.engines import Engine, ShidareDiagnostics
 from shidare_tools.teacher_data import position_key, read_rows, split_by_game
 
 FEATURE_NAMES = ('material', 'piece_square', 'mobility', 'camp', 'hanging',
@@ -29,16 +29,8 @@ class FeatureEngine(Engine):
     label = 'Feature engine'
 
     def extract(self, sfen):
-        self.send('position sfen ' + sfen)
-        self.send('eval features')
-        prefix = 'info string eval_features '
-        lines = self.until(prefix, timeout=30)
-        result = json.loads(lines[-1][len(prefix):])
-        if result.get('perspective') != 'black' or tuple(result.get('names', ())) != FEATURE_NAMES:
-            raise ValueError('Engine evaluation feature schema differs from tuner')
-        if result.get('sfen', '').split() != sfen.split():
-            raise ValueError('Engine rejected or changed the input SFEN: ' + sfen)
-        values = np.asarray(result.get('values', ()), dtype=float)
+        raw_values = ShidareDiagnostics.eval_features(self, sfen, FEATURE_NAMES, timeout=30)
+        values = np.asarray(raw_values, dtype=float)
         if values.shape != (len(FEATURE_NAMES),) or not np.isfinite(values).all():
             raise ValueError('Invalid feature vector returned by engine')
         return values
@@ -87,12 +79,9 @@ def write_weights(path, weights):
     if (values.shape != (len(FEATURE_NAMES),) or not np.isfinite(values).all() or
             np.any(values < 0) or np.any(values > 4)):
         raise ValueError('Weights must contain ten finite coefficients in [0, 4]')
-    path.parent.mkdir(parents=True, exist_ok=True)
     text = 'SHIDARE_HCE 1\n' + ''.join(f'{name} {value:.17g}\n'
                                      for name, value in zip(FEATURE_NAMES, values))
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(text)
-    temporary.replace(path)
+    atomic_write_text(path, text)
 
 
 def tune(args):
@@ -133,7 +122,7 @@ def tune(args):
                   fitted=dict(training=metrics(~validation, weights), validation=metrics(validation, weights)),
                   limitations=['Teacher-score fit only; playing strength needs paired matches',
                                'Validation data is evaluated but never used to fit the weights'])
-    report_path.write_text(json.dumps(report, indent=2) + '\n')
+    write_json(report_path, report)
     print(json.dumps(report, indent=2))
     return report
 

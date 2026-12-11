@@ -1,11 +1,13 @@
 #pragma once
 
-// USI オプションの宣言。名前・型・既定値・範囲と、値を受け取ったときの処理を 1 か所にまとめ、
-// usi への応答（option name ...）と setoption の両方がこの表を使う。
+// USI オプションレジストリ。コンストラクタで 1 回だけ構築し、
+// usi 応答と O(1) の setoption 適用・無効化ポリシー・combo 厳密検証を一元管理する。
 
 #include <cstddef>
 #include <functional>
+#include <ostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shogi::usi {
@@ -29,31 +31,60 @@ inline constexpr const char* kNoBook = "no_book";
 
 enum class OptionType { Check, Spin, Combo, String };
 
+// オプション適用前後に必要な探索状態への影響。
+enum class InvalidationPolicy {
+    None,         // 次の go から自然に反映
+    StopSearch,   // 実行中の探索を止めてから適用
+    ClearSearch,  // 探索を止めて適用した後、置換表と履歴を消去
+};
+
 struct Option {
     std::string name;
     OptionType type = OptionType::String;
     std::string default_value;
-    long long min = 0;               // spin の範囲
+    std::function<std::string()> dynamic_default;  // 設定時は usi 応答で現在値を既定値欄に出す
+    long long min = 0;                             // spin の範囲
     long long max = 0;
-    std::vector<std::string> vars;   // combo の選択肢
-    bool listed = true;              // false なら usi には出さず setoption だけで受け付ける別名
-    std::function<void(const std::string& value)> apply;  // setoption の value 以降の文字列を受け取る
+    std::vector<std::string> vars;                 // combo の許可値
+    bool listed = true;                            // false なら usi には出さず setoption のみ受理
+    InvalidationPolicy invalidation = InvalidationPolicy::None;
+    std::function<void(const std::string& value)> apply;
 };
 
-// check: true/1 と false/0 以外は既定値として扱う。
-Option check_option(std::string name, bool default_value, std::function<void(bool)> apply);
-// spin: 読めない値は既定値とし、範囲に収めてから渡す。
-Option spin_option(std::string name, int default_value, int min, int max, std::function<void(int)> apply);
+Option check_option(std::string name, bool default_value, std::function<void(bool)> apply,
+                    InvalidationPolicy invalidation = InvalidationPolicy::None);
+Option spin_option(std::string name, int default_value, int min, int max, std::function<void(int)> apply,
+                   InvalidationPolicy invalidation = InvalidationPolicy::None);
 Option spin_option_i64(std::string name, long long default_value, long long min, long long max,
-                       std::function<void(long long)> apply);
+                       std::function<void(long long)> apply,
+                       InvalidationPolicy invalidation = InvalidationPolicy::None);
+// combo: vars に含まれない値は無視する（厳密検証）。
 Option combo_option(std::string name, std::string default_value, std::vector<std::string> vars,
-                    std::function<void(const std::string&)> apply);
-Option string_option(std::string name, std::string default_value, std::function<void(const std::string&)> apply);
-// 同じ処理を別の名前で受け付ける。
+                    std::function<void(const std::string&)> apply,
+                    InvalidationPolicy invalidation = InvalidationPolicy::None);
+Option string_option(std::string name, std::string default_value, std::function<void(const std::string&)> apply,
+                     InvalidationPolicy invalidation = InvalidationPolicy::None);
 Option alias_option(std::string name, Option target, bool listed);
 
 // usi コマンドへ返す "option name ..." の 1 行（改行なし）。
 std::string option_line(const Option& option);
-const Option* find_option(const std::vector<Option>& options, const std::string& name);
+
+class OptionRegistry {
+public:
+    void add(Option option);
+    void add_alias(std::string alias_name, const std::string& target_name, bool listed);
+
+    const Option* find(const std::string& name) const;
+    bool apply(const std::string& name, const std::string& value,
+               const std::function<void(InvalidationPolicy)>& before_apply,
+               const std::function<void(InvalidationPolicy)>& after_apply) const;
+
+    void write_usi_options(std::ostream& out) const;
+    const std::vector<Option>& all() const { return options_; }
+
+private:
+    std::vector<Option> options_;
+    std::unordered_map<std::string, std::size_t> index_by_name_;
+};
 
 }  // namespace shogi::usi

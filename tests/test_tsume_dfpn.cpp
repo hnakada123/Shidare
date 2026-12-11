@@ -1294,6 +1294,103 @@ TEST_CASE(dfpn_ultra_deep_search_and_memory_scaling) {
         CHECK(follow.exact);
         CHECK_EQ(follow.plies, 5);
     }
+
+    // 5) MultiPV / excluded_root_moves が内層プライの最短化・手順復元に誤伝播しないこと
+    {
+        std::atomic_bool stop{false};
+        // 3手詰みの手順中にルートで除外した手（G*5b）と同一の手が内層（3手目）で必要になる局面。
+        // 4k4/9/4K4/9/9/9/9/9/9 b 2G 1:
+        // 初手 G*5b (1手詰み) を除外しても、初手 G*4b -> 5a6a -> G*5b (3手詰み) 等で
+        // 3手目の G*5b が除外されず正しく手順復元できること。
+        const Position pos = load("4k4/9/4K4/9/9/9/9/9/9 b 2G 1");
+        const auto excluded_move = pos.parse_usi_move("G*5b");
+        CHECK(excluded_move.has_value());
+        std::vector<Move> excluded = {*excluded_move};
+        Dfpn solver;
+        Dfpn::SearchOptions opts;
+        opts.excluded_root_moves = &excluded;
+        solver.set_search_options(opts);
+        const auto res = solver.solve_line(pos, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(res.status, Status::Mate);
+        CHECK(res.exact);
+        CHECK(!res.line.empty());
+        CHECK(res.line.front() != *excluded_move);
+        CHECK(valid_mate_line(pos, Color::Black, res.line));
+    }
+}
+
+// Phase 3C 契約: 全チェイン被支配除去・異攻方分離・シャード共有ストア並列整合性
+TEST_CASE(dfpn_shared_store_dominance_unlink_and_attacker_isolation) {
+    // 1) 全チェイン被支配除去: 複数の非比較エントリを 1 件のより強い結論で全除去しても破損しない
+    {
+        tsume_proof::ProofChainStore store;
+        store.configure(64, 64, 64);
+        store.reset();
+        const std::uint64_t board = 0x1122334455667788ULL;
+        tsume_proof::Hand h_gold;
+        h_gold.set(4, 1);  // 金1
+        tsume_proof::Hand h_silver;
+        h_silver.set(3, 1);  // 銀1
+        tsume_proof::Hand h_rook;
+        h_rook.set(6, 1);  // 飛1
+        tsume_proof::Hand h_empty;
+
+        CHECK(store.store({board, h_gold}, h_gold, 5, 10));
+        CHECK(store.store({board, h_silver}, h_silver, 5, 10));
+        CHECK(store.store({board, h_rook}, h_rook, 5, 10));
+        CHECK_EQ(store.live_count(), std::size_t{3});
+
+        // 持駒不要・3 手詰みで全 3 件を支配 -> ゾンビ残留ゼロで live_count == 1
+        bool stored_new = false;
+        CHECK(store.store({board, h_empty}, h_empty, 3, 20, &stored_new));
+        CHECK(stored_new);
+        CHECK_EQ(store.live_count(), std::size_t{1});
+        const tsume_proof::Proof* found = store.find({board, h_gold}, 5);
+        CHECK(found != nullptr && found->length == 3 && found->hand == h_empty);
+    }
+
+    // 2) SharedProofStore の並列同時書き込み・読み出し・固定予算インライン退避
+    {
+        tsume_proof::SharedProofStore shared;
+        shared.configure(4096, 4096, 4096, 4096);
+        shared.clear();
+        std::vector<std::thread> threads;
+        for (int tid = 0; tid < 4; ++tid) {
+            threads.emplace_back([&shared, tid]() {
+                tsume_proof::Hand h;
+                h.set(0, 1);
+                for (std::uint64_t i = 1; i <= 2000; ++i) {
+                    const std::uint64_t b = (i * 0x9E3779B97F4A7C15ULL) ^ static_cast<std::uint64_t>(tid + 1);
+                    shared.store_proof({b, h}, h, static_cast<int>((i % 31) + 1), i);
+                    shared.store_refutation({b ^ 0x55AAULL, h}, h, (i & 1) != 0,
+                                            static_cast<int>((i % 15) + 1), i);
+                    tsume_proof::Proof p;
+                    tsume_proof::Refutation r;
+                    (void)shared.find_conclusion({b, h}, 31, p, r);
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        CHECK(shared.proof_count() > 0);
+        CHECK(shared.refutation_count() > 0);
+        CHECK(shared.discarded_count() > 0);
+    }
+
+    // 3) keep_conclusions_across_solves で先手攻め／後手攻めを切り替えても結論が交差汚染しない
+    {
+        std::atomic_bool stop{false};
+        Dfpn solver;
+        Dfpn::SearchOptions opts = solver.search_options();
+        opts.keep_conclusions_across_solves = true;
+        solver.set_search_options(opts);
+        const Position white_mate = load("9/9/9/9/9/9/1g7/2g6/K8 w r 1");
+        const auto w_res = solver.solve(white_mate, Color::White, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(w_res.status, Status::Mate);
+        CHECK_EQ(w_res.plies, 1);
+        // 同じ盤面（後手番）を先手攻めとして評価すると、後手玉が存在せず不詰になる
+        const auto b_res = solver.solve(white_mate, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(b_res.status, Status::NoMate);
+    }
 }
 
 }  // namespace

@@ -6,15 +6,15 @@ each root move and compares the child positions at a common completed depth;
 regret is a finite-search estimate, not a proof of an objectively best move.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import statistics
 
-from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, frozen_manifest,
-                                 option_files, write_json)
-from shidare_tools.cli import positive
-from shidare_tools.engines import Referee, Teacher, teacher_move_comparison
+from shidare_tools.files import (atomic_write_text, changed_sources, code_fingerprint, digest_file, digest_files,
+                                 frozen_manifest, option_files, write_json)
+from shidare_tools.cli import parse_usi_options, positive
+from shidare_tools.engines import Referee, ShidareDiagnostics, Teacher, teacher_move_comparison
+from shidare_tools.parallel import WorkerPool
 from shidare_tools.usi import principal
 
 
@@ -55,7 +55,7 @@ def run(args):
         raise ValueError('Duplicate variants')
     sources = digest_files((args.positions, args.engine, args.eval_file, args.teacher, args.referee))
     sources.update(code_fingerprint(__file__))
-    sources.update(option_files(dict(option.split('=', 1) for option in args.teacher_option)))
+    sources.update(option_files(parse_usi_options(args.teacher_option)))
     manifest = dict(schema_version=1, sources=sources, nodes=args.nodes, teacher_nodes=args.teacher_nodes,
                     variants={name: VARIANTS[name] for name in variants}, teacher_options=args.teacher_option,
                     comparison_method='fixed-depth-child-search', maximum_child_depth=10,
@@ -81,8 +81,9 @@ def run(args):
             if state['outcome'] != 'none' or state['sfen'].split() != row['sfen'].split():
                 raise ValueError('Regression position/history mismatch or terminal position')
             teacher.send('usinewgame')
-            best, _ = teacher.analyze(command, f'go nodes {args.teacher_nodes}', 120)
-            best_score = exact_score(teacher.last_lines)
+            best_res = teacher.analyze_result(command, f'go nodes {args.teacher_nodes}', 120)
+            best = best_res.move
+            best_score = exact_score(best_res.lines)
             if best not in state['legal']:
                 raise ValueError('Teacher returned a non-move at a regression position')
             values = {best: (best_score, best_score)}
@@ -92,10 +93,10 @@ def run(args):
                 if name != 'hce':
                     options.append('EvalFile=' + str(args.eval_file.resolve()))
                 with Teacher(args.engine, options) as engine:
-                    engine.send(command); engine.send('eval')
-                    static = int(engine.until('info string eval ')[-1].split()[3])
-                    move, _ = engine.analyze(command, f'go nodes {args.nodes}', 120)
-                    search = exact_score(engine.last_lines)
+                    static = ShidareDiagnostics.eval_static(engine, command)
+                    eng_res = engine.analyze_result(command, f'go nodes {args.nodes}', 120)
+                    move = eng_res.move
+                    search = exact_score(eng_res.lines)
                     if move not in state['legal']:
                         raise ValueError(f'{name} returned an illegal regression move: {move}')
                 if move not in values:
@@ -114,12 +115,12 @@ def run(args):
                                     matches_teacher_best=move == best)
         result = dict(source=row, teacher_best_move=best, teacher_best_score=best_score, trials=trials)
         write_json(destination, result)
-        checksum.write_text(digest_file(destination) + '\n')
+        atomic_write_text(checksum, digest_file(destination) + '\n')
         print(f'position={index + 1}/{len(positions)}', flush=True)
         return result
 
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        cases = list(pool.map(case, enumerate(positions)))
+    with WorkerPool(args.workers) as pool:
+        cases = pool.map(enumerate(positions), case)
     aggregates = {}
     for name in variants:
         trials = [row['trials'][name] for row in cases]

@@ -4,24 +4,20 @@
 #include "types.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
 namespace shogi {
 class Position;
 
-// Legacy v1/v2 constants (HalfKP-style single hidden layer, kept for 100% backward compatibility).
-constexpr int kNnueHidden = 32;
-constexpr int kNnueMaxHidden = 512;
-constexpr int kNnueOutputScale = 4096;
-constexpr int kNnueActivationMax = 127;
-
-// NNUE v3 constants: HalfKA_hm (horizontally mirrored own king + enemy king)
-// -> FT(104098 -> l1_half) + Pairwise ClippedReLU -> FC1(l1_half -> 32)
-// -> FC2(32 -> 32) -> FC3(32 -> 1) x 8 phase buckets + Direct PSQT(104098 -> 8).
+// NNUE v3/v4 constants: HalfKA_hm (horizontally mirrored own king + enemy king)
+// -> FT(104098 -> l1_half) + Pairwise ClippedReLU / SCReLU -> FC1(fc1_in -> l2)
+// -> FC2(l2 -> 32) -> FC3(32 -> 1) x 8 phase buckets + Direct PSQT(104098 -> 8).
 constexpr int kNnueV3MinL1 = 64;
 constexpr int kNnueV3DefaultL1 = 256;
 constexpr int kNnueV3MaxL1 = 1024;
@@ -38,23 +34,67 @@ enum class NnueV3Activation : int {
     SCReLU = 1,         // SHIDNN01 v4: fc1_in = 2 * l1_half (512+512 for l1_half=512)
 };
 
+// 64-byte アライン動的バッファ（C++17 aligned new/delete、OS 非依存）。
+template <typename T>
+class AlignedBuffer {
+public:
+    AlignedBuffer() = default;
+    ~AlignedBuffer() { release(); }
+
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+
+    AlignedBuffer(AlignedBuffer&& other) noexcept : data_(other.data_), size_(other.size_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+    }
+    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept {
+        if (this != &other) {
+            release();
+            data_ = other.data_;
+            size_ = other.size_;
+            other.data_ = nullptr;
+            other.size_ = 0;
+        }
+        return *this;
+    }
+
+    void allocate(std::size_t count) {
+        if (count == size_) return;
+        release();
+        if (count == 0) return;
+        data_ = static_cast<T*>(::operator new(count * sizeof(T), std::align_val_t{64}));
+        size_ = count;
+    }
+
+    void release() noexcept {
+        if (data_ != nullptr) {
+            ::operator delete(data_, std::align_val_t{64});
+            data_ = nullptr;
+            size_ = 0;
+        }
+    }
+
+    T* data() noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+private:
+    T* data_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+// 単体テストおよび単独評価用の自己完結型アキュムレータ（本番探索はコンパクトな NnueEvalState を使用）。
 struct alignas(64) NnueAccumulator {
-    // Legacy v1/v2 accumulator values.
-    std::array<std::array<std::int32_t, kNnueMaxHidden>, 2> values{};
-    // NNUE v3 feature transformer and direct PSQT accumulators.
     alignas(64) std::array<std::array<std::int16_t, kNnueV3MaxL1>, 2> v3_ft{};
     alignas(32) std::array<std::array<std::int32_t, kNnueV3Buckets>, 2> v3_psqt{};
     std::array<int, 2> king_square{{-1, -1}};
     std::uint64_t position_key = 0;
 
-    // Lazy update state for NNUE v3.
     std::array<bool, 2> v3_computed{{false, false}};
     bool v3_null_move = false;
-    Move v3_dirty_move{};
-    std::int8_t v3_dirty_captured = 0;
-    std::int8_t v3_dirty_landed = 0;
-    std::int8_t v3_dirty_mover = 0;
-    std::uint8_t v3_dirty_hand_after = 0;
+    DirtyPiece dirty{};
 };
 
 struct NnueFinnyEntry {
@@ -67,36 +107,23 @@ struct NnueFinnyEntry {
 
 struct NnueFinnyCache {
     const class NnueModel* model_ptr = nullptr;
-    std::array<std::array<NnueFinnyEntry, kSquareCount + 1>, 2> entries{};
+    std::array<std::array<NnueFinnyEntry, kNnueV3KingBuckets>, 2> entries{};
     void reset(const class NnueModel* model);
-};
-
-struct NnueParameters {
-    int hidden = kNnueHidden;
-    std::array<std::int32_t, kNnueMaxHidden> bias{};
-    std::vector<std::int16_t> input_weights;
-    std::array<std::int16_t, kNnueMaxHidden> output_weights{};
-    int tempo = 12;
 };
 
 struct NnueV3BucketParameters {
     std::vector<std::int32_t> fc1_bias = std::vector<std::int32_t>(kNnueV3L2, 0);
     std::vector<std::int8_t> fc1_weights;  // [l2 * fc1_in], clamped [-127, 127]
     std::array<std::int32_t, kNnueV3L3> fc2_bias{};
-    std::vector<std::int8_t> fc2_weights = std::vector<std::int8_t>(kNnueV3L3 * kNnueV3L2, 0);  // [32 * l2], clamped [-127, 127]
+    std::vector<std::int8_t> fc2_weights = std::vector<std::int8_t>(kNnueV3L3 * kNnueV3L2, 0);
     std::int32_t fc3_bias = 0;
     std::array<std::int16_t, kNnueV3L3> fc3_weights{};
-    // SHIDNN01 v5: くりこみ群（RG）ベータ関数マルチヘッド（FC2出力32次元を完全共有）。
-    std::int32_t rg_bias = 0;
-    std::array<std::int16_t, kNnueV3L3> rg_weights{};
 };
 
 struct NnueV3Parameters {
     int l1_half = kNnueV3DefaultL1;
     int l2 = kNnueV3L2;
     NnueV3Activation activation = NnueV3Activation::PairwiseCReLU;
-    bool has_rg_head = false;
-    bool contact_buckets = false;
     std::vector<std::int16_t> ft_bias;       // [l1_half]
     std::vector<std::int16_t> ft_weights;    // [kNnueV3FeatureCount * l1_half]
     std::vector<std::int32_t> psqt_weights;  // [kNnueV3FeatureCount * kNnueV3Buckets]
@@ -104,17 +131,23 @@ struct NnueV3Parameters {
     int tempo = 0;
 };
 
+class NnueEvalState;
+
 class NnueModel {
 public:
     static std::shared_ptr<const NnueModel> load(const std::filesystem::path& path, std::string& error);
-    static std::shared_ptr<const NnueModel> create(NnueParameters parameters, std::string& error);
     static std::shared_ptr<const NnueModel> create_v3(NnueV3Parameters parameters, std::string& error);
-    bool save(const std::string& path, std::string& error) const;
+    bool save(const std::filesystem::path& path, std::string& error) const;
 
-    bool is_v3() const { return v3_ != nullptr; }
-    bool has_rg_head() const { return v3_ != nullptr && v3_->has_rg_head; }
-    bool uses_contact_buckets() const { return v3_ != nullptr && v3_->contact_buckets; }
-    int hidden_size() const { return v3_ ? v3_->l1_half : parameters_.hidden; }
+    bool is_v3() const { return true; }
+    int hidden_size() const { return v3_->l1_half; }
+    int l2_size() const { return v3_->l2; }
+    NnueV3Activation activation() const { return v3_->activation; }
+    std::uint32_t content_crc32() const { return content_crc32_; }
+    std::uint64_t identity_hash() const;
+
+    // 1 局面のみの軽量評価（Evaluator::evaluate 用、スタック上の巨大な確保を避ける）。
+    int evaluate_single(const Position& position) const;
 
     void copy_accumulator(const NnueAccumulator& parent, NnueAccumulator& child) const;
     void refresh(const Position& position, NnueAccumulator& accumulator,
@@ -126,80 +159,126 @@ public:
                 const NnueAccumulator& parent, NnueAccumulator& child,
                 NnueFinnyCache* finny = nullptr) const;
 
-    // Lazy accumulator helpers for NNUE v3 search paths.
-    void mark_dirty(const Position& child, const Move& move, int captured_piece,
-                    NnueAccumulator& child_acc) const;
-    void mark_null(const NnueAccumulator& parent_acc, NnueAccumulator& child_acc) const;
-    void ensure_v3(const Position& position, NnueAccumulator* stack, int ply,
-                   NnueFinnyCache* finny = nullptr) const;
+    int evaluate(const Position& position, const NnueAccumulator& accumulator) const;
+    // Reference scalar evaluator for NNUE v3/v4 (used to assert bit-exact parity with AVX2).
+    int evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator) const;
 
-    int evaluate(const Position& position, const NnueAccumulator& accumulator,
-                 int* out_rg_beta = nullptr) const;
-    // 手番視点と相手視点を入れ替えて反対手番の評価値を返す（テンポ価格 T = (E_stm + E_opp)/2 用）。
-    int evaluate_flipped(const Position& position, const NnueAccumulator& accumulator) const;
-    // Reference scalar evaluator for NNUE v3/v4/v5/v6 (used to assert bit-exact parity with AVX2).
-    int evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator,
-                           int* out_rg_beta = nullptr, bool flip_stm = false) const;
-
-    static std::vector<int> active_features(const Position& position, Color perspective);
     static std::vector<int> active_features_v3(const Position& position, Color perspective);
     static int v3_bucket(const Position& position);
-    int v3_model_bucket(const Position& position) const;
     static int v3_king_bucket(int king_square, Color perspective, bool& mirror);
     static int v3_board_feature(int king_square, Color perspective, int piece, int square);
     static int v3_hand_feature(int king_square, Color perspective, Color owner, PieceType piece, int slot);
+    static DirtyPiece make_dirty_piece(const Position& child, const Move& move, int captured_piece);
 
 private:
-    explicit NnueModel(NnueParameters parameters);
-    explicit NnueModel(std::unique_ptr<NnueV3Parameters> v3);
+    friend class NnueEvalState;
 
-    void refresh_side(const Position& position, Color perspective, NnueAccumulator& accumulator) const;
-    void add_feature(std::array<std::int32_t, kNnueMaxHidden>& values, int feature, int sign) const;
+    explicit NnueModel(std::unique_ptr<NnueV3Parameters> v3, std::uint32_t content_crc32);
+    static std::shared_ptr<const NnueModel> create_v3_with_crc(NnueV3Parameters parameters,
+                                                               std::uint32_t crc,
+                                                               bool use_provided_crc,
+                                                               std::string& error);
 
-    void refresh_side_v3(const Position& position, Color perspective,
-                         NnueAccumulator& accumulator, NnueFinnyCache* finny) const;
-    void apply_v3_delta_side(const NnueAccumulator& src, NnueAccumulator& dst, int side,
-                             const int* added, int n_add, const int* removed, int n_sub) const;
-    void collect_v3_dirty_delta(const NnueAccumulator& acc, Color perspective,
-                                int* added, int& n_add, int* removed, int& n_sub) const;
-    int evaluate_v3_impl(const Position& position, const NnueAccumulator& accumulator,
-                         int* out_rg_beta, bool flip_stm) const;
+    void refresh_side_raw(const Position& position, Color perspective,
+                          std::int16_t* dst_ft, std::int32_t* dst_psqt) const;
+    void refresh_side_finny(const Position& position, Color perspective,
+                            std::int16_t* dst_ft, std::int32_t* dst_psqt,
+                            std::int16_t* entry_ft, std::int32_t* entry_psqt,
+                            std::array<std::int8_t, kSquareCount>& entry_board,
+                            std::array<std::array<std::uint8_t, 8>, 2>& entry_hands,
+                            bool& entry_initialized) const;
+    void apply_delta_raw(const std::int16_t* src_ft, const std::int32_t* src_psqt,
+                         std::int16_t* dst_ft, std::int32_t* dst_psqt,
+                         const int* added, int n_add, const int* removed, int n_sub) const;
+    static void collect_dirty_delta(const DirtyPiece& dirty, Color perspective,
+                                    int* added, int& n_add, int* removed, int& n_sub);
+    int evaluate_raw(const Position& position, const std::int16_t* black_ft, const std::int32_t* black_psqt,
+                     const std::int16_t* white_ft, const std::int32_t* white_psqt) const;
+    int evaluate_scalar_raw(const Position& position, const std::int16_t* black_ft, const std::int32_t* black_psqt,
+                            const std::int16_t* white_ft, const std::int32_t* white_psqt) const;
 
-    NnueParameters parameters_;
     std::unique_ptr<NnueV3Parameters> v3_;
-    std::array<std::vector<std::int8_t>, kNnueV3Buckets> v3_fc1_packed_;
-    std::array<std::vector<std::int8_t>, kNnueV3Buckets> v3_fc2_packed_;
-    std::array<const std::int8_t*, kNnueV3Buckets> v3_fc1_ptr_{};
-    std::array<const std::int8_t*, kNnueV3Buckets> v3_fc2_ptr_{};
+    std::uint32_t content_crc32_ = 0;
+    std::array<AlignedBuffer<std::int8_t>, kNnueV3Buckets> v3_fc1_packed_;
+    std::array<AlignedBuffer<std::int8_t>, kNnueV3Buckets> v3_fc2_packed_;
 };
 
-// 探索の手順（ply ごと）に沿って accumulator を更新する作業領域。
-// v1/v2（着手ごとに差分更新）と v3/v4（評価時まで更新を遅延）の違いをここに閉じ込め、
-// 探索側は形式を知らずに push_move / push_null / evaluate を呼ぶ。
-class NnueStack {
+// 探索の手順（ply ごと）に沿って実 l1_half 幅の 64B アラインバッファと Finny キャッシュを
+// 管理するコンパクトな遅延評価状態。null move はコピーせず親スロット参照（エイリアス）で処理する。
+class NnueEvalState {
 public:
-    // 次の探索で使うモデル。作業領域は初回だけ確保し、モデルを外しても容量は保つ。
     void reset(std::shared_ptr<const NnueModel> model);
     bool active() const { return model_ != nullptr; }
-    bool is_v3() const { return model_ != nullptr && model_->is_v3(); }
-    bool has_rg_head() const { return model_ != nullptr && model_->has_rg_head(); }
+    bool is_v3() const { return model_ != nullptr; }
 
-    // ply の accumulator を局面から作り直す。
     void refresh(const Position& position, int ply);
-    // 根局面 root から move で child（ply 1）へ進む。根の accumulator が古ければ作り直す。
     void enter_root_child(const Position& root, const Position& child, const Move& move, int captured);
-    // ply の局面から move で child（ply + 1）へ進む。
     void push_move(const Position& child, const Move& move, int captured, int ply);
-    // ply の局面から null move で ply + 1 へ進む。
+    void push_dirty(const DirtyPiece& dirty, int ply);
     void push_null(int ply);
-    // ply の局面の評価（手番側から見た値）。v5 RG ヘッドがあれば out_rg_beta へスケール間ドリフトを返す。
-    int evaluate(const Position& position, int ply, int* out_rg_beta = nullptr);
-    // 手番視点を反転させた反対手番の評価値（既存アキュムレータ再利用）。
-    int evaluate_flipped(const Position& position, int ply);
+    int evaluate(const Position& position, int ply);
+
+    // テスト用: 指定 ply を解決して内部バッファへの参照でスカラー比較を可能にする。
+    int evaluate_scalar(const Position& position, int ply);
 
 private:
+    struct SlotMeta {
+        std::array<int, 2> king_square{{-1, -1}};
+        std::array<bool, 2> computed{{false, false}};
+        bool is_null = false;
+        int alias_ply = -1;  // null move 時にコピーを省く参照元 ply
+        std::uint64_t position_key = 0;
+        DirtyPiece dirty{};
+    };
+
+    struct FinnyMeta {
+        std::array<std::int8_t, kSquareCount> board{};
+        std::array<std::array<std::uint8_t, 8>, 2> hands{};
+        bool initialized = false;
+    };
+
+    void allocate_for_l1(int l1_half);
+    void invalidate_all();
+    int resolve_alias_ply(int ply) const;
+    void ensure_computed(const Position& position, int ply);
+
+    std::int16_t* slot_ft(int ply, int side) noexcept {
+        return stack_ft_.data() + (static_cast<std::size_t>(ply) * 2 + static_cast<std::size_t>(side)) * l1_half_;
+    }
+    const std::int16_t* slot_ft(int ply, int side) const noexcept {
+        return stack_ft_.data() + (static_cast<std::size_t>(ply) * 2 + static_cast<std::size_t>(side)) * l1_half_;
+    }
+    std::int32_t* slot_psqt(int ply, int side) noexcept {
+        return stack_psqt_.data() +
+               (static_cast<std::size_t>(ply) * 2 + static_cast<std::size_t>(side)) * kNnueV3Buckets;
+    }
+    const std::int32_t* slot_psqt(int ply, int side) const noexcept {
+        return stack_psqt_.data() +
+               (static_cast<std::size_t>(ply) * 2 + static_cast<std::size_t>(side)) * kNnueV3Buckets;
+    }
+    std::int16_t* finny_ft(int side, int bucket) noexcept {
+        return finny_ft_.data() +
+               (static_cast<std::size_t>(side) * kNnueV3KingBuckets + static_cast<std::size_t>(bucket)) * l1_half_;
+    }
+    std::int32_t* finny_psqt(int side, int bucket) noexcept {
+        return finny_psqt_.data() +
+               (static_cast<std::size_t>(side) * kNnueV3KingBuckets + static_cast<std::size_t>(bucket)) * kNnueV3Buckets;
+    }
+    FinnyMeta& finny_meta(int side, int bucket) noexcept {
+        return finny_meta_[static_cast<std::size_t>(side) * kNnueV3KingBuckets + static_cast<std::size_t>(bucket)];
+    }
+
     std::shared_ptr<const NnueModel> model_;
-    std::vector<NnueAccumulator> stack_;
-    std::unique_ptr<NnueFinnyCache> finny_;
+    std::uint32_t model_crc32_ = 0;
+    int l1_half_ = 0;
+    std::vector<SlotMeta> slots_;
+    AlignedBuffer<std::int16_t> stack_ft_;
+    AlignedBuffer<std::int32_t> stack_psqt_;
+    std::vector<FinnyMeta> finny_meta_;
+    AlignedBuffer<std::int16_t> finny_ft_;
+    AlignedBuffer<std::int32_t> finny_psqt_;
 };
+
+using NnueStack = NnueEvalState;
+
 }  // namespace shogi

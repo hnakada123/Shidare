@@ -309,17 +309,19 @@ class ProvenanceTests(unittest.TestCase):
         from shidare_tools import files
         tools = ROOT / 'tools'
         sources = files.code_fingerprint(tools / 'analyze_book_changes.py')
-        # build_book は別スクリプト、book・usi は build_book の import 先、__init__ はパッケージ本体。
-        for name in ('analyze_book_changes.py', 'build_book.py', 'shidare_tools/__init__.py',
-                     'shidare_tools/book.py', 'shidare_tools/usi.py', 'shidare_tools/engines.py'):
-            self.assertIn(str((tools / name).resolve()), sources)
-        self.assertTrue(all(Path(path).is_relative_to(tools.resolve()) for path in sources))
-        self.assertNotIn(str((tools / 'train_nnue.py').resolve()), sources)
+        # 正規化されたリポジトリ相対 POSIX パスで閉包を追跡し、他の CLI スクリプトは混入しない。
+        for name in ('tools/analyze_book_changes.py', 'tools/shidare_tools/__init__.py',
+                     'tools/shidare_tools/analysis.py', 'tools/shidare_tools/usi.py',
+                     'tools/shidare_tools/engines.py'):
+            self.assertIn(name, sources)
+        self.assertTrue(all(path.startswith('tools/') for path in sources))
+        self.assertNotIn('tools/build_book.py', sources)
+        self.assertNotIn('tools/train_nnue_gpu.py', sources)
         self.assertEqual(files.changed_sources(sources), [])
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / 'entry.py'
             script.write_text('def late():\n    from shidare_tools import stats\n')
-            self.assertIn(str((tools / 'shidare_tools/stats.py').resolve()), files.code_fingerprint(script))
+            self.assertIn('tools/shidare_tools/stats.py', files.code_fingerprint(script))
             self.assertEqual(files.changed_sources({str(script): '0' * 64}), [str(script)])
 
     def test_output_lock_refuses_a_second_holder(self):

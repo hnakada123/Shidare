@@ -7,21 +7,20 @@ The teacher analyzes the resulting leaf again; root labels are never copied.
 """
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-import hashlib
 import itertools
 import json
 import math
 from pathlib import Path
-import threading
 
+from shidare_tools.cache import ResultCache
+from shidare_tools.cli import parse_usi_options, positive
+from shidare_tools.engines import Referee, ShidareDiagnostics, Teacher, replay
 from shidare_tools.files import (changed_sources, code_fingerprint, connect_database, digest_file, digest_files,
                                  fingerprint, frozen_manifest, option_files, output_lock, write_json)
-from shidare_tools.cli import positive
-from shidare_tools.usi import position_command
-from shidare_tools.engines import Referee, Teacher, replay
+from shidare_tools.parallel import WorkerPool
 from shidare_tools.teacher_data import position_key
+from shidare_tools.usi import position_command
 
 VERSION = 1
 
@@ -100,32 +99,25 @@ def match_roots(directories, referee, selection='pv', side='candidate'):
 
 def own_search_roots(rows, args, engine, referee, db):
     """Expand roots into a bounded reservoir of positions actually evaluated."""
-    db.execute('CREATE TABLE IF NOT EXISTS samples (id TEXT PRIMARY KEY, payload TEXT, checksum TEXT) WITHOUT ROWID')
+    cache = ResultCache(db, table='samples')
     for index, row in enumerate(rows):
         row = normalized_input(row)
         seed = (args.seed + index) % (1 << 32)
         key = fingerprint([row, seed], compact=False)
-        cached = db.execute('SELECT payload,checksum FROM samples WHERE id=?', (key,)).fetchone()
-        if cached:
-            if hashlib.sha256(cached[0].encode()).hexdigest() != cached[1]:
-                raise ValueError('Cached search sample checksum mismatch')
-            result = json.loads(cached[0])
-        else:
+        result = cache.get(key, error_message='Cached search sample checksum mismatch')
+        if result is None:
             state = referee.state(row['position_command'])
             if state['sfen'].split() != row['sfen'].split():
                 raise ValueError('Sample root command and SFEN disagree')
             if state['outcome'] != 'none':
                 continue
-            engine.send('usinewgame')
-            engine.send(row['position_command'])
-            engine.send(f'eval sample nodes {args.sample_nodes} limit {args.sample_leaves} seed {seed}')
-            prefix = 'info string samples '
-            result = json.loads(engine.until(prefix, timeout=args.timeout)[-1][len(prefix):])
+            result = ShidareDiagnostics.eval_sample(
+                engine, row['position_command'], args.sample_nodes, args.sample_leaves, seed,
+                timeout=args.timeout
+            )
             if not isinstance(result.get('positions'), list) or len(result['positions']) > args.sample_leaves:
                 raise ValueError('Invalid search sample response')
-            payload = json.dumps(result, sort_keys=True)
-            db.execute('INSERT INTO samples VALUES (?,?,?)', (key, payload, hashlib.sha256(payload.encode()).hexdigest()))
-            db.commit()
+            cache.put(key, result, commit=True)
         for sample in result['positions']:
             position_key(sample['sfen'])
             moves = sample.get('moves')
@@ -171,12 +163,9 @@ class LeafWorker:
             raise ValueError('Root command and SFEN disagree')
         if state['outcome'] != 'none':
             return dict(skip='root_terminal')
-        self.engine.send('usinewgame')
-        self.engine.send(command)
-        self.engine.send(f'eval qsearch nodes {self.args.qnodes} maxply {self.args.qmaxply}')
-        prefix = 'info string qsearch '
-        line = self.engine.until(prefix, timeout=self.args.timeout)[-1]
-        diagnostic = json.loads(line[len(prefix):])
+        diagnostic = ShidareDiagnostics.eval_qsearch(
+            self.engine, command, self.args.qnodes, self.args.qmaxply, timeout=self.args.timeout
+        )
         if diagnostic.get('complete') is not True:
             return dict(skip='incomplete_qsearch', reason=diagnostic.get('reason'))
         if diagnostic.get('terminal') is not False:
@@ -239,9 +228,7 @@ def run(args):
     if args.eval_file:
         engine_options.append('EvalFile=' + str(args.eval_file.resolve()))
     for options in (engine_options, args.teacher_option):
-        if any('=' not in o or '\n' in o or '\r' in o for o in options):
-            raise ValueError('Options must be single-line Name=Value')
-        sources.update(option_files(dict(o.split('=', 1) for o in options)))
+        sources.update(option_files(parse_usi_options(options)))
     args.output.mkdir(parents=True, exist_ok=True)
     protected = {p.resolve() for p in inputs}
     if any((args.output / name).resolve() in protected for name in ('manifest.json', 'data.jsonl', 'data.jsonl.tmp', 'summary.json', 'work.sqlite', '.lock')):
@@ -259,18 +246,12 @@ def run(args):
             if summary['data_sha256'] != digest_file(data_path):
                 raise ValueError('Completed leaf data checksum mismatch')
             return summary
-        registry, local, registry_lock = [], threading.local(), threading.Lock()
-        def process(row):
-            if not hasattr(local, 'worker'):
-                local.worker = LeafWorker(args)
-                with registry_lock:
-                    registry.append(local.worker)
-            return local.worker.transform(row)
         statistics = Counter()
+        identities = []
         with connect_database(args.output / 'work.sqlite') as db, ExitStack() as input_stack:
             source_referee = input_stack.enter_context(Referee([str(args.referee.resolve())]))
             db.execute('PRAGMA cache_size=-8192')
-            db.execute('CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, payload TEXT, checksum TEXT) WITHOUT ROWID')
+            work_cache = ResultCache(db, table='work')
             db.execute('CREATE TEMP TABLE excluded (position BLOB PRIMARY KEY) WITHOUT ROWID')
             db.execute('CREATE TEMP TABLE excluded_games (name TEXT PRIMARY KEY) WITHOUT ROWID')
             db.execute('CREATE TEMP TABLE output_seen (position BLOB PRIMARY KEY) WITHOUT ROWID')
@@ -298,49 +279,43 @@ def run(args):
             if args.sample_leaves:
                 sampler = input_stack.enter_context(Teacher(args.engine, engine_options))
                 roots = own_search_roots(roots, args, sampler, source_referee, db)
-            try:
-                with ThreadPoolExecutor(max_workers=args.workers) as pool, (args.output / 'data.jsonl.tmp').open('w') as output:
-                    while batch := list(itertools.islice(roots, max(1, args.workers * 4))):
-                        records, pending = [], []
-                        for row in batch:
-                            statistics['input_roots'] += 1
-                            if reason := excluded(row):
-                                records.append((None, dict(skip=reason)))
-                                continue
-                            key = fingerprint(row, compact=False)
-                            cached = db.execute('SELECT payload, checksum FROM work WHERE id=?', (key,)).fetchone()
-                            if cached:
-                                if hashlib.sha256(cached[0].encode()).hexdigest() != cached[1]:
-                                    raise ValueError('Cached leaf result checksum mismatch')
-                                records.append((key, json.loads(cached[0])))
-                            else:
-                                records.append((key, None)); pending.append(row)
-                        results = iter(pool.map(process, pending))
-                        for key, result in records:
-                            if result is None:
-                                result = next(results)
-                                payload = json.dumps(result, sort_keys=True)
-                                db.execute('INSERT OR REPLACE INTO work VALUES (?,?,?)',
-                                           (key, payload, hashlib.sha256(payload.encode()).hexdigest()))
-                            if 'skip' in result:
-                                statistics[result['skip']] += 1
-                                continue
-                            row = result['row']
-                            if reason := excluded(row):
-                                statistics['leaf_' + reason] += 1
-                                continue
-                            if not db.execute('INSERT OR IGNORE INTO output_seen VALUES (?)', (position_key(row['sfen']),)).rowcount:
-                                statistics['duplicate_leaf_or_mirror'] += 1
-                                continue
-                            output.write(json.dumps(row, separators=(',', ':')) + '\n')
-                            statistics['accepted'] += 1
-                            statistics['changed_by_qsearch'] += bool(row['qsearch_pv'])
-                            statistics[f'teacher_depth_{row["teacher_depth"]}'] += 1
-                        db.commit()
-                        print(json.dumps(dict(roots=statistics['input_roots'], accepted=statistics['accepted'])), flush=True)
-            finally:
-                for worker in registry:
-                    worker.close()
+            with WorkerPool(args.workers, factory=lambda: LeafWorker(args)) as pool, \
+                    (args.output / 'data.jsonl.tmp').open('w') as output:
+                while batch := list(itertools.islice(roots, max(1, args.workers * 4))):
+                    records, pending = [], []
+                    for row in batch:
+                        statistics['input_roots'] += 1
+                        if reason := excluded(row):
+                            records.append((None, dict(skip=reason)))
+                            continue
+                        key = fingerprint(row, compact=False)
+                        cached = work_cache.get(key, error_message='Cached leaf result checksum mismatch')
+                        if cached is not None:
+                            records.append((key, cached))
+                        else:
+                            records.append((key, None)); pending.append(row)
+                    results = iter(pool.map(pending, lambda worker, item: worker.transform(item)))
+                    for key, result in records:
+                        if result is None:
+                            result = next(results)
+                            work_cache.put(key, result, commit=False)
+                        if 'skip' in result:
+                            statistics[result['skip']] += 1
+                            continue
+                        row = result['row']
+                        if reason := excluded(row):
+                            statistics['leaf_' + reason] += 1
+                            continue
+                        if not db.execute('INSERT OR IGNORE INTO output_seen VALUES (?)', (position_key(row['sfen']),)).rowcount:
+                            statistics['duplicate_leaf_or_mirror'] += 1
+                            continue
+                        output.write(json.dumps(row, separators=(',', ':')) + '\n')
+                        statistics['accepted'] += 1
+                        statistics['changed_by_qsearch'] += bool(row['qsearch_pv'])
+                        statistics[f'teacher_depth_{row["teacher_depth"]}'] += 1
+                    work_cache.commit()
+                    print(json.dumps(dict(roots=statistics['input_roots'], accepted=statistics['accepted'])), flush=True)
+                identities = [dict(engine=w.engine.identity, teacher=w.teacher.identity) for w in pool.resources[:1]]
         if not statistics['accepted']:
             raise ValueError('No safe nonterminal qsearch leaves were labeled')
         if changed_sources(sources):
@@ -349,7 +324,7 @@ def run(args):
         summary = dict(schema_version=VERSION, complete=True, positions=statistics['accepted'],
                        data_sha256=digest_file(data_path), statistics=dict(statistics),
                        manifest_sha256=digest_file(args.output / 'manifest.json'),
-                       identities=[dict(engine=w.engine.identity, teacher=w.teacher.identity) for w in registry[:1]],
+                       identities=identities,
                        limitations=['Qsearch follows the selected evaluator and bounded tactical move set.',
                                     'The external teacher relabels each resulting leaf; labels remain approximate.',
                                     'Repetition history is preserved when supplied by the input; standalone SFEN roots lack earlier history.',

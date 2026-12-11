@@ -1,108 +1,25 @@
 #include "position.h"
 
 #include <algorithm>
-#include <cctype>
-#include <limits>
-#include <memory>
-#include <sstream>
+#include <array>
+#include <vector>
+
+#include "movegen.h"
+#include "notation.h"
+#include "search_see.h"
 
 namespace shogi {
 
 namespace {
 
-enum Direction : int {
-    North = 0,
-    South = 1,
-    West = 2,
-    East = 3,
-    NorthWest = 4,
-    NorthEast = 5,
-    SouthWest = 6,
-    SouthEast = 7,
-};
-
-constexpr std::array<int, 8> kDirRow = {-1, 1, 0, 0, -1, -1, 1, 1};
-constexpr std::array<int, 8> kDirCol = {0, 0, -1, 1, -1, 1, -1, 1};
-// 方向に進むと升番号が増えるか（飛び利きの最初の遮蔽駒を lsb/msb で求めるため）
-constexpr std::array<bool, 8> kDirIncreasing = {false, true, false, true,
-                                                false, false, true, true};
-constexpr int kStepDirections[][2] = {
-    {-1, -1}, {-1, 0}, {-1, 1}, {0, -1},
-    {0, 1},   {1, -1}, {1, 0},  {1, 1},
-};
-constexpr int kBlackTrySquare = 4;
-constexpr int kWhiteTrySquare = 8 * kBoardSize + 4;
-constexpr std::array<int, kHandPieceKinds> kFullPieceCounts = {0, 9, 2, 2, 2, 2, 1, 1};
-
-// 玉以外の駒種を生成順に並べたもの（この順序は公開 API の生成順として維持する）
-constexpr std::array<PieceType, 13> kPieceOrder = {
-    PieceType::Pawn,     PieceType::Lance,     PieceType::Knight,   PieceType::Silver,
-    PieceType::Gold,     PieceType::Bishop,    PieceType::Rook,     PieceType::ProPawn,
-    PieceType::ProLance, PieceType::ProKnight, PieceType::ProSilver, PieceType::Horse,
-    PieceType::Dragon,
-};
-
-// 利きが近接 1 升で完結する駒種（step_to テーブルだけで攻撃判定できる）
-constexpr std::array<PieceType, 11> kStepPieces = {
-    PieceType::Pawn,      PieceType::Knight,    PieceType::Silver, PieceType::Gold,
-    PieceType::King,      PieceType::ProPawn,   PieceType::ProLance,
-    PieceType::ProKnight, PieceType::ProSilver, PieceType::Horse,  PieceType::Dragon,
-};
-
-int orientation(Color color) {
-    return color == Color::Black ? 1 : -1;
-}
-
-int color_index(Color color) {
-    return static_cast<int>(color);
-}
-
-int type_index(PieceType type) {
-    return static_cast<int>(type);
-}
-
-std::vector<std::string> split_tokens(const std::string& text) {
-    std::istringstream iss(text);
-    std::vector<std::string> tokens;
-    std::string token;
-    while (iss >> token) {
-        tokens.push_back(token);
-    }
-    return tokens;
-}
-
-struct DiagMagic {
-    std::uint64_t mask_lo = 0;
-    std::uint8_t shift_lo = 0;
-    std::uint8_t hi_shift = 0;
-    std::uint64_t hi_mask = 0;
-};
-
-struct Tables {
-    Bitboard all_squares;
-    std::array<Bitboard, kSquareCount> square_bb{};
-    std::array<Bitboard, kBoardSize> file_bb{};
-    std::array<std::array<std::array<Bitboard, kSquareCount>, 15>, 2> step_from{};
-    std::array<std::array<std::array<Bitboard, kSquareCount>, 15>, 2> step_to{};
-    std::array<std::array<Bitboard, 8>, kSquareCount> rays{};
-    std::array<std::array<Bitboard, kSquareCount>, kSquareCount> between{};
-    // 遮蔽を無視した飛び利きの線（ピン・開き王手の候補検出用）
-    std::array<Bitboard, kSquareCount> rook_lines{};
-    std::array<Bitboard, kSquareCount> bishop_lines{};
-    std::array<std::array<Bitboard, kSquareCount>, 2> lance_lines{};
-    // 行き所のない駒を除いた打てる升（色・駒種別）
-    std::array<std::array<Bitboard, kHandPieceKinds>, 2> drop_masks{};
-    std::array<Bitboard, 2> promo_zone{};
-    // 1D Magic Bitboard tables (O(1) branchless sliding attacks; avoids slow Zen+ PEXT).
-    std::array<DiagMagic, kSquareCount> diag1_magic{};
-    std::array<DiagMagic, kSquareCount> diag2_magic{};
-    std::array<std::array<Bitboard, 128>, kSquareCount> rank_attacks{};
-    std::array<std::array<Bitboard, 128>, kSquareCount> file_attacks{};
-    std::array<std::array<Bitboard, 128>, kSquareCount> diag1_attacks{};
-    std::array<std::array<Bitboard, 128>, kSquareCount> diag2_attacks{};
-};
-
 constexpr int kMaxHandCount = 18;
+constexpr std::uint64_t kNullHistorySeed = 0xD1B54A32D192ED03ULL;
+
+constexpr std::array<PieceType, 11> kStepPieces = {
+    PieceType::Pawn,      PieceType::Knight,   PieceType::Silver, PieceType::Gold,
+    PieceType::King,      PieceType::ProPawn,  PieceType::ProLance,
+    PieceType::ProKnight, PieceType::ProSilver, PieceType::Horse, PieceType::Dragon,
+};
 
 struct ZobristTables {
     std::array<std::array<std::array<std::uint64_t, kSquareCount>, 15>, 2> board{};
@@ -110,374 +27,332 @@ struct ZobristTables {
     std::uint64_t side_to_move = 0;
 };
 
-std::uint64_t splitmix64(std::uint64_t& state) {
+constexpr std::uint64_t splitmix64(std::uint64_t& state) {
     std::uint64_t value = (state += 0x9E3779B97F4A7C15ULL);
     value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
     value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
     return value ^ (value >> 31);
 }
 
-void add_step_attack(Tables& tables,
-                     Color color,
-                     PieceType type,
-                     int square,
-                     int row_delta,
-                     int col_delta) {
-    const int sign = orientation(color);
-    const int row = square_row(square) + row_delta * sign;
-    const int col = square_col(square) + col_delta * sign;
-    if (!is_on_board(row, col)) {
-        return;
-    }
-    const int to = make_square(row, col);
-    tables.step_from[color_index(color)][type_index(type)][square].set(to);
-    tables.step_to[color_index(color)][type_index(type)][to].set(square);
-}
-
-std::unique_ptr<Tables> build_tables() {
-    auto ptr = std::make_unique<Tables>();
-    Tables& tables = *ptr;
-
-    for (int square = 0; square < kSquareCount; ++square) {
-        tables.square_bb[square].set(square);
-        tables.all_squares.set(square);
-        tables.file_bb[square_col(square)].set(square);
-    }
-
-    for (int square = 0; square < kSquareCount; ++square) {
-        const int row = square_row(square);
-        const int col = square_col(square);
-        for (int dir = 0; dir < 8; ++dir) {
-            int next_row = row + kDirRow[dir];
-            int next_col = col + kDirCol[dir];
-            Bitboard between;
-            while (is_on_board(next_row, next_col)) {
-                const int to = make_square(next_row, next_col);
-                tables.rays[square][dir].set(to);
-                tables.between[square][to] = between;
-                between.set(to);
-                next_row += kDirRow[dir];
-                next_col += kDirCol[dir];
-            }
-        }
-        tables.rook_lines[square] = tables.rays[square][North] | tables.rays[square][South] |
-                                    tables.rays[square][West] | tables.rays[square][East];
-        tables.bishop_lines[square] =
-            tables.rays[square][NorthWest] | tables.rays[square][NorthEast] |
-            tables.rays[square][SouthWest] | tables.rays[square][SouthEast];
-        tables.lance_lines[color_index(Color::Black)][square] = tables.rays[square][North];
-        tables.lance_lines[color_index(Color::White)][square] = tables.rays[square][South];
-    }
-
-    static constexpr int kPawn[][2] = {{-1, 0}};
-    static constexpr int kKnight[][2] = {{-2, -1}, {-2, 1}};
-    static constexpr int kSilver[][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {1, -1}, {1, 1}};
-    static constexpr int kGold[][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, 0}};
-    static constexpr int kRookStep[][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-    static constexpr int kBishopStep[][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
-
-    for (int color_id = 0; color_id < 2; ++color_id) {
-        const Color color = static_cast<Color>(color_id);
-        for (int square = 0; square < kSquareCount; ++square) {
-            for (const auto& delta : kPawn) {
-                add_step_attack(tables, color, PieceType::Pawn, square, delta[0], delta[1]);
-            }
-            for (const auto& delta : kKnight) {
-                add_step_attack(tables, color, PieceType::Knight, square, delta[0], delta[1]);
-            }
-            for (const auto& delta : kSilver) {
-                add_step_attack(tables, color, PieceType::Silver, square, delta[0], delta[1]);
-            }
-            for (const auto& delta : kGold) {
-                add_step_attack(tables, color, PieceType::Gold, square, delta[0], delta[1]);
-                add_step_attack(tables, color, PieceType::ProPawn, square, delta[0], delta[1]);
-                add_step_attack(tables, color, PieceType::ProLance, square, delta[0], delta[1]);
-                add_step_attack(tables, color, PieceType::ProKnight, square, delta[0], delta[1]);
-                add_step_attack(tables, color, PieceType::ProSilver, square, delta[0], delta[1]);
-            }
-            for (const auto& delta : kStepDirections) {
-                add_step_attack(tables, color, PieceType::King, square, delta[0], delta[1]);
-            }
-            for (const auto& delta : kRookStep) {
-                add_step_attack(tables, color, PieceType::Horse, square, delta[0], delta[1]);
-            }
-            for (const auto& delta : kBishopStep) {
-                add_step_attack(tables, color, PieceType::Dragon, square, delta[0], delta[1]);
-            }
-
-            const int row = square_row(square);
-            if (is_in_promotion_zone(color, row)) {
-                tables.promo_zone[color_id].set(square);
-            }
-            for (int index = 1; index < kHandPieceKinds; ++index) {
-                const PieceType type = static_cast<PieceType>(index);
-                const bool forbidden =
-                    ((type == PieceType::Pawn || type == PieceType::Lance) &&
-                     is_last_rank(color, row)) ||
-                    (type == PieceType::Knight && is_last_two_ranks(color, row));
-                if (!forbidden) {
-                    tables.drop_masks[color_id][index].set(square);
-                }
-            }
-        }
-    }
-
-    const auto ray_eval = [&](int from, int dir, const Bitboard& occ) {
-        const Bitboard ray = tables.rays[from][dir];
-        const Bitboard blockers = ray & occ;
-        if (blockers.none()) return ray;
-        const int first = kDirIncreasing[dir] ? blockers.lsb() : blockers.msb();
-        return ray ^ tables.rays[first][dir];
-    };
-
-    // Build closed-form O(1) 7-bit lookup tables for Rank, File, Diag1 (NW-SE), and Diag2 (NE-SW).
-    for (int sq = 0; sq < kSquareCount; ++sq) {
-        const int row = square_row(sq);
-        const int col = square_col(sq);
-
-        // Rank (inner cols 1..7)
-        for (int idx = 0; idx < 128; ++idx) {
-            Bitboard occ;
-            for (int k = 0; k < 7; ++k) {
-                if ((idx >> k) & 1) occ.set(make_square(row, k + 1));
-            }
-            tables.rank_attacks[sq][idx] = ray_eval(sq, West, occ) | ray_eval(sq, East, occ);
-        }
-
-        // File (inner rows 1..7)
-        for (int idx = 0; idx < 128; ++idx) {
-            Bitboard occ;
-            for (int k = 0; k < 7; ++k) {
-                if ((idx >> k) & 1) occ.set(make_square(k + 1, col));
-            }
-            tables.file_attacks[sq][idx] = ray_eval(sq, North, occ) | ray_eval(sq, South, occ);
-        }
-
-        // Diag1 (NW-SE, dr=+1, dc=+1, step=+10) and Diag2 (NE-SW, dr=+1, dc=-1, step=+8)
-        auto build_diag = [&](int dir_neg, int dir_pos, int dr, int dc,
-                              DiagMagic& magic, std::array<Bitboard, 128>& out_table) {
-            int r = row;
-            int c = col;
-            while (r - dr >= 0 && r - dr < kBoardSize && c - dc >= 0 && c - dc < kBoardSize) {
-                r -= dr;
-                c -= dc;
-            }
-            std::array<int, 7> lo_sqs{};
-            int lo_cnt = 0;
-            int hi_sq = -1;
-            while (r >= 0 && r < kBoardSize && c >= 0 && c < kBoardSize) {
-                if (r >= 1 && r <= 7 && c >= 1 && c <= 7) {
-                    const int s = make_square(r, c);
-                    if (s < 64) {
-                        lo_sqs[lo_cnt++] = s;
-                    } else {
-                        hi_sq = s;
-                    }
-                }
-                r += dr;
-                c += dc;
-            }
-            magic = DiagMagic{};
-            if (lo_cnt > 0) {
-                magic.shift_lo = static_cast<std::uint8_t>(lo_sqs[0]);
-                for (int k = 0; k < lo_cnt; ++k) {
-                    magic.mask_lo |= 1ULL << lo_sqs[k];
-                }
-            }
-            if (hi_sq >= 0) {
-                magic.hi_shift = static_cast<std::uint8_t>(hi_sq - 64);
-                magic.hi_mask = 1ULL;
-            }
-            for (int idx = 0; idx < 128; ++idx) {
-                Bitboard occ;
-                for (int k = 0; k < lo_cnt; ++k) {
-                    if ((idx >> k) & 1) occ.set(lo_sqs[k]);
-                }
-                if (hi_sq >= 0 && ((idx >> 6) & 1)) {
-                    occ.set(hi_sq);
-                }
-                out_table[idx] = ray_eval(sq, dir_neg, occ) | ray_eval(sq, dir_pos, occ);
-            }
-        };
-
-        build_diag(NorthWest, SouthEast, 1, 1, tables.diag1_magic[sq], tables.diag1_attacks[sq]);
-        build_diag(NorthEast, SouthWest, 1, -1, tables.diag2_magic[sq], tables.diag2_attacks[sq]);
-    }
-
-    return ptr;
-}
-
-const Tables& tables() {
-    static const std::unique_ptr<Tables> instance = build_tables();
-    return *instance;
-}
-
-ZobristTables build_zobrist() {
-    ZobristTables zobrist;
-    std::uint64_t seed = 0x7F4A7C159E3779B9ULL;
-
-    for (int color = 0; color < 2; ++color) {
-        for (int type = 0; type < 15; ++type) {
-            for (int square = 0; square < kSquareCount; ++square) {
-                zobrist.board[color][type][square] = splitmix64(seed);
-            }
-        }
-        for (int index = 0; index < kHandPieceKinds; ++index) {
-            for (int count = 0; count < kMaxHandCount; ++count) {
-                zobrist.hand[color][index][count] = splitmix64(seed);
-            }
-        }
-    }
-
-    zobrist.side_to_move = splitmix64(seed);
-    return zobrist;
-}
-
-const ZobristTables& zobrist() {
-    static const ZobristTables instance = build_zobrist();
-    return instance;
-}
-
-constexpr std::uint64_t kFile6Mask =
-    (1ULL << 9) | (1ULL << 18) | (1ULL << 27) | (1ULL << 36) | (1ULL << 45) | (1ULL << 54);
-constexpr std::uint64_t kFile6Magic =
-    (1ULL << 48) | (1ULL << 40) | (1ULL << 32) | (1ULL << 24) | (1ULL << 16) | (1ULL << 8);
-constexpr std::uint64_t kDiag1Magic =
-    (1ULL << 57) | (1ULL << 48) | (1ULL << 39) | (1ULL << 30) | (1ULL << 21) | (1ULL << 12);
-constexpr std::uint64_t kDiag2Magic =
-    (1ULL << 57) | (1ULL << 50) | (1ULL << 43) | (1ULL << 36) | (1ULL << 29) | (1ULL << 22);
-
-#if defined(__GNUC__)
-[[gnu::always_inline]]
-#endif
-inline std::uint32_t file_occ_index(int col, const Bitboard& occupied) {
-    const std::uint64_t idx6 = (((occupied.lo >> col) & kFile6Mask) * kFile6Magic) >> 57;
-    const std::uint64_t bit6 =
-        ((col == 0 ? (occupied.lo >> 63) : (occupied.hi >> (col - 1))) & 1ULL) << 6;
-    return static_cast<std::uint32_t>(idx6 | bit6);
-}
-
-#if defined(__GNUC__)
-[[gnu::always_inline]]
-#endif
-inline Bitboard rook_attacks_from(const Tables& t, int from, const Bitboard& occupied) {
-    const int row = square_row(from);
-    const int col = square_col(from);
-    const std::uint32_t rank_idx = static_cast<std::uint32_t>(
-        (row < 7 ? (occupied.lo >> (row * 9 + 1)) : (occupied.hi >> ((row - 7) * 9))) & 0x7FULL);
-    const std::uint32_t file_idx = file_occ_index(col, occupied);
-    return t.rank_attacks[from][rank_idx] | t.file_attacks[from][file_idx];
-}
-
-#if defined(__GNUC__)
-[[gnu::always_inline]]
-#endif
-inline Bitboard bishop_attacks_from(const Tables& t, int from, const Bitboard& occupied) {
-    const DiagMagic& m1 = t.diag1_magic[from];
-    const std::uint64_t d1_lo = (((occupied.lo & m1.mask_lo) >> m1.shift_lo) * kDiag1Magic) >> 57;
-    const std::uint64_t d1_hi = ((occupied.hi >> m1.hi_shift) & m1.hi_mask) << 6;
-    const DiagMagic& m2 = t.diag2_magic[from];
-    const std::uint64_t d2_lo = (((occupied.lo & m2.mask_lo) >> m2.shift_lo) * kDiag2Magic) >> 57;
-    const std::uint64_t d2_hi = ((occupied.hi >> m2.hi_shift) & m2.hi_mask) << 6;
-    return t.diag1_attacks[from][d1_lo | d1_hi] | t.diag2_attacks[from][d2_lo | d2_hi];
-}
-
-#if defined(__GNUC__)
-[[gnu::always_inline]]
-#endif
-inline Bitboard lance_attacks_from(const Tables& t, int from, Color color, const Bitboard& occupied) {
-    const std::uint32_t file_idx = file_occ_index(square_col(from), occupied);
-    return t.file_attacks[from][file_idx] & t.rays[from][color == Color::Black ? North : South];
-}
-
-
-int capture_value(PieceType type) {
-    return piece_value(type) + piece_value(unpromote(type));
-}
-
-std::uint64_t mix_context(std::uint64_t previous, std::uint64_t key) {
+constexpr std::uint64_t mix_context(std::uint64_t previous, std::uint64_t key) {
     std::uint64_t state = previous ^ (key + 0x9E3779B97F4A7C15ULL);
     return splitmix64(state);
 }
 
-constexpr std::uint64_t kNullHistorySeed = 0xD1B54A32D192ED03ULL;
-
-struct AttackerCandidate {
-    int from = -1;
-    PieceType landing_type = PieceType::Empty;
-    int value = 0;
-};
-
-std::optional<AttackerCandidate> least_valuable_attacker(
-    const Position& position, int target, Color color,
-    const Bitboard& occupied, const Bitboard& remaining) {
-    std::optional<AttackerCandidate> best;
-    Bitboard candidates = position.attackers_to(target, color, occupied) & remaining;
-    while (candidates.any()) {
-        const int from = candidates.pop_lsb();
-        const PieceType type = piece_type(position.piece_at(from));
-        const int value = type == PieceType::King ? kInfinity : capture_value(type);
-        if (best && value >= best->value) continue;
-
-        Bitboard next_occupied = occupied;
-        next_occupied.reset(from);
-        const int king = type == PieceType::King ? target : position.find_king(color);
-        // Remaining contains only original pieces still on their original squares.
-        // The piece on the exchange square is friendly after this capture, so it
-        // must not reappear as the originally captured enemy in attackers_to().
-        if (king >= 0 &&
-            (position.attackers_to(king, opposite(color), next_occupied) & remaining).any())
-            continue;
-        const bool promotion_available = can_promote(type) &&
-            (is_in_promotion_zone(color, square_row(from)) ||
-             is_in_promotion_zone(color, square_row(target)));
-        best = AttackerCandidate{from, promotion_available ? promote(type) : type, value};
+ZobristTables build_zobrist() {
+    ZobristTables z{};
+    std::uint64_t seed = 0x7F4A7C159E3779B9ULL;
+    for (int color = 0; color < 2; ++color) {
+        for (int type = 0; type < 15; ++type) {
+            for (int sq = 0; sq < kSquareCount; ++sq) {
+                z.board[static_cast<std::size_t>(color)][static_cast<std::size_t>(type)]
+                       [static_cast<std::size_t>(sq)] = splitmix64(seed);
+            }
+        }
+        for (int idx = 0; idx < kHandPieceKinds; ++idx) {
+            for (int cnt = 0; cnt < kMaxHandCount; ++cnt) {
+                z.hand[static_cast<std::size_t>(color)][static_cast<std::size_t>(idx)]
+                      [static_cast<std::size_t>(cnt)] = splitmix64(seed);
+            }
+        }
     }
-    return best;
+    z.side_to_move = splitmix64(seed);
+    return z;
+}
+
+const ZobristTables g_zobrist = build_zobrist();
+
+inline int color_index(Color color) { return static_cast<int>(color); }
+inline int type_index(PieceType type) { return static_cast<int>(type); }
+
+void to_move_vector(const MoveList& src, std::vector<Move>& dst) {
+    dst.clear();
+    dst.reserve(src.size());
+    for (const CompactMove m : src) {
+        dst.push_back(m.to_move());
+    }
 }
 
 }  // namespace
 
-Position::Position() {
+Position::Position(UninitializedTag) noexcept : st_(&root_state_) {}
+
+Position::Position() : st_(&root_state_) {
     set_startpos();
 }
 
-void Position::clear() {
+Position::Position(const Position& other)
+    : board_(other.board_),
+      hands_(other.hands_),
+      color_bb_(other.color_bb_),
+      piece_bb_(other.piece_bb_),
+      occupied_(other.occupied_),
+      king_square_(other.king_square_),
+      side_to_move_(other.side_to_move_),
+      ply_count_(other.ply_count_),
+      rules_(other.rules_),
+      st_(&root_state_) {
+    copy_state_chain_from(other);
+}
+
+Position& Position::operator=(const Position& other) {
+    if (this == &other) return *this;
+    board_ = other.board_;
+    hands_ = other.hands_;
+    color_bb_ = other.color_bb_;
+    piece_bb_ = other.piece_bb_;
+    occupied_ = other.occupied_;
+    king_square_ = other.king_square_;
+    side_to_move_ = other.side_to_move_;
+    ply_count_ = other.ply_count_;
+    rules_ = other.rules_;
+    copy_state_chain_from(other);
+    return *this;
+}
+
+Position::Position(Position&& other)
+    : board_(other.board_),
+      hands_(other.hands_),
+      color_bb_(other.color_bb_),
+      piece_bb_(other.piece_bb_),
+      occupied_(other.occupied_),
+      king_square_(other.king_square_),
+      side_to_move_(other.side_to_move_),
+      ply_count_(other.ply_count_),
+      rules_(other.rules_),
+      st_(&root_state_) {
+    if (other.st_ == &other.root_state_) {
+        root_state_ = other.root_state_;
+        root_state_.previous = nullptr;
+        st_ = &root_state_;
+    } else if (other.owned_states_ && !other.owned_states_->empty() &&
+               other.st_ == &other.owned_states_->back() &&
+               other.owned_states_->front().previous == &other.root_state_) {
+        root_state_ = other.root_state_;
+        root_state_.previous = nullptr;
+        owned_states_ = std::move(other.owned_states_);
+        owned_states_->front().previous = &root_state_;
+        st_ = &owned_states_->back();
+        other.st_ = &other.root_state_;
+    } else {
+        copy_state_chain_from(other);
+    }
+}
+
+Position& Position::operator=(Position&& other) {
+    if (this == &other) return *this;
+    board_ = other.board_;
+    hands_ = other.hands_;
+    color_bb_ = other.color_bb_;
+    piece_bb_ = other.piece_bb_;
+    occupied_ = other.occupied_;
+    king_square_ = other.king_square_;
+    side_to_move_ = other.side_to_move_;
+    ply_count_ = other.ply_count_;
+    rules_ = other.rules_;
+    if (other.st_ == &other.root_state_) {
+        owned_states_.reset();
+        root_state_ = other.root_state_;
+        root_state_.previous = nullptr;
+        st_ = &root_state_;
+    } else if (other.owned_states_ && !other.owned_states_->empty() &&
+               other.st_ == &other.owned_states_->back() &&
+               other.owned_states_->front().previous == &other.root_state_) {
+        root_state_ = other.root_state_;
+        root_state_.previous = nullptr;
+        owned_states_ = std::move(other.owned_states_);
+        owned_states_->front().previous = &root_state_;
+        st_ = &owned_states_->back();
+        other.st_ = &other.root_state_;
+    } else {
+        copy_state_chain_from(other);
+    }
+    return *this;
+}
+
+void Position::copy_state_chain_from(const Position& other) {
+    if (other.st_ == nullptr || other.st_->previous == nullptr) {
+        owned_states_.reset();
+        root_state_ = (other.st_ != nullptr) ? *other.st_ : StateInfo{};
+        root_state_.previous = nullptr;
+        st_ = &root_state_;
+        return;
+    }
+
+    std::vector<const StateInfo*> chain;
+    chain.reserve(64);
+    for (const StateInfo* cur = other.st_; cur != nullptr; cur = cur->previous) {
+        chain.push_back(cur);
+    }
+    root_state_ = *chain.back();
+    root_state_.previous = nullptr;
+
+    ensure_owned_states();
+    owned_states_->clear();
+    const StateInfo* prev = &root_state_;
+    for (std::size_t i = chain.size() - 1; i > 0; --i) {
+        StateInfo node = *chain[i - 1];
+        node.previous = prev;
+        owned_states_->push_back(node);
+        prev = &owned_states_->back();
+    }
+    st_ = prev;
+}
+
+void Position::ensure_owned_states() {
+    if (!owned_states_) {
+        owned_states_ = std::make_unique<std::deque<StateInfo>>();
+    }
+}
+
+void Position::clear_internal() {
     board_.fill(0);
-    for (auto& hand : hands_) {
-        hand.fill(0);
-    }
+    hands_ = {Hand{}, Hand{}};
+    color_bb_ = {Bitboard{}, Bitboard{}};
     for (auto& color_bits : piece_bb_) {
-        for (auto& piece_bits : color_bits) {
-            piece_bits = Bitboard{};
-        }
+        for (auto& bb : color_bits) bb = Bitboard{};
     }
-    color_bb_[0] = Bitboard{};
-    color_bb_[1] = Bitboard{};
     occupied_ = Bitboard{};
     king_square_ = {-1, -1};
     side_to_move_ = Color::Black;
     ply_count_ = 0;
-    position_key_ = 0;
-    board_key_ = 0;
-    pawn_key_ = 0;
-    non_pawn_key_ = {0, 0};
-    reset_history(0);
+    owned_states_.reset();
+    root_state_ = StateInfo{};
+    st_ = &root_state_;
+}
+
+void Position::reset_root_state(std::uint64_t seed) {
+    const std::uint64_t pk = st_->position_key;
+    const std::uint64_t bk = st_->board_key;
+    const std::uint64_t pwk = st_->pawn_key;
+    const auto npk = st_->non_pawn_key;
+    owned_states_.reset();
+    root_state_ = StateInfo{};
+    root_state_.position_key = pk;
+    root_state_.board_key = bk;
+    root_state_.pawn_key = pwk;
+    root_state_.non_pawn_key = npk;
+    root_state_.history_context = seed;
+    root_state_.side_to_move = static_cast<std::uint8_t>(side_to_move_);
+    root_state_.checkers_valid = false;
+    root_state_.has_history_entry = false;
+    st_ = &root_state_;
+}
+
+void Position::add_piece_raw(int square, Color color, PieceType type) {
+    const int c = color_index(color);
+    const int t = type_index(type);
+    const std::uint64_t key = g_zobrist.board[c][t][square];
+    root_state_.position_key ^= key;
+    root_state_.board_key ^= key;
+    if (type == PieceType::Pawn) {
+        root_state_.pawn_key ^= key;
+    } else if (type != PieceType::King) {
+        root_state_.non_pawn_key[c] ^= key;
+    }
+    board_[static_cast<std::size_t>(square)] = static_cast<std::int8_t>(encode_piece(color, type));
+    occupied_.set(square);
+    color_bb_[c].set(square);
+    piece_bb_[c][t].set(square);
+    if (type == PieceType::King) {
+        king_square_[c] = static_cast<std::int8_t>(square);
+    }
+}
+
+void Position::remove_piece_raw(int square) {
+    const int piece = board_[static_cast<std::size_t>(square)];
+    if (is_empty(piece)) return;
+    const Color color = piece_color(piece);
+    const int c = color_index(color);
+    const PieceType type = piece_type(piece);
+    const int t = type_index(type);
+    const std::uint64_t key = g_zobrist.board[c][t][square];
+    root_state_.position_key ^= key;
+    root_state_.board_key ^= key;
+    if (type == PieceType::Pawn) {
+        root_state_.pawn_key ^= key;
+    } else if (type != PieceType::King) {
+        root_state_.non_pawn_key[c] ^= key;
+    }
+    occupied_.reset(square);
+    color_bb_[c].reset(square);
+    piece_bb_[c][t].reset(square);
+    board_[static_cast<std::size_t>(square)] = 0;
+    if (type == PieceType::King) {
+        king_square_[c] = -1;
+    }
+}
+
+void Position::add_hand_raw(Color color, PieceType type) {
+    const int c = color_index(color);
+    const int idx = hand_index(type);
+    if (idx <= 0 || idx >= kHandPieceKinds) return;
+    const int count = hands_[c].count_index(idx);
+    if (count >= 0 && count < kMaxHandCount) {
+        const std::uint64_t hk = g_zobrist.hand[c][idx][count];
+        root_state_.position_key ^= hk;
+        if (type != PieceType::Pawn) root_state_.non_pawn_key[c] ^= hk;
+    }
+    hands_[c].add_index(idx);
+}
+
+void Position::remove_hand_raw(Color color, PieceType type) {
+    const int c = color_index(color);
+    const int idx = hand_index(type);
+    if (idx <= 0 || idx >= kHandPieceKinds) return;
+    const int cur = hands_[c].count_index(idx);
+    if (cur <= 0) return;
+    hands_[c].sub_index(idx);
+    const int count = cur - 1;
+    if (count < kMaxHandCount) {
+        const std::uint64_t hk = g_zobrist.hand[c][idx][count];
+        root_state_.position_key ^= hk;
+        if (type != PieceType::Pawn) root_state_.non_pawn_key[c] ^= hk;
+    }
+}
+
+void Position::finalize_sfen(Color stm, int ply) {
+    side_to_move_ = stm;
+    if (stm == Color::White) {
+        root_state_.position_key ^= g_zobrist.side_to_move;
+        root_state_.board_key ^= g_zobrist.side_to_move;
+    }
+    ply_count_ = ply;
+    root_state_.history_context = mix_context(0ULL, root_state_.position_key);
+    root_state_.side_to_move = static_cast<std::uint8_t>(stm);
+    const int k = find_king(stm);
+    root_state_.checkers = (k >= 0) ? attackers_to(k, opposite(stm)) : Bitboard{};
+    root_state_.checkers_valid = true;
+    root_state_.null_boundary = false;
+    root_state_.has_history_entry = true;
+    root_state_.plies_from_null = 0;
+    root_state_.null_depth = 0;
+    root_state_.previous = nullptr;
+    owned_states_.reset();
+    st_ = &root_state_;
+}
+
+void Position::set_startpos() {
+    set_sfen(kStartposSfen);
+}
+
+bool Position::set_sfen(std::string_view sfen, bool tsume) {
+    return notation::parse_sfen(sfen, *this, tsume);
 }
 
 void Position::clear_board() {
-    clear();
+    clear_internal();
 }
 
 void Position::set_piece(int square, Color color, PieceType type) {
-    if (square < 0 || square >= kSquareCount) {
-        return;
-    }
-    remove_piece(square);
+    if (square < 0 || square >= kSquareCount) return;
+    reset_root_state(0ULL);
+    remove_piece_raw(square);
     if (type != PieceType::Empty) {
-        add_piece(square, color, type);
+        add_piece_raw(square, color, type);
     }
-    reset_history(0);
+    root_state_.checkers_valid = false;
+    root_state_.has_history_entry = false;
 }
 
 bool Position::set_hand_count(Color color, PieceType type, int count) {
@@ -485,395 +360,486 @@ bool Position::set_hand_count(Color color, PieceType type, int count) {
     if (idx < 1 || idx >= kHandPieceKinds || count < 0 || count > kMaxHandCount) {
         return false;
     }
-    int& cur = hands_[static_cast<int>(color)][idx];
-    while (cur < count) {
-        add_hand_piece(color, type);
+    reset_root_state(0ULL);
+    while (hands_[color_index(color)].count_index(idx) < count) {
+        add_hand_raw(color, type);
     }
-    while (cur > count) {
-        remove_hand_piece(color, type);
+    while (hands_[color_index(color)].count_index(idx) > count) {
+        remove_hand_raw(color, type);
     }
-    reset_history(0);
+    root_state_.checkers_valid = false;
+    root_state_.has_history_entry = false;
     return true;
 }
 
 void Position::set_side_to_move(Color color) {
     if (side_to_move_ != color) {
+        reset_root_state(0ULL);
         side_to_move_ = color;
-        position_key_ ^= zobrist().side_to_move;
-        board_key_ ^= zobrist().side_to_move;
-        reset_history(0);
+        root_state_.position_key ^= g_zobrist.side_to_move;
+        root_state_.board_key ^= g_zobrist.side_to_move;
+        root_state_.side_to_move = static_cast<std::uint8_t>(color);
+        root_state_.checkers_valid = false;
+        root_state_.has_history_entry = false;
     }
 }
 
-Bitboard Position::between_squares(int from, int to) {
-    if (from < 0 || from >= kSquareCount || to < 0 || to >= kSquareCount) {
-        return Bitboard{};
+void Position::apply_board_move(CompactMove move, StateInfo& next_st, DirtyPiece* dirty) {
+    const StateInfo* prev = st_;
+    std::uint64_t pk = prev->position_key ^ g_zobrist.side_to_move;
+    std::uint64_t bk = prev->board_key ^ g_zobrist.side_to_move;
+    std::uint64_t pwk = prev->pawn_key;
+    std::array<std::uint64_t, 2> npk = prev->non_pawn_key;
+
+    const Color mover = side_to_move_;
+    const int c = color_index(mover);
+    const int to = move.to();
+    const bool is_drop = move.is_drop();
+    int captured = 0;
+
+    if (is_drop) {
+        const PieceType pt = move.piece();
+        const int ti = type_index(pt);
+        const std::uint64_t add_k = g_zobrist.board[c][ti][to];
+        pk ^= add_k;
+        bk ^= add_k;
+        if (pt == PieceType::Pawn) {
+            pwk ^= add_k;
+        } else {
+            npk[c] ^= add_k;
+        }
+        board_[static_cast<std::size_t>(to)] = static_cast<std::int8_t>(encode_piece(mover, pt));
+        occupied_.set(to);
+        color_bb_[c].set(to);
+        piece_bb_[c][ti].set(to);
+
+        const int prev_cnt = hands_[c].count_index(ti);
+        if (prev_cnt > 0) {
+            hands_[c].sub_index(ti);
+            const int new_cnt = prev_cnt - 1;
+            if (new_cnt < kMaxHandCount) {
+                const std::uint64_t hk = g_zobrist.hand[c][ti][new_cnt];
+                pk ^= hk;
+                if (pt != PieceType::Pawn) npk[c] ^= hk;
+            }
+        }
+    } else {
+        const int from = move.from();
+        const PieceType moving_type = piece_type(board_[static_cast<std::size_t>(from)]);
+        const int mti = type_index(moving_type);
+        if (mti <= 0 || mti >= 15) return;
+        const int cap_piece = board_[static_cast<std::size_t>(to)];
+
+        if (!is_empty(cap_piece)) {
+            captured = cap_piece;
+            const Color cap_color = piece_color(cap_piece);
+            const int cc = color_index(cap_color);
+            const PieceType cap_type = piece_type(cap_piece);
+            const int cti = type_index(cap_type);
+
+            const std::uint64_t cap_k = g_zobrist.board[cc][cti][to];
+            pk ^= cap_k;
+            bk ^= cap_k;
+            if (cap_type == PieceType::Pawn) {
+                pwk ^= cap_k;
+            } else if (cap_type != PieceType::King) {
+                npk[cc] ^= cap_k;
+            }
+            color_bb_[cc].reset(to);
+            piece_bb_[cc][cti].reset(to);
+            if (cap_type == PieceType::King) king_square_[cc] = -1;
+
+            const PieceType unprom = unpromote(cap_type);
+            const int hi = type_index(unprom);
+            if (hi > 0 && hi < kHandPieceKinds) {
+                const int cur_cnt = hands_[c].count_index(hi);
+                if (cur_cnt >= 0 && cur_cnt < kMaxHandCount) {
+                    const std::uint64_t hk = g_zobrist.hand[c][hi][cur_cnt];
+                    pk ^= hk;
+                    if (unprom != PieceType::Pawn) npk[c] ^= hk;
+                }
+                hands_[c].add_index(hi);
+            }
+        } else {
+            occupied_.set(to);
+        }
+
+        const std::uint64_t rem_k = g_zobrist.board[c][mti][from];
+        pk ^= rem_k;
+        bk ^= rem_k;
+        if (moving_type == PieceType::Pawn) {
+            pwk ^= rem_k;
+        } else if (moving_type != PieceType::King) {
+            npk[c] ^= rem_k;
+        }
+        occupied_.reset(from);
+        color_bb_[c].reset(from);
+        piece_bb_[c][mti].reset(from);
+        board_[static_cast<std::size_t>(from)] = 0;
+
+        const PieceType landed_type = move.is_promote() ? promote(moving_type) : moving_type;
+        const int lti = type_index(landed_type);
+        if (lti <= 0 || lti >= 15) return;
+        const std::uint64_t add_k = g_zobrist.board[c][lti][to];
+        pk ^= add_k;
+        bk ^= add_k;
+        if (landed_type == PieceType::Pawn) {
+            pwk ^= add_k;
+        } else if (landed_type != PieceType::King) {
+            npk[c] ^= add_k;
+        }
+        board_[static_cast<std::size_t>(to)] =
+            static_cast<std::int8_t>(encode_piece(mover, landed_type));
+        color_bb_[c].set(to);
+        piece_bb_[c][lti].set(to);
+        if (landed_type == PieceType::King) {
+            king_square_[c] = static_cast<std::int8_t>(to);
+        }
     }
-    return tables().between[from][to];
+
+    ++ply_count_;
+    side_to_move_ = opposite(mover);
+
+    next_st.position_key = pk;
+    next_st.board_key = bk;
+    next_st.pawn_key = pwk;
+    next_st.non_pawn_key = npk;
+    next_st.captured = static_cast<std::int8_t>(captured);
+    next_st.side_to_move = static_cast<std::uint8_t>(side_to_move_);
+    next_st.previous = prev;
+
+    if (dirty != nullptr) {
+        dirty->move = move.to_move();
+        dirty->captured = static_cast<std::int8_t>(captured);
+        dirty->landed = board_[static_cast<std::size_t>(to)];
+        dirty->mover = static_cast<std::int8_t>(mover);
+        if (is_drop) {
+            dirty->hand_after = static_cast<std::uint8_t>(hands_[c].count(move.piece()));
+        } else if (captured != 0) {
+            dirty->hand_after = static_cast<std::uint8_t>(
+                hands_[c].count(unpromote(piece_type(captured))));
+        } else {
+            dirty->hand_after = 0;
+        }
+        dirty->king_square = {king_square_[0], king_square_[1]};
+        dirty->position_key = pk;
+    }
 }
 
-void Position::add_piece(int square, Color color, PieceType type) {
-    const int c = static_cast<int>(color);
-    const std::uint64_t piece_key = zobrist().board[c][static_cast<int>(type)][square];
-    position_key_ ^= piece_key;
-    board_key_ ^= piece_key;
-    if (type == PieceType::Pawn) {
-        pawn_key_ ^= piece_key;
-    } else if (type != PieceType::King) {
-        non_pawn_key_[c] ^= piece_key;
-    }
-    board_[square] = encode_piece(color, type);
-    occupied_.set(square);
-    color_bb_[c].set(square);
-    piece_bb_[c][static_cast<int>(type)].set(square);
-    if (type == PieceType::King) {
-        king_square_[c] = square;
-    }
-}
+void Position::revert_board_move(CompactMove move, int captured) {
+    side_to_move_ = opposite(side_to_move_);
+    --ply_count_;
+    const Color mover = side_to_move_;
+    const int c = color_index(mover);
+    const int to = move.to();
 
-void Position::remove_piece(int square) {
-    const int piece = board_[square];
-    if (is_empty(piece)) {
+    if (move.is_drop()) {
+        const PieceType pt = move.piece();
+        const int ti = type_index(pt);
+        occupied_.reset(to);
+        color_bb_[c].reset(to);
+        piece_bb_[c][ti].reset(to);
+        board_[static_cast<std::size_t>(to)] = 0;
+        hands_[c].add_index(ti);
         return;
     }
-    const Color color = piece_color(piece);
-    const int c = static_cast<int>(color);
-    const PieceType type = piece_type(piece);
-    const std::uint64_t piece_key = zobrist().board[c][static_cast<int>(type)][square];
-    position_key_ ^= piece_key;
-    board_key_ ^= piece_key;
-    if (type == PieceType::Pawn) {
-        pawn_key_ ^= piece_key;
-    } else if (type != PieceType::King) {
-        non_pawn_key_[c] ^= piece_key;
-    }
-    occupied_.reset(square);
-    color_bb_[c].reset(square);
-    piece_bb_[c][static_cast<int>(type)].reset(square);
-    board_[square] = 0;
-    if (type == PieceType::King) {
-        king_square_[c] = -1;
-    }
-}
 
-void Position::add_hand_piece(Color color, PieceType type) {
-    const int c = static_cast<int>(color);
-    const int index = hand_index(type);
-    int& count = hands_[c][index];
-    const std::uint64_t hk = zobrist().hand[c][index][count];
-    position_key_ ^= hk;
-    if (type != PieceType::Pawn) {
-        non_pawn_key_[c] ^= hk;
-    }
-    ++count;
-}
+    const int from = move.from();
+    const PieceType landed_type = piece_type(board_[static_cast<std::size_t>(to)]);
+    const PieceType orig_type = move.is_promote() ? unpromote(landed_type) : landed_type;
+    const int lti = type_index(landed_type);
+    const int oti = type_index(orig_type);
 
-void Position::remove_hand_piece(Color color, PieceType type) {
-    const int c = static_cast<int>(color);
-    const int index = hand_index(type);
-    int& count = hands_[c][index];
-    --count;
-    const std::uint64_t hk = zobrist().hand[c][index][count];
-    position_key_ ^= hk;
-    if (type != PieceType::Pawn) {
-        non_pawn_key_[c] ^= hk;
-    }
-}
+    color_bb_[c].reset(to);
+    piece_bb_[c][lti].reset(to);
 
-void Position::set_startpos() {
-    set_sfen(kStartposSfen);
-}
-
-bool Position::set_sfen(const std::string& sfen, bool tsume) {
-    clear();
-    const auto tokens = split_tokens(sfen);
-    if (tokens.size() != 4) {
-        return false;
+    occupied_.set(from);
+    color_bb_[c].set(from);
+    piece_bb_[c][oti].set(from);
+    board_[static_cast<std::size_t>(from)] =
+        static_cast<std::int8_t>(encode_piece(mover, orig_type));
+    if (orig_type == PieceType::King) {
+        king_square_[c] = static_cast<std::int8_t>(from);
     }
 
-    int row = 0;
-    int col = 0;
-    bool promoted = false;
-    std::array<int, 9> totals{};
-    constexpr std::array<int, 9> limits{0, 18, 4, 4, 4, 4, 2, 2, 2};
-    for (char ch : tokens[0]) {
-        if (ch == '/') {
-            if (col != kBoardSize || promoted || row >= 8) {
-                return false;
-            }
-            ++row;
-            col = 0;
-            continue;
+    if (!is_empty(captured)) {
+        const Color cap_color = piece_color(captured);
+        const int cc = color_index(cap_color);
+        const PieceType cap_type = piece_type(captured);
+        const int cti = type_index(cap_type);
+        color_bb_[cc].set(to);
+        piece_bb_[cc][cti].set(to);
+        board_[static_cast<std::size_t>(to)] = static_cast<std::int8_t>(captured);
+        if (cap_type == PieceType::King) {
+            king_square_[cc] = static_cast<std::int8_t>(to);
         }
-        if (ch == '+') {
-            if (promoted) {
-                return false;
-            }
-            promoted = true;
-            continue;
-        }
-        if (std::isdigit(static_cast<unsigned char>(ch))) {
-            if (promoted || ch == '0' || col + ch - '0' > 9) return false;
-            col += ch - '0';
-            continue;
-        }
-        if (!is_on_board(row, col)) {
-            return false;
-        }
-        const auto base = piece_from_letter(ch);
-        if (!base.has_value()) {
-            return false;
-        }
-        PieceType type = base.value();
-        if (++totals[static_cast<int>(type)] > limits[static_cast<int>(type)]) return false;
-        if (promoted) {
-            if (!can_promote(type)) return false;
-            type = promote(type);
-        }
-        const Color color =
-            std::isupper(static_cast<unsigned char>(ch)) ? Color::Black : Color::White;
-        if (type == PieceType::King && find_king(color) != -1) return false;
-        add_piece(make_square(row, col), color, type);
-        ++col;
-        promoted = false;
-    }
-    if (row != 8 || col != kBoardSize || promoted) {
-        return false;
-    }
-
-    if (tokens[1] == "b") {
-        side_to_move_ = Color::Black;
-    } else if (tokens[1] == "w") {
-        side_to_move_ = Color::White;
-        position_key_ ^= zobrist().side_to_move;
-        board_key_ ^= zobrist().side_to_move;
+        const int hi = hand_index(cap_type);
+        if (hi > 0 && hi < kHandPieceKinds) hands_[c].sub_index(hi);
     } else {
-        return false;
+        occupied_.reset(to);
+        board_[static_cast<std::size_t>(to)] = 0;
     }
-
-    if (tokens[2] != "-") {
-        int count = 0;
-        for (char ch : tokens[2]) {
-            if (std::isdigit(static_cast<unsigned char>(ch))) {
-                if (count > 18 || (count == 0 && ch == '0')) return false;
-                count = count * 10 + (ch - '0');
-                continue;
-            }
-            const auto piece = piece_from_letter(ch);
-            if (!piece.has_value() || piece.value() == PieceType::King) {
-                return false;
-            }
-            const int type_index = static_cast<int>(piece.value());
-            totals[type_index] += std::max(count, 1);
-            if (totals[type_index] > limits[type_index]) return false;
-            const Color color =
-                std::isupper(static_cast<unsigned char>(ch)) ? Color::Black : Color::White;
-            for (int remaining = std::max(count, 1); remaining > 0; --remaining) {
-                add_hand_piece(color, piece.value());
-            }
-            count = 0;
-        }
-        if (count != 0) {
-            return false;
-        }
-    }
-
-    const bool black_missing = find_king(Color::Black) == -1;
-    const bool white_missing = find_king(Color::White) == -1;
-    if (tsume ? (black_missing && white_missing) : (black_missing || white_missing)) {
-        return false;
-    }
-
-    try {
-        std::size_t used = 0;
-        const int number = std::stoi(tokens[3], &used);
-        if (used != tokens[3].size() || number < 1 || number > kMaxSfenMoveNumber) return false;
-        ply_count_ = number - 1;
-    } catch (...) {
-        return false;
-    }
-
-    reset_history(0);
-    push_history(mix_context(history_seed_, position_key_), false);
-    return true;
 }
 
-int Position::hand_count(Color color, PieceType type) const {
-    return hands_[static_cast<int>(color)][hand_index(type)];
+void Position::do_move(CompactMove move, StateInfo& next_st, DirtyPiece* dirty) {
+    const StateInfo* prev = st_;
+    apply_board_move(move, next_st, dirty);
+    next_st.history_context = mix_context(prev->history_context, next_st.position_key);
+    next_st.plies_from_null =
+        prev->has_history_entry ? static_cast<std::uint16_t>(prev->plies_from_null + 1) : 0;
+    next_st.null_depth = prev->null_depth;
+    next_st.null_boundary = false;
+    next_st.has_history_entry = true;
+    const int opp_king = find_king(side_to_move_);
+    next_st.checkers =
+        (opp_king >= 0) ? attackers_to(opp_king, opposite(side_to_move_)) : Bitboard{};
+    next_st.checkers_valid = true;
+    st_ = &next_st;
+}
+
+void Position::undo_move(CompactMove move) {
+    const int captured = st_->captured;
+    st_ = st_->previous;
+    revert_board_move(move, captured);
+}
+
+void Position::do_null_move(StateInfo& next_st) {
+    const StateInfo* prev = st_;
+    side_to_move_ = opposite(side_to_move_);
+    next_st.position_key = prev->position_key ^ g_zobrist.side_to_move;
+    next_st.board_key = prev->board_key ^ g_zobrist.side_to_move;
+    next_st.pawn_key = prev->pawn_key;
+    next_st.non_pawn_key = prev->non_pawn_key;
+    next_st.history_context = mix_context(kNullHistorySeed, next_st.position_key);
+    next_st.captured = 0;
+    next_st.plies_from_null = 0;
+    next_st.null_depth = static_cast<std::uint16_t>(prev->null_depth + 1);
+    next_st.side_to_move = static_cast<std::uint8_t>(side_to_move_);
+    const int k = find_king(side_to_move_);
+    next_st.checkers = (k >= 0) ? attackers_to(k, opposite(side_to_move_)) : Bitboard{};
+    next_st.checkers_valid = true;
+    next_st.null_boundary = true;
+    next_st.has_history_entry = true;
+    next_st.previous = prev;
+    st_ = &next_st;
+}
+
+void Position::undo_null_move() {
+    st_ = st_->previous;
+    side_to_move_ = opposite(side_to_move_);
+}
+
+void Position::drop_history_before_null() {
+    if (st_->null_depth == 0) return;
+    std::vector<const StateInfo*> tail;
+    for (const StateInfo* cur = st_; cur != nullptr; cur = cur->previous) {
+        tail.push_back(cur);
+        if (cur->null_boundary) break;
+    }
+    root_state_ = *tail.back();
+    root_state_.null_boundary = false;
+    root_state_.null_depth = 0;
+    root_state_.plies_from_null = 0;
+    root_state_.previous = nullptr;
+
+    if (tail.size() == 1) {
+        owned_states_.reset();
+        st_ = &root_state_;
+        return;
+    }
+    ensure_owned_states();
+    owned_states_->clear();
+    const StateInfo* prev = &root_state_;
+    std::uint16_t dist = 0;
+    for (std::size_t i = tail.size() - 1; i > 0; --i) {
+        StateInfo node = *tail[i - 1];
+        node.null_boundary = false;
+        node.null_depth = 0;
+        node.plies_from_null = ++dist;
+        node.previous = prev;
+        owned_states_->push_back(node);
+        prev = &owned_states_->back();
+    }
+    st_ = prev;
 }
 
 bool Position::do_move(const Move& move) {
-    if (!move.is_valid()) {
-        return false;
-    }
-    do_move_unchecked(move);
+    if (!move.is_valid()) return false;
+    drop_history_before_null();
+    ensure_owned_states();
+    owned_states_->emplace_back();
+    StateInfo& next_st = owned_states_->back();
+    do_move(CompactMove::from_move(move), next_st);
     return true;
 }
 
 void Position::make_move(const Move& move, MoveUndo& undo) {
-    undo.captured = 0;
-    const Color mover = side_to_move_;
-    if (move.drop) {
-        add_piece(move.to, mover, move.piece);
-        remove_hand_piece(mover, move.piece);
+    const StateInfo* prev = st_;
+    undo.prev_st = prev;
+    if (prev == &scratch_state_) {
+        undo.saved_position_key = scratch_state_.position_key;
+        undo.saved_board_key = scratch_state_.board_key;
+        undo.saved_pawn_key = scratch_state_.pawn_key;
+        undo.saved_non_pawn_key = scratch_state_.non_pawn_key;
+        undo.saved_side_to_move = scratch_state_.side_to_move;
     } else {
-        const PieceType moving_type = piece_type(board_[move.from]);
-        const int captured_piece = board_[move.to];
-        if (!is_empty(captured_piece)) {
-            undo.captured = captured_piece;
-            add_hand_piece(mover, unpromote(piece_type(captured_piece)));
-            remove_piece(move.to);
-        }
-        remove_piece(move.from);
-        add_piece(move.to, mover, move.promote ? promote(moving_type) : moving_type);
+        scratch_state_.history_context = prev->history_context;
+        scratch_state_.plies_from_null = prev->plies_from_null;
+        scratch_state_.null_depth = prev->null_depth;
+        scratch_state_.null_boundary = false;
+        scratch_state_.has_history_entry = false;
+        scratch_state_.checkers_valid = false;
+        scratch_state_.previous = prev;
     }
-    ++ply_count_;
-    side_to_move_ = opposite(side_to_move_);
-    position_key_ ^= zobrist().side_to_move;
-    board_key_ ^= zobrist().side_to_move;
+    const StateInfo* base_previous = scratch_state_.previous;
+    apply_board_move(CompactMove::from_move(move), scratch_state_, nullptr);
+    undo.captured = scratch_state_.captured;
+    scratch_state_.previous = base_previous;
+    st_ = &scratch_state_;
 }
 
 void Position::unmake_move(const Move& move, const MoveUndo& undo) {
-    side_to_move_ = opposite(side_to_move_);
-    position_key_ ^= zobrist().side_to_move;
-    board_key_ ^= zobrist().side_to_move;
-    --ply_count_;
-    const Color mover = side_to_move_;
-    if (move.drop) {
-        remove_piece(move.to);
-        add_hand_piece(mover, move.piece);
-        return;
+    if (undo.prev_st == &scratch_state_) {
+        scratch_state_.position_key = undo.saved_position_key;
+        scratch_state_.board_key = undo.saved_board_key;
+        scratch_state_.pawn_key = undo.saved_pawn_key;
+        scratch_state_.non_pawn_key = undo.saved_non_pawn_key;
+        scratch_state_.side_to_move = undo.saved_side_to_move;
+        st_ = &scratch_state_;
+    } else {
+        st_ = undo.prev_st;
     }
-    PieceType moving_type = piece_type(board_[move.to]);
-    if (move.promote) {
-        moving_type = unpromote(moving_type);
-    }
-    remove_piece(move.to);
-    add_piece(move.from, mover, moving_type);
-    if (!is_empty(undo.captured)) {
-        add_piece(move.to, piece_color(undo.captured), piece_type(undo.captured));
-        remove_hand_piece(mover, unpromote(piece_type(undo.captured)));
-    }
+    revert_board_move(CompactMove::from_move(move), undo.captured);
 }
 
-void Position::do_move_unchecked(const Move& move) {
-    drop_history_before_null();
-    const std::uint64_t previous_context = history_context();
-    MoveUndo undo;
-    make_move(move, undo);
-    push_history(mix_context(previous_context, position_key_), false);
+void Position::make_search_move(const Move& move, MoveUndo& undo) {
+    do_move(CompactMove::from_move(move), undo.state);
+    undo.captured = undo.state.captured;
+}
+
+void Position::unmake_search_move(const Move& move, const MoveUndo& undo) {
+    st_ = undo.state.previous;
+    revert_board_move(CompactMove::from_move(move), undo.captured);
+}
+
+void Position::make_search_null_move() {
+    ensure_owned_states();
+    owned_states_->emplace_back();
+    StateInfo& next_st = owned_states_->back();
+    do_null_move(next_st);
+}
+
+void Position::unmake_search_null_move() {
+    undo_null_move();
+    owned_states_->pop_back();
+}
+
+Position Position::make_null_move() const {
+    Position next = *this;
+    next.reset_root_state(kNullHistorySeed);
+    next.side_to_move_ = opposite(next.side_to_move_);
+    next.root_state_.position_key ^= g_zobrist.side_to_move;
+    next.root_state_.board_key ^= g_zobrist.side_to_move;
+    next.root_state_.side_to_move = static_cast<std::uint8_t>(next.side_to_move_);
+    return next;
+}
+
+std::uint64_t Position::transposition_key() const {
+    std::uint64_t context = mix_context(st_->history_context, st_->position_key);
+    context = mix_context(context, static_cast<std::uint64_t>(ply_count_));
+    context = mix_context(context, static_cast<std::uint64_t>(rules_.max_moves_to_draw));
+    return mix_context(context,
+                       static_cast<std::uint64_t>(rules_.entering_king_rule) * 2U +
+                           static_cast<unsigned>(rules_.generate_all_legal_moves));
+}
+
+TerminalStatus Position::repetition_status(int search_ply, bool* repeated_in_history) const {
+    if (repeated_in_history) *repeated_in_history = false;
+    if (!st_->has_history_entry || st_->plies_from_null < 4) return {};
+
+    const std::uint64_t cur_key = st_->position_key;
+    int occurrences = 1;
+    bool search_loop = false;
+    const StateInfo* match_node = nullptr;
+
+    // 同一局面は必ず同手番（偶数手前）にしか現れないため、2 手刻みで高速走査する。
+    int dist = 0;
+    const StateInfo* p = st_;
+    while (true) {
+        if (p->null_boundary) break;
+        const StateInfo* s1 = p->previous;
+        if (s1 == nullptr || !s1->has_history_entry || s1->null_boundary) break;
+        const StateInfo* s2 = s1->previous;
+        if (s2 == nullptr || !s2->has_history_entry) break;
+        p = s2;
+        dist += 2;
+        if (p->position_key == cur_key) {
+            ++occurrences;
+            match_node = p;
+            if (occurrences >= 4) break;
+            if (search_ply > 0 && dist <= search_ply && occurrences >= 2) {
+                search_loop = true;
+                break;
+            }
+        }
+    }
+
+    if (repeated_in_history) *repeated_in_history = occurrences >= 2;
+    if (occurrences < 4 && !search_loop) return {};
+
+    // 千日手が実際に成立した場合だけ 1 手ずつ連続王手を判定する。
+    std::array<bool, 2> continuous_check = {true, true};
+    std::array<bool, 2> seen_move = {false, false};
+    for (const StateInfo* cur = st_; cur != nullptr && cur != match_node; cur = cur->previous) {
+        const Color stm = static_cast<Color>(cur->side_to_move);
+        const int mover = color_index(opposite(stm));
+        seen_move[mover] = true;
+        continuous_check[mover] = continuous_check[mover] && cur->checkers.any();
+    }
+
+    const int opponent = color_index(opposite(side_to_move_));
+    const int own = color_index(side_to_move_);
+    if (seen_move[opponent] && continuous_check[opponent]) {
+        return {TerminalOutcome::Win, TerminalReason::PerpetualCheck};
+    }
+    if (seen_move[own] && continuous_check[own]) {
+        return {TerminalOutcome::Loss, TerminalReason::PerpetualCheck};
+    }
+    return {TerminalOutcome::Draw, TerminalReason::Repetition};
 }
 
 TerminalStatus Position::search_terminal_status(int search_ply, bool& repeated_in_history) const {
-    const TerminalStatus repetition = repetition_status(search_ply, &repeated_in_history);
-    if (repetition.is_terminal()) return repetition;
-    return rule_terminal_status(true);
+    const TerminalStatus rep = repetition_status(search_ply, &repeated_in_history);
+    if (rep.is_terminal()) return rep;
+    return rules::rule_terminal_status(*this, true);
 }
 
 TerminalStatus Position::terminal_status() const {
-    const TerminalStatus repetition = repetition_status(0, nullptr);
-    if (repetition.is_terminal()) return repetition;
-    return rule_terminal_status(false);
+    const TerminalStatus rep = repetition_status(0, nullptr);
+    if (rep.is_terminal()) return rep;
+    return rules::rule_terminal_status(*this, false);
 }
 
 bool Position::has_threefold_in_history() const {
-    if (null_depth_ != 0) return true;
-    for (std::size_t bucket = 0; bucket < rep_counts_.size(); ++bucket) {
-        if (rep_counts_[bucket] < 3) continue;
-        for (std::size_t i = 0; i < history_.size(); ++i) {
-            if ((history_[i].key & 255) != bucket) continue;
-            int count = 1;
-            for (std::size_t j = i + 1; j < history_.size(); ++j) {
-                if (history_[j].key == history_[i].key && ++count >= 3) return true;
-            }
-        }
+    if (st_->null_depth != 0) return true;
+    std::vector<std::uint64_t> keys;
+    keys.reserve(static_cast<std::size_t>(st_->plies_from_null) + 1);
+    for (const StateInfo* cur = st_; cur != nullptr; cur = cur->previous) {
+        if (cur->has_history_entry) keys.push_back(cur->position_key);
+        if (cur->null_boundary) break;
+    }
+    std::sort(keys.begin(), keys.end());
+    for (std::size_t i = 2; i < keys.size(); ++i) {
+        if (keys[i] == keys[i - 2]) return true;
     }
     return false;
 }
 
-TerminalStatus Position::rule_terminal_status(bool cached_check) const {
-    if (rules_.entering_king_rule == EnteringKingRule::TryRule) {
-        if (is_try_rule_win(Color::Black)) {
-            return TerminalStatus{
-                side_to_move_ == Color::Black ? TerminalOutcome::Win : TerminalOutcome::Loss,
-                TerminalReason::TryRule,
-            };
-        }
-        if (is_try_rule_win(Color::White)) {
-            return TerminalStatus{
-                side_to_move_ == Color::White ? TerminalOutcome::Win : TerminalOutcome::Loss,
-                TerminalReason::TryRule,
-            };
-        }
-    }
-    if (rules_.max_moves_to_draw > 0 && ply_count_ >= rules_.max_moves_to_draw &&
-        !(cached_check ? side_to_move_in_check() : is_in_check(side_to_move_))) {
-        return TerminalStatus{TerminalOutcome::Draw, TerminalReason::MoveLimit};
-    }
-    if (rules_.entering_king_rule != EnteringKingRule::NoEnteringKing &&
-        rules_.entering_king_rule != EnteringKingRule::TryRule) {
-        if (can_declare_win()) {
-            return TerminalStatus{TerminalOutcome::Win, TerminalReason::DeclarationWin};
-        }
-        if (is_impasse_position()) {
-            const int own_points =
-                impasse_points(side_to_move_) + handicap_entering_king_bonus(side_to_move_);
-            const int opponent_points = impasse_points(opposite(side_to_move_)) +
-                                        handicap_entering_king_bonus(opposite(side_to_move_));
-            const int own_threshold = impasse_threshold(side_to_move_);
-            const int opponent_threshold = impasse_threshold(opposite(side_to_move_));
-            if (own_points >= own_threshold && opponent_points >= opponent_threshold) {
-                return TerminalStatus{TerminalOutcome::Draw, TerminalReason::Impasse};
-            }
-            if (own_points < own_threshold && opponent_points >= opponent_threshold) {
-                return TerminalStatus{TerminalOutcome::Loss, TerminalReason::Impasse};
-            }
-            if (own_points >= own_threshold && opponent_points < opponent_threshold) {
-                return TerminalStatus{TerminalOutcome::Win, TerminalReason::Impasse};
-            }
-        }
-    }
-    return TerminalStatus{};
-}
-
 bool Position::can_declare_win() const {
-    if (rules_.entering_king_rule == EnteringKingRule::NoEnteringKing ||
-        rules_.entering_king_rule == EnteringKingRule::TryRule) {
-        return false;
-    }
-    const Color color = side_to_move_;
-    const int king_square = find_king(color);
-    if (king_square == -1 || !is_in_promotion_zone(color, square_row(king_square))) {
-        return false;
-    }
-    if (is_in_check(color)) {
-        return false;
-    }
-    if (pieces_in_opponent_camp(color) < 10) {
-        return false;
-    }
-    if (declaration_points(color) + handicap_entering_king_bonus(color) < declaration_threshold(color)) {
-        return false;
-    }
-    return !opponent_has_mate_in_one(color);
-}
-
-template <typename Visit>
-void Position::for_each_line_blocker(int king, Color slider_color, Color blocker_color, Visit&& visit) const {
-    const auto& t = tables();
-    Bitboard snipers = aligned_sliders(king, slider_color);
-    while (snipers.any()) {
-        const int sniper = snipers.pop_lsb();
-        const Bitboard blockers = t.between[king][sniper] & occupied_;
-        if (blockers.none() || blockers.more_than_one()) continue;
-        const int blocker = blockers.lsb();
-        if (piece_color(board_[blocker]) != blocker_color) continue;
-        visit(blocker, sniper);
-    }
+    return rules::can_declare_win(*this);
 }
 
 void Position::prepare_check_info(CheckInfo& info) const {
-    const auto& t = tables();
     const Color color = side_to_move_;
     const Color enemy = opposite(color);
     const int c = color_index(color);
@@ -881,17 +847,16 @@ void Position::prepare_check_info(CheckInfo& info) const {
     info.king = ek;
     info.fallback = false;
     info.discovered = Bitboard{};
-    info.discovered_count = 0;
     if (ek < 0) return;
 
-    const Bitboard pawn_att = t.step_to[c][type_index(PieceType::Pawn)][ek];
-    const Bitboard knight_att = t.step_to[c][type_index(PieceType::Knight)][ek];
-    const Bitboard silver_att = t.step_to[c][type_index(PieceType::Silver)][ek];
-    const Bitboard gold_att = t.step_to[c][type_index(PieceType::Gold)][ek];
-    const Bitboard king_att = t.step_to[c][type_index(PieceType::King)][ek];
-    const Bitboard lance_att = lance_attacks(ek, enemy, occupied_);
-    const Bitboard bishop_att = bishop_attacks(ek, occupied_);
-    const Bitboard rook_att = rook_attacks(ek, occupied_);
+    const Bitboard pawn_att = attacks::step_attackers_mask(ek, PieceType::Pawn, color);
+    const Bitboard knight_att = attacks::step_attackers_mask(ek, PieceType::Knight, color);
+    const Bitboard silver_att = attacks::step_attackers_mask(ek, PieceType::Silver, color);
+    const Bitboard gold_att = attacks::step_attackers_mask(ek, PieceType::Gold, color);
+    const Bitboard king_att = attacks::step_attackers_mask(ek, PieceType::King, color);
+    const Bitboard lance_att = attacks::lance_attacks(ek, enemy, occupied_);
+    const Bitboard bishop_att = attacks::bishop_attacks(ek, occupied_);
+    const Bitboard rook_att = attacks::rook_attacks(ek, occupied_);
 
     const auto& pb = piece_bb_[c];
     const Bitboard existing =
@@ -900,12 +865,14 @@ void Position::prepare_check_info(CheckInfo& info) const {
         (pb[type_index(PieceType::Silver)] & silver_att) |
         ((pb[type_index(PieceType::Gold)] | pb[type_index(PieceType::ProPawn)] |
           pb[type_index(PieceType::ProLance)] | pb[type_index(PieceType::ProKnight)] |
-          pb[type_index(PieceType::ProSilver)]) & gold_att) |
+          pb[type_index(PieceType::ProSilver)]) &
+         gold_att) |
         (pb[type_index(PieceType::Lance)] & lance_att) |
         ((pb[type_index(PieceType::Bishop)] | pb[type_index(PieceType::Horse)]) & bishop_att) |
         ((pb[type_index(PieceType::Rook)] | pb[type_index(PieceType::Dragon)]) & rook_att) |
         ((pb[type_index(PieceType::King)] | pb[type_index(PieceType::Horse)] |
-          pb[type_index(PieceType::Dragon)]) & king_att);
+          pb[type_index(PieceType::Dragon)]) &
+         king_att);
     if (existing.any()) {
         info.fallback = true;
         return;
@@ -927,237 +894,216 @@ void Position::prepare_check_info(CheckInfo& info) const {
     info.direct[type_index(PieceType::Horse)] = king_att | bishop_att;
     info.direct[type_index(PieceType::Dragon)] = king_att | rook_att;
 
-    for_each_line_blocker(ek, color, color, [&](int blocker, int sniper) {
-        info.discovered.set(blocker);
-        info.discovered_squares[info.discovered_count] = blocker;
-        info.discovered_lines[info.discovered_count] = t.between[ek][sniper];
-        ++info.discovered_count;
-    });
+    Bitboard snipers = aligned_sliders(ek, color);
+    while (snipers.any()) {
+        const int sniper = snipers.pop_lsb();
+        const Bitboard blockers = attacks::between_bb(ek, sniper) & occupied_;
+        if (blockers.any() && !blockers.more_than_one()) {
+            const int blocker = blockers.lsb();
+            if (color_bb_[c].test(blocker)) info.discovered.set(blocker);
+        }
+    }
 }
 
-bool Position::gives_check(const Move& move, const CheckInfo& info) const {
+bool Position::gives_check(CompactMove move, const CheckInfo& info) const {
     if (!move.is_valid()) return false;
     if (info.fallback) return gives_check(move);
     if (info.king < 0) return false;
-    const PieceType landed = move.drop ? move.piece : (move.promote ? promote(move.piece) : move.piece);
-    if (info.direct[static_cast<int>(landed)].test(move.to)) return true;
-    if (!move.drop && info.discovered.test(move.from)) {
-        return !info.discovered_line(move.from).test(move.to);
+    const PieceType landed =
+        move.is_drop() ? move.piece() : (move.is_promote() ? promote(move.piece()) : move.piece());
+    if (info.direct[type_index(landed)].test(move.to())) return true;
+    if (!move.is_drop() && info.discovered.test(move.from())) {
+        return !attacks::line_bb(info.king, move.from()).test(move.to());
     }
     return false;
 }
 
-bool Position::gives_check(const Move& move) const {
-    if (!move.is_valid()) {
-        return false;
-    }
+bool Position::gives_check(const Move& move, const CheckInfo& info) const {
+    if (!move.is_valid()) return false;
+    return gives_check(CompactMove::from_move(move), info);
+}
 
-    const Color attacker = side_to_move_;
-    const int king_square = find_king(opposite(attacker));
-    if (king_square == -1) {
-        return false;
+bool Position::is_square_attacked_after_move(int square,
+                                             Color by,
+                                             CompactMove move,
+                                             PieceType moved_type) const {
+    const int c = color_index(by);
+    const Bitboard to_bb = square_bb(move.to());
+    Bitboard occ = occupied_ | to_bb;
+    Bitboard removed;
+    if (!move.is_drop()) {
+        removed = square_bb(move.from());
+        occ &= ~removed;
     }
+    const auto pieces_after = [&](PieceType type) {
+        Bitboard bb = piece_bb_[c][type_index(type)] & ~removed;
+        if (type == moved_type) bb |= to_bb;
+        return bb;
+    };
 
-    PieceType moved_type = move.piece;
-    if (!move.drop) {
-        const int moving_piece = board_[move.from];
-        if (is_empty(moving_piece) || piece_color(moving_piece) != attacker) {
-            return false;
+    for (const PieceType type : kStepPieces) {
+        if ((pieces_after(type) & attacks::step_attackers_mask(square, type, by)).any()) {
+            return true;
         }
-        moved_type = move.promote ? promote(piece_type(moving_piece)) : piece_type(moving_piece);
     }
+    const Bitboard rooks = pieces_after(PieceType::Rook) | pieces_after(PieceType::Dragon);
+    if (rooks.any() && (rooks & attacks::rook_attacks(square, occ)).any()) return true;
+    const Bitboard bishops = pieces_after(PieceType::Bishop) | pieces_after(PieceType::Horse);
+    if (bishops.any() && (bishops & attacks::bishop_attacks(square, occ)).any()) return true;
+    const Bitboard lances = pieces_after(PieceType::Lance);
+    return lances.any() && (lances & attacks::lance_attacks(square, opposite(by), occ)).any();
+}
 
-    return is_square_attacked_after_move(king_square, attacker, move, moved_type);
+bool Position::gives_check(CompactMove move) const {
+    if (!move.is_valid()) return false;
+    const Color attacker = side_to_move_;
+    const int king_sq = find_king(opposite(attacker));
+    if (king_sq == -1) return false;
+
+    PieceType moved_type = move.piece();
+    if (!move.is_drop()) {
+        const int moving_piece = piece_at(move.from());
+        if (is_empty(moving_piece) || piece_color(moving_piece) != attacker) return false;
+        moved_type =
+            move.is_promote() ? promote(piece_type(moving_piece)) : piece_type(moving_piece);
+    }
+    return is_square_attacked_after_move(king_sq, attacker, move, moved_type);
+}
+
+bool Position::gives_check(const Move& move) const {
+    if (!move.is_valid()) return false;
+    return gives_check(CompactMove::from_move(move));
 }
 
 int Position::static_exchange_eval(const Move& move) const {
-    if (!move.is_valid() || move.to < 0 || move.to >= kSquareCount ||
-        (!move.drop && (move.from < 0 || move.from >= kSquareCount))) return 0;
-    const PieceType moving_type = move.drop ? move.piece : piece_type(board_[move.from]);
-    if (moving_type == PieceType::Empty) return 0;
-    const PieceType landing_type = move.promote ? promote(moving_type) : moving_type;
-    const int captured_piece = board_[move.to];
-    Bitboard occupied = occupied_;
-    Bitboard remaining = occupied_;
-    remaining.reset(move.to);
-    occupied.set(move.to);
-    if (!move.drop) {
-        remaining.reset(move.from);
-        occupied.reset(move.from);
-    }
-    std::array<int, 64> gains{};
-    gains[0] = (captured_piece == 0 ? 0 : capture_value(piece_type(captured_piece))) +
-               piece_value(landing_type) - piece_value(moving_type);
-    Color side = opposite(side_to_move_);
-    PieceType occupant_type = landing_type;
-    int depth = 0;
-    while (occupant_type != PieceType::King && depth + 1 < static_cast<int>(gains.size())) {
-        const auto attacker = least_valuable_attacker(*this, move.to, side, occupied, remaining);
-        if (!attacker) break;
-        const PieceType attacker_type = piece_type(board_[attacker->from]);
-        ++depth;
-        gains[depth] = capture_value(occupant_type) +
-                       piece_value(attacker->landing_type) - piece_value(attacker_type) -
-                       gains[depth - 1];
-        occupied.reset(attacker->from);
-        remaining.reset(attacker->from);
-        occupant_type = attacker->landing_type;
-        side = opposite(side);
-    }
-    while (depth > 0) {
-        gains[depth - 1] = -std::max(-gains[depth - 1], gains[depth]);
-        --depth;
-    }
-    return gains[0];
+    return shogi::static_exchange_eval(*this, move);
 }
 
-Position Position::make_null_move() const {
-    Position next = *this;
-    next.side_to_move_ = opposite(next.side_to_move_);
-    next.position_key_ ^= zobrist().side_to_move;
-    next.board_key_ ^= zobrist().side_to_move;
-    next.reset_history(kNullHistorySeed);
-    return next;
+int Position::static_exchange_eval(CompactMove move) const {
+    return shogi::static_exchange_eval(*this, move);
 }
 
 std::string Position::move_to_usi(const Move& move) const {
-    if (!move.is_valid()) {
-        return "resign";
-    }
-    if (move.drop) {
-        return std::string{piece_letter(move.piece)} + "*" + square_to_usi(move.to);
-    }
-    std::string text = square_to_usi(move.from) + square_to_usi(move.to);
-    if (move.promote) {
-        text += '+';
-    }
-    return text;
+    return notation::move_to_usi(move);
+}
+
+std::string Position::move_to_usi(CompactMove move) const {
+    return notation::move_to_usi(move);
 }
 
 std::string Position::to_sfen_without_ply() const {
-    std::string sfen;
-    for (int row = 0; row < kBoardSize; ++row) {
-        if (row > 0) {
-            sfen += '/';
-        }
-        int empty_count = 0;
-        for (int col = 0; col < kBoardSize; ++col) {
-            const int piece = board_[make_square(row, col)];
-            if (is_empty(piece)) {
-                ++empty_count;
-                continue;
-            }
-            if (empty_count > 0) {
-                sfen += static_cast<char>('0' + empty_count);
-                empty_count = 0;
-            }
-            const PieceType type = piece_type(piece);
-            if (is_promoted(type)) {
-                sfen += '+';
-            }
-            char letter = piece_letter(type);
-            if (piece_color(piece) == Color::White) {
-                letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
-            }
-            sfen += letter;
-        }
-        if (empty_count > 0) {
-            sfen += static_cast<char>('0' + empty_count);
-        }
-    }
-
-    sfen += ' ';
-    sfen += (side_to_move_ == Color::Black) ? 'b' : 'w';
-    sfen += ' ';
-
-    std::string hand_str;
-    static constexpr PieceType kHandOrder[] = {
-        PieceType::Rook, PieceType::Bishop, PieceType::Gold, PieceType::Silver,
-        PieceType::Knight, PieceType::Lance, PieceType::Pawn,
-    };
-    for (Color color : {Color::Black, Color::White}) {
-        for (PieceType type : kHandOrder) {
-            const int count = hand_count(color, type);
-            if (count <= 0) {
-                continue;
-            }
-            if (count > 1) {
-                hand_str += std::to_string(count);
-            }
-            char letter = piece_letter(type);
-            if (color == Color::White) {
-                letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
-            }
-            hand_str += letter;
-        }
-    }
-    sfen += hand_str.empty() ? "-" : hand_str;
-    return sfen;
+    return notation::to_sfen_without_ply(*this);
 }
 
 std::string Position::to_sfen() const {
-    std::string sfen = to_sfen_without_ply();
-    sfen += ' ';
-    sfen += std::to_string(ply_count_ + 1);
-    return sfen;
+    return notation::to_sfen(*this);
 }
 
-std::optional<Move> Position::parse_usi_move(const std::string& move_text) const {
-    for (const Move& move : generate_legal_moves()) {
-        if (move_to_usi(move) == move_text) return move;
-    }
-    return std::nullopt;
+std::optional<Move> Position::parse_usi_move(std::string_view move_text) const {
+    return notation::parse_usi_move(*this, move_text);
 }
 
-bool Position::apply_usi_move(const std::string& move_text) {
+bool Position::apply_usi_move(std::string_view move_text) {
     const auto move = parse_usi_move(move_text);
     if (!move) return false;
-    do_move_unchecked(*move);
-    return true;
+    return do_move(*move);
 }
 
-Bitboard Position::rook_attacks(int from, const Bitboard& occupied) const {
-    return rook_attacks_from(tables(), from, occupied);
+std::vector<Move> Position::generate_legal_moves() const {
+    std::vector<Move> moves;
+    generate_legal_moves(moves);
+    return moves;
 }
 
-Bitboard Position::bishop_attacks(int from, const Bitboard& occupied) const {
-    return bishop_attacks_from(tables(), from, occupied);
+std::vector<Move> Position::generate_legal_moves(bool include_drops,
+                                                 bool enforce_pawn_drop_mate) const {
+    MoveList list;
+    movegen::generate_moves<GenType::All>(*this, list, include_drops, enforce_pawn_drop_mate);
+    std::vector<Move> moves;
+    to_move_vector(list, moves);
+    return moves;
 }
 
-Bitboard Position::lance_attacks(int from, Color color, const Bitboard& occupied) const {
-    return lance_attacks_from(tables(), from, color, occupied);
+std::vector<Move> Position::generate_search_legal_moves() const {
+    return generate_legal_moves();
+}
+
+std::vector<Move> Position::generate_quiescence_moves() const {
+    std::vector<Move> moves;
+    generate_quiescence_moves(moves);
+    return moves;
+}
+
+std::vector<Move> Position::generate_checking_moves() const {
+    std::vector<Move> moves;
+    generate_checking_moves(moves);
+    return moves;
+}
+
+void Position::generate_legal_moves(std::vector<Move>& moves) const {
+    MoveList list;
+    movegen::generate_moves<GenType::All>(*this, list);
+    to_move_vector(list, moves);
+}
+
+void Position::generate_search_legal_moves(std::vector<Move>& moves) const {
+    generate_legal_moves(moves);
+}
+
+void Position::generate_quiescence_moves(std::vector<Move>& moves) const {
+    MoveList list;
+    movegen::generate_moves<GenType::Tactical>(*this, list);
+    to_move_vector(list, moves);
+}
+
+void Position::generate_quiet_moves(std::vector<Move>& moves) const {
+    MoveList list;
+    movegen::generate_moves<GenType::Quiets>(*this, list);
+    to_move_vector(list, moves);
+}
+
+void Position::generate_checking_moves(std::vector<Move>& moves) const {
+    MoveList list;
+    movegen::generate_moves<GenType::Checks>(*this, list);
+    to_move_vector(list, moves);
+}
+
+bool Position::has_legal_move() const {
+    return movegen::has_legal_move(*this);
+}
+
+bool Position::is_legal_move(const Move& move) const {
+    return movegen::is_legal_move(*this, move, true);
+}
+
+bool Position::is_legal_move(CompactMove move) const {
+    return movegen::is_legal_move(*this, move, true);
 }
 
 Bitboard Position::step_attacks_from(int from, PieceType type, Color color) const {
-    return tables().step_from[color_index(color)][type_index(type)][from];
+    return attacks::step_attacks(from, type, color);
 }
 
-Bitboard Position::attacks_from(int from, PieceType type, Color color, const Bitboard& occupied) const {
-    const auto& t = tables();
-    Bitboard attacks = t.step_from[color_index(color)][type_index(type)][from];
-    switch (type) {
-        case PieceType::Lance:
-            return attacks | lance_attacks(from, color, occupied);
-        case PieceType::Bishop:
-        case PieceType::Horse:
-            return attacks | bishop_attacks(from, occupied);
-        case PieceType::Rook:
-        case PieceType::Dragon:
-            return attacks | rook_attacks(from, occupied);
-        default:
-            return attacks;
-    }
+Bitboard Position::attacks_from(int from, PieceType type, Color color,
+                                const Bitboard& occupied) const {
+    return attacks::attacks_from(from, type, color, occupied);
 }
 
-// by の飛び駒（飛・龍・角・馬・香）のうち、occupied を遮蔽として square に利いているもの。
-// 同一線上の飛び駒は少ないので、駒ごとに間の升が空いているかを調べる
+Bitboard Position::aligned_sliders(int square, Color by) const {
+    const auto& bb = piece_bb_[color_index(by)];
+    return ((bb[type_index(PieceType::Rook)] | bb[type_index(PieceType::Dragon)]) &
+            attacks::rook_line(square)) |
+           ((bb[type_index(PieceType::Bishop)] | bb[type_index(PieceType::Horse)]) &
+            attacks::bishop_line(square)) |
+           (bb[type_index(PieceType::Lance)] & attacks::lance_line(square, opposite(by)));
+}
+
 Bitboard Position::slider_attackers_to(int square, Color by, const Bitboard& occupied) const {
-    const auto& t = tables();
     Bitboard candidates = aligned_sliders(square, by);
     Bitboard attackers;
     while (candidates.any()) {
         const int from = candidates.pop_lsb();
-        if ((t.between[square][from] & occupied).none()) {
+        if ((attacks::between_bb(square, from) & occupied).none()) {
             attackers.set(from);
         }
     }
@@ -1165,741 +1111,53 @@ Bitboard Position::slider_attackers_to(int square, Color by, const Bitboard& occ
 }
 
 Bitboard Position::attackers_to(int square, Color by, const Bitboard& occupied) const {
-    const auto& t = tables();
     const int c = color_index(by);
-    const auto& bb = piece_bb_[color_index(by)];
-    const auto& step_to = t.step_to[c];
-    // 金と成駒は利きが同じなのでまとめ、玉の利きは馬・龍の近接利きの和として扱う
-    const Bitboard golds = bb[type_index(PieceType::Gold)] | bb[type_index(PieceType::ProPawn)] |
-                           bb[type_index(PieceType::ProLance)] |
-                           bb[type_index(PieceType::ProKnight)] |
-                           bb[type_index(PieceType::ProSilver)];
+    const auto& bb = piece_bb_[c];
+    const Bitboard golds =
+        bb[type_index(PieceType::Gold)] | bb[type_index(PieceType::ProPawn)] |
+        bb[type_index(PieceType::ProLance)] | bb[type_index(PieceType::ProKnight)] |
+        bb[type_index(PieceType::ProSilver)];
     const Bitboard king = bb[type_index(PieceType::King)];
-    Bitboard attackers =
-        (bb[type_index(PieceType::Pawn)] & step_to[type_index(PieceType::Pawn)][square]) |
-        (bb[type_index(PieceType::Knight)] & step_to[type_index(PieceType::Knight)][square]) |
-        (bb[type_index(PieceType::Silver)] & step_to[type_index(PieceType::Silver)][square]) |
-        (golds & step_to[type_index(PieceType::Gold)][square]) |
+    const Bitboard steps =
+        (bb[type_index(PieceType::Pawn)] & attacks::step_attackers_mask(square, PieceType::Pawn, by)) |
+        (bb[type_index(PieceType::Knight)] & attacks::step_attackers_mask(square, PieceType::Knight, by)) |
+        (bb[type_index(PieceType::Silver)] & attacks::step_attackers_mask(square, PieceType::Silver, by)) |
+        (golds & attacks::step_attackers_mask(square, PieceType::Gold, by)) |
         ((bb[type_index(PieceType::Horse)] | king) &
-         step_to[type_index(PieceType::Horse)][square]) |
+         attacks::step_attackers_mask(square, PieceType::Horse, by)) |
         ((bb[type_index(PieceType::Dragon)] | king) &
-         step_to[type_index(PieceType::Dragon)][square]);
-    return attackers | slider_attackers_to(square, by, occupied);
+         attacks::step_attackers_mask(square, PieceType::Dragon, by));
+    return steps | slider_attackers_to(square, by, occupied);
 }
 
 Bitboard Position::attackers_to(int square, Color by) const {
     return attackers_to(square, by, occupied_);
 }
 
-// 遮蔽を無視して square と同じ線上にある by の飛び駒（ピン・開き王手の候補）
-Bitboard Position::aligned_sliders(int square, Color by) const {
-    const auto& t = tables();
-    const auto& bb = piece_bb_[color_index(by)];
-    return ((bb[type_index(PieceType::Rook)] | bb[type_index(PieceType::Dragon)]) &
-            t.rook_lines[square]) |
-           ((bb[type_index(PieceType::Bishop)] | bb[type_index(PieceType::Horse)]) &
-            t.bishop_lines[square]) |
-           (bb[type_index(PieceType::Lance)] & t.lance_lines[color_index(opposite(by))][square]);
-}
-
-bool Position::is_square_attacked_after_move(int square,
-                                             Color by,
-                                             const Move& move,
-                                             PieceType moved_type) const {
-    const auto& t = tables();
-    const int c = color_index(by);
-    const Bitboard to_bb = t.square_bb[move.to];
-    Bitboard occupied = occupied_ | to_bb;
-    Bitboard removed;
-    if (!move.drop) {
-        removed = t.square_bb[move.from];
-        occupied &= ~removed;
-    }
-    const auto pieces_after = [&](PieceType type) {
-        Bitboard bb = piece_bb_[c][type_index(type)] & ~removed;
-        if (type == moved_type) {
-            bb |= to_bb;
-        }
-        return bb;
-    };
-
-    for (const PieceType type : kStepPieces) {
-        if ((pieces_after(type) & t.step_to[c][type_index(type)][square]).any()) {
-            return true;
-        }
-    }
-    const Bitboard rooks = pieces_after(PieceType::Rook) | pieces_after(PieceType::Dragon);
-    if (rooks.any() && (rooks & rook_attacks(square, occupied)).any()) {
-        return true;
-    }
-    const Bitboard bishops = pieces_after(PieceType::Bishop) | pieces_after(PieceType::Horse);
-    if (bishops.any() && (bishops & bishop_attacks(square, occupied)).any()) {
-        return true;
-    }
-    const Bitboard lances = pieces_after(PieceType::Lance);
-    return lances.any() && (lances & lance_attacks(square, opposite(by), occupied)).any();
-}
-
-bool Position::is_square_attacked_after_king_move(int square, Color by, int king_from) const {
-    return attackers_to(square, by, occupied_ ^ tables().square_bb[king_from]).any();
-}
-
-void Position::prepare_gen_state(Color color, GenState& state) const {
-    const auto& t = tables();
-    const int c = color_index(color);
-    state.color = color;
-    state.own_occ = color_bb_[c];
-    state.checkers = Bitboard{};
-    state.pinned = Bitboard{};
-    state.pin_count = 0;
-    state.move_mask = t.all_squares;
-    state.in_check = false;
-
-    const int king_square = find_king(color);
-    if (king_square < 0) {
-        return;
-    }
-    const Color enemy = opposite(color);
-    const bool known_not_in_check =
-        !history_.empty() && history_.back().key == position_key_ &&
-        history_.back().side_to_move == color && !history_.back().side_in_check;
-    if (!known_not_in_check) {
-        state.checkers = attackers_to(king_square, enemy);
-        state.in_check = state.checkers.any();
-        if (state.in_check && !state.checkers.more_than_one()) {
-            // 単王手: 玉以外の駒は王手駒を取るか、飛び利きを遮る升にしか動けない
-            const int checker = state.checkers.lsb();
-            state.move_mask = t.square_bb[checker] | t.between[king_square][checker];
-        }
-    }
-
-    for_each_line_blocker(king_square, enemy, color, [&](int blocker, int sniper) {
-        state.pinned.set(blocker);
-        state.pin_squares[state.pin_count] = blocker;
-        state.pin_lines[state.pin_count] = t.between[king_square][sniper] | t.square_bb[sniper];
-        ++state.pin_count;
-    });
-}
-
-Bitboard Position::GenState::pin_line(int square) const {
-    for (int i = 0; i < pin_count; ++i) {
-        if (pin_squares[i] == square) {
-            return pin_lines[i];
-        }
-    }
-    return Bitboard{};
-}
-
-Bitboard Position::CheckInfo::discovered_line(int square) const {
-    for (int i = 0; i < discovered_count; ++i) {
-        if (discovered_squares[i] == square) {
-            return discovered_lines[i];
-        }
-    }
-    return Bitboard{};
-}
-
-// landing_type の駒が color 側の駒として置かれたとき、enemy_king に王手となる升
 Bitboard Position::check_targets(PieceType landing_type,
                                  Color color,
                                  int enemy_king,
                                  const Bitboard& occupied) const {
-    const auto& t = tables();
-    const Bitboard steps = t.step_to[color_index(color)][type_index(landing_type)][enemy_king];
-    switch (landing_type) {
-        case PieceType::Lance:
-            return lance_attacks(enemy_king, opposite(color), occupied);
-        case PieceType::Bishop:
-            return bishop_attacks(enemy_king, occupied);
-        case PieceType::Rook:
-            return rook_attacks(enemy_king, occupied);
-        case PieceType::Horse:
-            return steps | bishop_attacks(enemy_king, occupied);
-        case PieceType::Dragon:
-            return steps | rook_attacks(enemy_king, occupied);
-        case PieceType::King:
-            return Bitboard{};
-        default:
-            return steps;
-    }
+    return attacks::check_targets(landing_type, color, enemy_king, occupied);
 }
 
-void Position::generate_king_moves(const GenState& state,
-                                   MoveSelection selection,
-                                   const CheckInfo* check_info,
-                                   std::vector<Move>& moves) const {
-    const auto& t = tables();
-    const Color color = state.color;
-    const int from = find_king(color);
-    if (from < 0) {
-        return;
-    }
-    const Color enemy = opposite(color);
-    Bitboard targets = t.step_from[color_index(color)][type_index(PieceType::King)][from];
-    const bool direct_checks = check_info != nullptr && !check_info->fallback;
-    if (selection == MoveSelection::Quiet) {
-        targets &= ~occupied_;
-    } else if (selection == MoveSelection::Tactical && !state.in_check && !direct_checks) {
-        targets &= color_bb_[color_index(enemy)];
-    } else {
-        targets &= ~state.own_occ;
-    }
-    // 玉同士が隣接する不正局面でも相手玉を取る手は生成しない
-    targets &= ~piece_bb_[color_index(enemy)][type_index(PieceType::King)];
-    if (targets.none()) {
-        return;
-    }
-    const Bitboard occupied_without_king = occupied_ ^ t.square_bb[from];
-    Bitboard open_line;
-    if (direct_checks) {
-        if (!check_info->discovered.test(from)) {
-            return;  // 玉自身は直接王手できないので、開き王手にならなければ生成しない
-        }
-        open_line = check_info->discovered_line(from);
-    }
-
-    while (targets.any()) {
-        const int to = targets.pop_lsb();
-        if (attackers_to(to, enemy, occupied_without_king).any()) {
-            continue;
-        }
-        const Move move{from, to, PieceType::King, false, false};
-        if (direct_checks) {
-            if (!open_line.test(to)) {
-                moves.push_back(move);
-            }
-        } else if (should_keep_generated_move(move, selection, state.in_check)) {
-            moves.push_back(move);
-        }
-    }
+bool Position::piece_attacks_square(int from, int target, PieceType type, Color color) const {
+    return attacks::attacks_from(from, type, color, occupied_).test(target);
 }
 
-void Position::generate_piece_moves(const GenState& state,
-                                    PieceType type,
-                                    MoveSelection selection,
-                                    const CheckInfo* check_info,
-                                    std::vector<Move>& moves) const {
-    const auto& t = tables();
-    const Color color = state.color;
-    const int c = color_index(color);
-    const int ec = color_index(opposite(color));
-    const int ti = type_index(type);
-    const bool direct_checks = check_info != nullptr && !check_info->fallback;
-    Bitboard pieces = piece_bb_[c][ti];
-    if (pieces.none()) {
-        return;
-    }
-    const bool fast_quiet = !direct_checks && selection == MoveSelection::Quiet;
-    const bool fast_tactical = !direct_checks && selection == MoveSelection::Tactical && !state.in_check;
-    const bool promotable = can_promote(type);
-    const bool is_slider = (type == PieceType::Lance || type == PieceType::Bishop ||
-                            type == PieceType::Rook || type == PieceType::Horse ||
-                            type == PieceType::Dragon);
-    const Bitboard* step_tbl = t.step_from[c][ti].data();
-    const Bitboard enemy_non_king =
-        color_bb_[ec] & ~piece_bb_[ec][type_index(PieceType::King)];
-    const Bitboard quiet_mask = (type == PieceType::Pawn || type == PieceType::Lance || type == PieceType::Knight)
-                                    ? (~occupied_ & t.drop_masks[c][ti])
-                                    : ~occupied_;
-    Bitboard plain_static;
-    Bitboard promo_static;
-    if (direct_checks) {
-        plain_static = check_info->direct[ti];
-        if (promotable) promo_static = check_info->direct[type_index(promote(type))];
-    }
-    while (pieces.any()) {
-        const int from = pieces.pop_lsb();
-        Bitboard targets;
-        if (!is_slider) {
-            targets = step_tbl[from];
-        } else {
-            switch (type) {
-                case PieceType::Lance:
-                    targets = lance_attacks(from, color, occupied_);
-                    break;
-                case PieceType::Bishop:
-                    targets = bishop_attacks(from, occupied_);
-                    break;
-                case PieceType::Rook:
-                    targets = rook_attacks(from, occupied_);
-                    break;
-                case PieceType::Horse:
-                    targets = step_tbl[from] | bishop_attacks(from, occupied_);
-                    break;
-                default:  // Dragon
-                    targets = step_tbl[from] | rook_attacks(from, occupied_);
-                    break;
-            }
-        }
-        if (fast_quiet) {
-            targets &= quiet_mask;
-        } else if (fast_tactical) {
-            if (!promotable) {
-                targets &= enemy_non_king;
-            } else if (is_in_promotion_zone(color, square_row(from))) {
-                targets &= ~state.own_occ;
-            } else {
-                targets &= (enemy_non_king | (t.promo_zone[c] & ~occupied_));
-            }
-        } else {
-            targets &= ~state.own_occ;
-        }
-        targets &= state.move_mask;
-        if (state.pinned.test(from)) {
-            targets &= state.pin_line(from);
-        }
-        if (targets.none()) {
-            continue;
-        }
-
-        if (fast_quiet) {
-            while (targets.any()) {
-                moves.push_back(Move{from, targets.pop_lsb(), type, false, false});
-            }
-            continue;
-        }
-        if (fast_tactical && !promotable) {
-            while (targets.any()) {
-                moves.push_back(Move{from, targets.pop_lsb(), type, false, false});
-            }
-            continue;
-        }
-
-        if (!direct_checks) {
-            while (targets.any()) {
-                const int to = targets.pop_lsb();
-                add_move_variants(from, to, type, selection, state.in_check, moves);
-            }
-            continue;
-        }
-
-        // 移動元が空く前提で、移動先に置いた駒が相手玉に利く升と、開き王手を集める
-        Bitboard plain = plain_static;
-        Bitboard promoted = promo_static;
-        if (is_slider && plain_static.test(from)) {
-            const Bitboard occupied_after = occupied_ ^ t.square_bb[from];
-            plain = check_targets(type, color, check_info->king, occupied_after);
-            if (promotable) {
-                promoted = check_targets(promote(type), color, check_info->king, occupied_after);
-            }
-        }
-        const bool discovered = check_info->discovered.test(from);
-        const Bitboard open_line = discovered ? check_info->discovered_line(from) : Bitboard{};
-        Bitboard candidates = targets & (plain | promoted);
-        if (discovered) {
-            candidates |= targets & ~open_line;
-        }
-        while (candidates.any()) {
-            const int to = candidates.pop_lsb();
-            const bool opens = discovered && !open_line.test(to);
-            add_checking_variants(from, to, type, plain.test(to) || opens,
-                                  promoted.test(to) || opens, moves);
-        }
-    }
-}
-
-void Position::add_move_variants(int from,
-                                 int to,
-                                 PieceType piece,
-                                 MoveSelection selection,
-                                 bool in_check,
-                                 std::vector<Move>& moves) const {
-    if (selection == MoveSelection::Quiet) {
-        if (!must_promote(piece, side_to_move_, square_row(to))) {
-            moves.push_back(Move{from, to, piece, false, false});
-        }
-        return;
-    }
-
-    const int target = board_[to];
-    if (!is_empty(target) && piece_type(target) == PieceType::King) {
-        return;
-    }
-
-    const Color color = side_to_move_;
-    const int from_row = square_row(from);
-    const int to_row = square_row(to);
-    const bool promotion_available =
-        can_promote(piece) &&
-        (is_in_promotion_zone(color, from_row) || is_in_promotion_zone(color, to_row));
-    const bool promotion_required = must_promote(piece, color, to_row);
-
-    if (!promotion_required) {
-        const Move move{from, to, piece, false, false};
-        if (should_keep_generated_move(move, selection, in_check)) {
-            moves.push_back(move);
-        }
-    }
-    if (promotion_available) {
-        const Move move{from, to, piece, true, false};
-        if (should_keep_generated_move(move, selection, in_check)) {
-            moves.push_back(move);
-        }
-    }
-}
-
-// 王手になることが分かっている変化（不成・成）だけを add_move_variants と同じ順で追加する
-void Position::add_checking_variants(int from,
-                                     int to,
-                                     PieceType piece,
-                                     bool plain_checks,
-                                     bool promoted_checks,
-                                     std::vector<Move>& moves) const {
-    const int target = board_[to];
-    if (!is_empty(target) && piece_type(target) == PieceType::King) {
-        return;
-    }
-
-    const Color color = side_to_move_;
-    const int to_row = square_row(to);
-    const bool promotion_available =
-        can_promote(piece) &&
-        (is_in_promotion_zone(color, square_row(from)) || is_in_promotion_zone(color, to_row));
-    if (plain_checks && !must_promote(piece, color, to_row)) {
-        moves.push_back(Move{from, to, piece, false, false});
-    }
-    if (promoted_checks && promotion_available) {
-        moves.push_back(Move{from, to, piece, true, false});
-    }
-}
-
-void Position::add_drop_moves(const GenState& state,
-                              bool enforce_pawn_drop_mate,
-                              MoveSelection selection,
-                              const CheckInfo* check_info,
-                              std::vector<Move>& moves) const {
-    if (selection == MoveSelection::Tactical && !state.in_check) {
-        return;
-    }
-
-    const auto& t = tables();
-    const Color color = state.color;
-    const int c = color_index(color);
-    const bool direct_checks = check_info != nullptr && !check_info->fallback;
-    const Bitboard empty = t.all_squares & ~occupied_ & state.move_mask;
-
-    Bitboard pawn_files;
-    if (hands_[c][type_index(PieceType::Pawn)] > 0) {
-        Bitboard pawns = piece_bb_[c][type_index(PieceType::Pawn)];
-        while (pawns.any()) {
-            pawn_files |= t.file_bb[square_col(pawns.pop_lsb())];
-        }
-    }
-
-    for (int index = 1; index < kHandPieceKinds; ++index) {
-        const PieceType piece = static_cast<PieceType>(index);
-        if (hands_[c][index] == 0) {
-            continue;
-        }
-        Bitboard targets = empty & t.drop_masks[c][index];
-        if (piece == PieceType::Pawn) {
-            targets &= ~pawn_files;  // 二歩
-        }
-        if (direct_checks) {
-            targets &= check_info->direct[index];
-        }
-
-        while (targets.any()) {
-            const int to = targets.pop_lsb();
-            const Move move{-1, to, piece, false, true};
-            if (piece == PieceType::Pawn && enforce_pawn_drop_mate && is_pawn_drop_mate(move)) {
-                continue;
-            }
-            if (direct_checks || should_keep_generated_move(move, selection, state.in_check)) {
-                moves.push_back(move);
-            }
-        }
-    }
-}
-
-std::vector<Move> Position::generate_legal_moves() const {
-    return generate_legal_moves(true, true, MoveSelection::All);
-}
-
-std::vector<Move> Position::generate_legal_moves(bool include_drops,
-                                                 bool enforce_pawn_drop_mate) const {
-    return generate_legal_moves(include_drops, enforce_pawn_drop_mate, MoveSelection::All);
-}
-
-std::vector<Move> Position::generate_search_legal_moves() const {
-    return generate_legal_moves(true, true, MoveSelection::All);
-}
-
-std::vector<Move> Position::generate_quiescence_moves() const {
-    return generate_legal_moves(true, true, MoveSelection::Tactical);
-}
-
-std::vector<Move> Position::generate_checking_moves() const {
-    return generate_legal_moves(true, true, MoveSelection::Checking);
-}
-
-void Position::generate_legal_moves(std::vector<Move>& moves) const {
-    generate_moves(moves, true, true, MoveSelection::All);
-}
-
-void Position::generate_search_legal_moves(std::vector<Move>& moves) const {
-    generate_moves(moves, true, true, MoveSelection::All);
-}
-
-void Position::generate_quiescence_moves(std::vector<Move>& moves) const {
-    generate_moves(moves, true, true, MoveSelection::Tactical);
-}
-
-void Position::generate_quiet_moves(std::vector<Move>& moves) const {
-    generate_moves(moves, true, true, MoveSelection::Quiet);
-}
-
-void Position::generate_checking_moves(std::vector<Move>& moves) const {
-    generate_moves(moves, true, true, MoveSelection::Checking);
-}
-
-std::vector<Move> Position::generate_legal_moves(bool include_drops,
-                                                 bool enforce_pawn_drop_mate,
-                                                 MoveSelection selection) const {
-    std::vector<Move> moves;
-    moves.reserve(128);
-    generate_moves(moves, include_drops, enforce_pawn_drop_mate, selection);
-    return moves;
-}
-
-void Position::generate_moves(std::vector<Move>& moves,
-                              bool include_drops,
-                              bool enforce_pawn_drop_mate,
-                              MoveSelection selection) const {
-    moves.clear();
-    const Color color = side_to_move_;
-    GenState state;
-    prepare_gen_state(color, state);
-    if (selection == MoveSelection::Quiet && state.in_check) {
-        return;
-    }
-
-    CheckInfo info;
-    const CheckInfo* check_info = nullptr;
-    if (selection == MoveSelection::Checking) {
-        prepare_check_info(info);
-        if (info.king < 0) {
-            return;  // 王手をかける相手玉がない
-        }
-        check_info = &info;
-    }
-
-    generate_king_moves(state, selection, check_info, moves);
-    if (state.checkers.more_than_one()) {
-        return;  // 両王手は玉を動かすしかない
-    }
-    const int c = color_index(color);
-    for (const PieceType type : kPieceOrder) {
-        if (piece_bb_[c][type_index(type)].none()) {
-            continue;
-        }
-        generate_piece_moves(state, type, selection, check_info, moves);
-    }
-    if (include_drops) {
-        add_drop_moves(state, enforce_pawn_drop_mate, selection, check_info, moves);
-    }
-}
-
-bool Position::should_keep_generated_move(const Move& move,
-                                          MoveSelection selection,
-                                          bool in_check) const {
-    switch (selection) {
-        case MoveSelection::All:
-            return true;
-        case MoveSelection::Tactical:
-            return in_check || board_[move.to] != 0 || move.promote;
-        case MoveSelection::Quiet:
-            return !in_check && board_[move.to] == 0 && !move.promote;
-        case MoveSelection::Checking:
-            return gives_check(move);
-        default:
-            return true;
-    }
-}
-
-bool Position::has_pawn_on_file(Color color, int col) const {
-    return (piece_bb_[color_index(color)][type_index(PieceType::Pawn)] & tables().file_bb[col])
-        .any();
-}
-
-bool Position::is_legal_move(const Move& move) const {
-    return is_legal_move(move, true);
-}
-
-bool Position::is_legal_move(const Move& move, bool enforce_pawn_drop_mate) const {
-    const int type = static_cast<int>(move.piece);
-    if (move.to < 0 || move.to >= kSquareCount || type < 1 || type > 14) return false;
-    const Color color = side_to_move_;
-    const Color enemy = opposite(color);
-    const int target = board_[move.to];
-    if (move.drop) {
-        if (move.from != -1 || move.promote || type >= kHandPieceKinds || target != 0 ||
-            hands_[color_index(color)][type] <= 0 ||
-            !tables().drop_masks[color_index(color)][type].test(move.to)) return false;
-        if (move.piece == PieceType::Pawn && has_pawn_on_file(color, square_col(move.to))) return false;
-    } else {
-        if (move.from < 0 || move.from >= kSquareCount || move.from == move.to) return false;
-        const int piece = board_[move.from];
-        if (piece == 0 || piece_color(piece) != color || piece_type(piece) != move.piece) return false;
-        if (target != 0 && (piece_color(target) == color || piece_type(target) == PieceType::King))
-            return false;
-        if (move.promote) {
-            if (!can_promote(move.piece) ||
-                !(is_in_promotion_zone(color, square_row(move.from)) ||
-                  is_in_promotion_zone(color, square_row(move.to)))) return false;
-        } else if (must_promote(move.piece, color, square_row(move.to))) {
-            return false;
-        }
-        if (!attacks_from(move.from, move.piece, color, occupied_).test(move.to)) return false;
-        if (move.piece == PieceType::King) {
-            if (move.from != find_king(color)) return false;
-            Bitboard without_king = occupied_;
-            without_king.reset(move.from);
-            return attackers_to(move.to, enemy, without_king).none();
-        }
-    }
-
-    GenState state;
-    prepare_gen_state(color, state);
-    if (state.checkers.more_than_one() || !state.move_mask.test(move.to)) return false;
-    if (!move.drop && state.pinned.test(move.from) && !state.pin_line(move.from).test(move.to))
-        return false;
-    return !(move.drop && move.piece == PieceType::Pawn && enforce_pawn_drop_mate &&
-             is_pawn_drop_mate(move));
-}
-
-// 歩を打った後に相手玉が王手を受けていて、打つ手以外の応手がない（打ち歩詰め）か。
-// 打つ手は元から王手を受けている不正局面でも考慮しない（従来の判定と同じ）
-bool Position::is_pawn_drop_mate(const Move& move) const {
-    const Color attacker = side_to_move_;
-    const Color defender = opposite(attacker);
-    const int king_square = find_king(defender);
-    if (king_square < 0) {
-        return false;
-    }
-    // 打つ手は利きの線を開かないので、王手になるのは歩自身の利きか元からの王手だけ。
-    // 元からの王手は、打った歩がその線を塞いで消えることもある（has_evasion は王手がなければ true を返す）
-    const bool pawn_checks =
-        tables().step_to[color_index(attacker)][type_index(PieceType::Pawn)][king_square].test(
-            move.to);
-    if (!pawn_checks && !attackers_to(king_square, attacker).any()) {
-        return false;
-    }
-    Position next = *this;
-    MoveUndo undo;
-    next.make_move(move, undo);
-    return !next.has_evasion(king_square, false);
-}
-
-bool Position::has_legal_move() const {
-    const int king_square = find_king(side_to_move_);
-    if (king_square >= 0 && attackers_to(king_square, opposite(side_to_move_)).any()) {
-        return has_evasion(king_square, true);
-    }
-    return !generate_legal_moves().empty();
-}
-
-// 王手がかかっている手番側に合法な応手があるか（手を列挙せずに判定する）。
-// allow_drops が false なら打ち合いを考慮しない
-bool Position::has_evasion(int king_square, bool allow_drops) const {
-    const auto& t = tables();
-    const Color color = side_to_move_;
-    const Color enemy = opposite(color);
-    const int c = color_index(color);
-
-    // 玉の移動（王手駒を玉で取る手を含む）
-    Bitboard king_targets = t.step_from[c][type_index(PieceType::King)][king_square];
-    king_targets &= ~color_bb_[c];
-    king_targets &= ~piece_bb_[color_index(enemy)][type_index(PieceType::King)];
-    const Bitboard occupied_without_king = occupied_ ^ t.square_bb[king_square];
-    while (king_targets.any()) {
-        const int to = king_targets.pop_lsb();
-        if (!attackers_to(to, enemy, occupied_without_king).any()) {
-            return true;
-        }
-    }
-
-    const Bitboard checkers = attackers_to(king_square, enemy);
-    if (checkers.none()) {
-        // 王手がかかっていない（手番でない側に王手がかかった不正局面で、その線を塞ぐ歩を打った後など）。
-        // 応じる必要がないので詰みではない（空の王手駒から lsb() を読まない）
-        return true;
-    }
-    if (checkers.more_than_one()) {
-        return false;
-    }
-    const int checker = checkers.lsb();
-    if (piece_type(board_[checker]) == PieceType::King) {
-        return false;  // 玉同士が隣接する不正局面: 駒で相手玉は取れない
-    }
-
-    // ピンされた駒は王手駒を取ることも合駒することもできない
-    Bitboard pinned;
-    for_each_line_blocker(king_square, enemy, color, [&](int blocker, int) { pinned.set(blocker); });
-    const Bitboard movers = color_bb_[c] & ~pinned & ~t.square_bb[king_square];
-
-    // 王手駒を取る
-    if ((attackers_to(checker, color) & movers).any()) {
-        return true;
-    }
-
-    // 合駒（移動合い・打ち合い）
-    const Bitboard between = t.between[king_square][checker];
-    if (between.none()) {
-        return false;
-    }
-    Bitboard squares = between;
-    while (squares.any()) {
-        if ((attackers_to(squares.pop_lsb(), color) & movers).any()) {
-            return true;
-        }
-    }
-    if (!allow_drops) {
-        return false;
-    }
-    Bitboard pawn_files;
-    if (hands_[c][type_index(PieceType::Pawn)] > 0) {
-        Bitboard pawns = piece_bb_[c][type_index(PieceType::Pawn)];
-        while (pawns.any()) {
-            pawn_files |= t.file_bb[square_col(pawns.pop_lsb())];
-        }
-    }
-    for (int index = 1; index < kHandPieceKinds; ++index) {
-        if (hands_[c][index] == 0) {
-            continue;
-        }
-        Bitboard drops = between & t.drop_masks[c][index];
-        if (index == type_index(PieceType::Pawn)) {
-            drops &= ~pawn_files;
-            while (drops.any()) {
-                const Move move{-1, drops.pop_lsb(), PieceType::Pawn, false, true};
-                if (!is_pawn_drop_mate(move)) {
-                    return true;
-                }
-            }
-            continue;
-        }
-        if (drops.any()) {
-            return true;
-        }
-    }
-    return false;
-}
-
-int Position::find_king(Color color) const {
-    return king_square_[static_cast<int>(color)];
+Bitboard Position::between_squares(int from, int to) {
+    if (from < 0 || from >= kSquareCount || to < 0 || to >= kSquareCount) return Bitboard{};
+    return attacks::between_bb(from, to);
 }
 
 bool Position::is_in_check(Color color) const {
-    const int king_square = find_king(color);
-    if (king_square == -1) {
-        return false;
-    }
-    return attackers_to(king_square, opposite(color)).any();
+    const int king_sq = find_king(color);
+    if (king_sq == -1) return false;
+    return attackers_to(king_sq, opposite(color)).any();
 }
 
 bool Position::side_to_move_in_check() const {
-    if (!history_.empty()) return history_.back().side_in_check;
+    if (st_->checkers_valid) return st_->checkers.any();
     return is_in_check(side_to_move_);
 }
 
@@ -1909,280 +1167,15 @@ bool Position::has_non_pawn_material(Color color) const {
         color_bb_[c] & ~(piece_bb_[c][type_index(PieceType::King)] |
                          piece_bb_[c][type_index(PieceType::Pawn)]);
     if (non_pawn.any()) return true;
-    for (int index = static_cast<int>(PieceType::Lance);
-         index <= static_cast<int>(PieceType::Rook);
-         ++index) {
-        if (hands_[c][index] > 0) return true;
-    }
-    return false;
+    return hands_[c].has_non_pawn();
 }
 
 bool Position::is_square_attacked(int square, Color by) const {
     return attackers_to(square, by).any();
 }
 
-bool Position::piece_attacks_square(int from, int target, PieceType type, Color color) const {
-    return attacks_from(from, type, color, occupied_).test(target);
-}
-
-std::uint64_t Position::history_context() const {
-    return history_.empty() ? history_seed_ : history_.back().context;
-}
-
-std::uint64_t Position::transposition_key() const {
-    std::uint64_t context = mix_context(history_context(), position_key_);
-    context = mix_context(context, static_cast<std::uint64_t>(ply_count_));
-    context = mix_context(context, static_cast<std::uint64_t>(rules_.max_moves_to_draw));
-    return mix_context(context, static_cast<std::uint64_t>(rules_.entering_king_rule) * 2U +
-                                static_cast<unsigned>(rules_.generate_all_legal_moves));
-}
-
-void Position::make_search_move(const Move& move, MoveUndo& undo) {
-    const std::uint64_t previous_context = history_context();
-    make_move(move, undo);
-    push_history(mix_context(previous_context, position_key_), false);
-}
-
-void Position::unmake_search_move(const Move& move, const MoveUndo& undo) {
-    if (null_depth_ == 0) --rep_counts_[history_.back().key & 255];
-    history_.pop_back();
-    unmake_move(move, undo);
-}
-
-void Position::make_search_null_move() {
-    side_to_move_ = opposite(side_to_move_);
-    position_key_ ^= zobrist().side_to_move;
-    board_key_ ^= zobrist().side_to_move;
-    ++null_depth_;
-    push_history(mix_context(kNullHistorySeed, position_key_), true);
-}
-
-void Position::unmake_search_null_move() {
-    history_.pop_back();
-    --null_depth_;
-    side_to_move_ = opposite(side_to_move_);
-    position_key_ ^= zobrist().side_to_move;
-    board_key_ ^= zobrist().side_to_move;
-}
-
-void Position::reset_history(std::uint64_t seed) {
-    history_.clear();
-    history_seed_ = seed;
-    rep_counts_.fill(0);
-    null_depth_ = 0;
-}
-
-void Position::push_history(std::uint64_t context, bool null_boundary) {
-    history_.push_back({position_key_, context, side_to_move_, is_in_check(side_to_move_), null_boundary});
-    if (null_depth_ == 0) ++rep_counts_[position_key_ & 255];
-}
-
-// 対局の手として進める前に、最後のパスより前の記録を捨てる。パスの直後の局面の文脈を
-// 起点にし、それ以後の記録だけで千日手を数え直す。
-void Position::drop_history_before_null() {
-    if (null_depth_ == 0) return;
-    std::size_t boundary = history_.size();
-    while (boundary > 0 && !history_[boundary - 1].null_boundary) --boundary;
-    history_seed_ = history_[boundary - 1].context;
-    history_.erase(history_.begin(), history_.begin() + static_cast<std::ptrdiff_t>(boundary));
-    rep_counts_.fill(0);
-    null_depth_ = 0;
-    for (const StateRecord& record : history_) ++rep_counts_[record.key & 255];
-}
-
-TerminalStatus Position::repetition_status(int search_ply, bool* repeated_in_history) const {
-    if (repeated_in_history) *repeated_in_history = false;
-    // 同じ局面が足切りの回数に満たなければ、記録をたどらない。
-    const int needed = repeated_in_history ? 2 : 4;
-    if (null_depth_ == 0 && rep_counts_[position_key_ & 255] < needed) return {};
-    int occurrences = 0;
-    std::array<bool, 2> continuous_check = {true, true};
-    std::array<bool, 2> seen_move = {false, false};
-    bool search_loop = false;
-    int depth_from_current = 0;
-    for (auto it = history_.rbegin(); it != history_.rend(); ++it, ++depth_from_current) {
-        if (it->null_boundary) break;
-        if (it->key == position_key_) {
-            ++occurrences;
-            if (occurrences >= 4) break;
-            if (search_ply > 0 && depth_from_current <= search_ply && occurrences >= 2) {
-                search_loop = true;
-                break;
-            }
-        }
-        const int mover = color_index(opposite(it->side_to_move));
-        seen_move[mover] = true;
-        continuous_check[mover] = continuous_check[mover] && it->side_in_check;
-    }
-    if (repeated_in_history) *repeated_in_history = occurrences >= 2;
-    if (occurrences < 4 && !search_loop) return {};
-    const int opponent = color_index(opposite(side_to_move_));
-    const int own = color_index(side_to_move_);
-    if (seen_move[opponent] && continuous_check[opponent])
-        return {TerminalOutcome::Win, TerminalReason::PerpetualCheck};
-    if (seen_move[own] && continuous_check[own])
-        return {TerminalOutcome::Loss, TerminalReason::PerpetualCheck};
-    return {TerminalOutcome::Draw, TerminalReason::Repetition};
-}
-
-bool Position::is_try_rule_win(Color color) const {
-    const int king_square = find_king(color);
-    if (king_square == -1) {
-        return false;
-    }
-    return king_square == (color == Color::Black ? kBlackTrySquare : kWhiteTrySquare);
-}
-
-
-int Position::handicap_entering_king_bonus(Color color) const {
-    if (color != Color::White) {
-        return 0;
-    }
-    if (rules_.entering_king_rule != EnteringKingRule::CSARule24H &&
-        rules_.entering_king_rule != EnteringKingRule::CSARule27H) {
-        return 0;
-    }
-
-    std::array<int, kHandPieceKinds> total_counts{};
-    for (int square = 0; square < kSquareCount; ++square) {
-        const int piece = board_[square];
-        if (is_empty(piece)) {
-            continue;
-        }
-        const PieceType type = unpromote(piece_type(piece));
-        if (type == PieceType::King) {
-            continue;
-        }
-        ++total_counts[hand_index(type)];
-    }
-    for (int owner = 0; owner < 2; ++owner) {
-        for (int index = 1; index < kHandPieceKinds; ++index) {
-            total_counts[index] += hands_[owner][index];
-        }
-    }
-
-    int bonus = 0;
-    for (int index = 1; index < kHandPieceKinds; ++index) {
-        const int missing = std::max(0, kFullPieceCounts[index] - total_counts[index]);
-        bonus += missing * impasse_point_value(static_cast<PieceType>(index));
-    }
-    return bonus;
-}
-
-int Position::declaration_threshold(Color color) const {
-    switch (rules_.entering_king_rule) {
-        case EnteringKingRule::CSARule24:
-        case EnteringKingRule::CSARule24H:
-            return 31;
-        case EnteringKingRule::CSARule27:
-        case EnteringKingRule::CSARule27H:
-            return color == Color::Black ? 28 : 27;
-        case EnteringKingRule::NoEnteringKing:
-        case EnteringKingRule::TryRule:
-        default:
-            return kInfinity;
-    }
-}
-
-int Position::impasse_threshold(Color color) const {
-    switch (rules_.entering_king_rule) {
-        case EnteringKingRule::CSARule24:
-        case EnteringKingRule::CSARule24H:
-            return 24;
-        case EnteringKingRule::CSARule27:
-        case EnteringKingRule::CSARule27H:
-            return color == Color::Black ? 28 : 27;
-        case EnteringKingRule::NoEnteringKing:
-        case EnteringKingRule::TryRule:
-        default:
-            return kInfinity;
-    }
-}
-
-bool Position::is_impasse_position() const {
-    const int black_king = find_king(Color::Black);
-    const int white_king = find_king(Color::White);
-    if (black_king == -1 || white_king == -1) {
-        return false;
-    }
-    if (!is_in_promotion_zone(Color::Black, square_row(black_king)) ||
-        !is_in_promotion_zone(Color::White, square_row(white_king))) {
-        return false;
-    }
-    if (is_in_check(Color::Black) || is_in_check(Color::White)) {
-        return false;
-    }
-    return true;
-}
-
-int Position::impasse_points(Color color) const {
-    int points = 0;
-    for (int square = 0; square < kSquareCount; ++square) {
-        const int piece = board_[square];
-        if (is_empty(piece) || piece_color(piece) != color) {
-            continue;
-        }
-        points += impasse_point_value(piece_type(piece));
-    }
-    for (int index = 1; index < kHandPieceKinds; ++index) {
-        const PieceType piece = static_cast<PieceType>(index);
-        points += hands_[static_cast<int>(color)][index] * impasse_point_value(piece);
-    }
-    return points;
-}
-
-int Position::declaration_points(Color color) const {
-    int points = 0;
-    for (int square = 0; square < kSquareCount; ++square) {
-        const int piece = board_[square];
-        if (is_empty(piece) || piece_color(piece) != color || piece_type(piece) == PieceType::King) {
-            continue;
-        }
-        if (is_in_promotion_zone(color, square_row(square))) {
-            points += impasse_point_value(piece_type(piece));
-        }
-    }
-    for (int index = 1; index < kHandPieceKinds; ++index) {
-        const PieceType piece = static_cast<PieceType>(index);
-        points += hands_[static_cast<int>(color)][index] * impasse_point_value(piece);
-    }
-    return points;
-}
-
-int Position::pieces_in_opponent_camp(Color color) const {
-    int count = 0;
-    for (int square = 0; square < kSquareCount; ++square) {
-        const int piece = board_[square];
-        if (is_empty(piece) || piece_color(piece) != color || piece_type(piece) == PieceType::King) {
-            continue;
-        }
-        if (is_in_promotion_zone(color, square_row(square))) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-bool Position::opponent_has_mate_in_one(Color defender) const {
-    Position attacker_position = *this;
-    if (attacker_position.side_to_move_ != opposite(defender)) {
-        attacker_position.position_key_ ^= zobrist().side_to_move;
-        attacker_position.board_key_ ^= zobrist().side_to_move;
-    }
-    attacker_position.side_to_move_ = opposite(defender);
-
-    std::vector<Move> checking_moves;
-    attacker_position.generate_checking_moves(checking_moves);
-    for (const Move& move : checking_moves) {
-        MoveUndo undo;
-        attacker_position.make_move(move, undo);
-        const bool mated = !attacker_position.has_legal_move();
-        attacker_position.unmake_move(move, undo);
-        if (mated) {
-            return true;
-        }
-    }
-    return false;
+bool Position::has_pawn_on_file(Color color, int col) const {
+    return (piece_bb_[color_index(color)][type_index(PieceType::Pawn)] & attacks::file_bb(col)).any();
 }
 
 }  // namespace shogi

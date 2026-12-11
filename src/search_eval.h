@@ -20,19 +20,16 @@ public:
 
     const Evaluator& evaluator() const { return evaluator_; }
     bool uses_nnue() const { return nnue_.active(); }
-    bool is_nnue_v3() const { return nnue_.is_v3(); }
-    bool has_rg_head() const { return nnue_.has_rg_head(); }
     const SearchParams& params() const { return uses_nnue() ? kNnueSearchParams : kHceSearchParams; }
 
     // 差分更新を使わない局面単独の評価（手番側から見た値）。確定スコアの値域には入れない。
     int evaluate_position(const Position& position) const;
-    // 探索木の ply にある局面の評価。push_move などで ply まで進めてあること。
-    int evaluate(const Position& position, int ply, int* out_rg_beta = nullptr);
-    // 手番視点を入れ替えた反対手番の評価（NNUE v3 アキュムレータ再利用）。
-    int evaluate_flipped(const Position& position, int ply);
+    // 探索木の ply にある局面の評価。push_dirty / push_move などで ply まで進めてあること。
+    int evaluate(const Position& position, int ply);
 
     void refresh(const Position& position, int ply);
     void enter_root_child(const Position& root, const Position& child, const Move& move, int captured);
+    void push_dirty(const DirtyPiece& dirty, int ply);
     void push_move(const Position& child, const Move& move, int captured, int ply);
     void push_null(int ply);
 
@@ -45,7 +42,7 @@ private:
     static constexpr std::size_t kCacheSize = 16384;
 
     Evaluator evaluator_;
-    NnueStack nnue_;
+    NnueEvalState nnue_;
     // 手作り評価の結果。評価関数が変わったら世代を進めて無効にする。
     std::vector<CacheEntry> cache_;
     std::uint64_t cache_evaluator_id_ = 0;

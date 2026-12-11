@@ -27,6 +27,31 @@ class Position:
     hands: tuple
     side: str
 
+    def king_square(self, side):
+        """side（0/1 または 'b'/'w'）の玉の升 0..80（なければ None）。"""
+        index = (0 if side == 'b' else 1) if isinstance(side, str) else int(side)
+        return self.kings[index]
+
+    def piece_at(self, row, col):
+        """(row, col) にある駒の (手番 0/1, 駒種 0..12 または 7=王 扱い用の 'K')、空なら None。"""
+        square = row * 9 + col
+        for owner, king_sq in enumerate(self.kings):
+            if king_sq == square:
+                return owner, 'K'
+        for owner, kind, sq in self.board:
+            if sq == square:
+                return owner, kind
+        return None
+
+    def is_occupied(self, row, col):
+        return self.piece_at(row, col) is not None
+
+
+def square_to_usi(square):
+    """0..80（row*9+col, 9a=0 .. 1i=80）を USI 升表記（例: '5a'）へ変換する。"""
+    row, col = divmod(square, 9)
+    return f'{9 - col}{chr(ord("a") + row)}'
+
 
 def parse_sfen(sfen):
     if '\n' in sfen or '\r' in sfen:

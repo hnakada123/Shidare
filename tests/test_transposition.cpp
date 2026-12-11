@@ -7,21 +7,17 @@
 TEST_CASE(transposition_table) {
     shogi::SharedTranspositionTable table;
     CHECK(table.resize_mb(1));
-    // Histories that transpose share only the ordering hint, never a bound.
+    // Histories that transpose have the same board position key, but distinct transposition keys.
     shogi::Position a, b;
     for (const auto* move : {"7g7f", "3c3d", "2g2f", "8c8d"}) CHECK(a.apply_usi_move(move));
     for (const auto* move : {"2g2f", "8c8d", "7g7f", "3c3d"}) CHECK(b.apply_usi_move(move));
     CHECK_EQ(a.position_key(), b.position_key());
     CHECK(a.transposition_key() != b.transposition_key());
     const auto move = a.generate_legal_moves().front();
-    table.store_move(a.position_key(), move, 4, 1);
-    CHECK_EQ(b.move_to_usi(table.probe_move(b.position_key())), a.move_to_usi(move));
     shogi::TTEntry absent;
     CHECK(!table.probe(a.position_key(), absent));
     CHECK(!table.probe(b.transposition_key(), absent));
-    CHECK(!table.probe_move(b.position_key() ^ 1).is_valid());
     CHECK(table.resize_mb(1));
-    CHECK(!table.probe_move(b.position_key()).is_valid());
     // Static eval round-trip (2-cp resolution) and preservation when storing kTtNoEval.
     {
         shogi::TTEntry e;
@@ -63,9 +59,6 @@ TEST_CASE(transposition_table) {
                 entry.best_move.to = tag + 9;
                 entry.best_move.piece = shogi::PieceType::Pawn;
                 table.store(entry);
-                table.store_move(entry.key, entry.best_move, tag, 1);
-                const auto hint = table.probe_move(entry.key);
-                if (hint.is_valid() && (hint.from != tag || hint.to != tag + 9)) ++mismatches;
                 shogi::TTEntry result;
                 if (table.probe(entry.key, result)) {
                     ++hits;
@@ -78,4 +71,18 @@ TEST_CASE(transposition_table) {
     for (auto& worker : workers) worker.join();
     CHECK(hits.load() > 0);
     CHECK_EQ(mismatches.load(), 0);
+
+    // Clear resets entries in-place and hashfull_permille tracks current generation.
+    CHECK(table.clear());
+    const std::uint8_t gen = table.next_generation();
+    CHECK_EQ(table.hashfull_permille(gen), 0);
+    for (std::uint64_t k = 1; k <= 2000; ++k) {
+        shogi::TTEntry e;
+        e.key = k * 0x9E3779B97F4A7C15ULL;
+        e.depth = 3;
+        e.score = 10;
+        e.generation = gen;
+        table.store(e);
+    }
+    CHECK(table.hashfull_permille(gen) >= 0);
 }

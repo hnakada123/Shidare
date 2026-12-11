@@ -249,8 +249,7 @@ class RuntimeTests(unittest.TestCase):
         self.engine.send('usi')
         lines = self.engine.until('usiok')
         self.assertEqual([s for s in lines if s.startswith('option name BookFile ')],
-                         ['option name BookFile type combo default shidare_book.db'
-                          ' var no_book var shidare_book.db'])
+                         ['option name BookFile type string default shidare_book.db'])
 
     def load(self, extra='', ponder='3c3d'):
         Path(self.directory.name, 'shidare_book.db').write_text(
@@ -339,6 +338,24 @@ class RuntimeTests(unittest.TestCase):
         lines = self.search()
         self.assertFalse(any('book hit' in s for s in lines), lines)
         self.assertTrue(any(s.startswith('info depth ') for s in lines), lines)
+
+    def test_custom_book_filename_and_omitted_ply_sfen(self):
+        # BookFile が string 型であり任意のファイル名と第4欄手数省略 SFEN を読めること。
+        custom = Path(self.directory.name, 'custom_opening.db')
+        custom.write_text(
+            '#YANEURAOU-DB2016 1.00\n'
+            f'sfen {usi.START_KEY}\n'
+            '2g2f 8c8d 15 6 8\n',
+            encoding='ascii',
+        )
+        self.engine.send(
+            f'setoption name BookDir value {self.directory.name}\n'
+            'setoption name BookFile value custom_opening.db'
+        )
+        self.assertTrue(any('book loaded ' in s for s in self.engine.ready()))
+        lines = self.search()
+        self.assertTrue(any('book hit 2g2f' in s for s in lines), lines)
+        self.assertEqual(lines[-1], 'bestmove 2g2f')
 
 
 if __name__ == '__main__':

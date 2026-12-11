@@ -1,14 +1,18 @@
 // USI 拡張コマンド bench（探索・詰み探索の計測）と perft（指し手生成の検証）。
 
-#include "usi_engine.h"
+#include "usi_bench.h"
+
+#include "movegen.h"
+#include "parallel.h"
+#include "tsume.h"
 #include "usi_options.h"
 #include "usi_protocol.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -63,56 +67,58 @@ struct PerftStats {
     }
 };
 
-// 着手後の局面と着手情報から、末端の統計を集計する。
-PerftStats perft_leaf_stats(const Position& position, const Move& move, const MoveUndo& undo) {
-    PerftStats stats;
-    stats.nodes = 1;
-    stats.captures = undo.captured != 0 ? 1 : 0;
-    stats.promotions = move.promote ? 1 : 0;
-    if (position.is_in_check(position.side_to_move())) {
-        stats.checks = 1;
-        if (!position.has_legal_move()) stats.mates = 1;
-    }
-    return stats;
-}
-
-PerftStats perft_stats(Position& position, int depth, std::vector<std::vector<Move>>& buffers) {
+PerftStats perft_stats(Position& position, int depth) {
     PerftStats stats;
     if (depth <= 0) {
         stats.nodes = 1;
         return stats;
     }
 
-    auto& moves = buffers[static_cast<std::size_t>(depth)];
-    position.generate_legal_moves(moves);
+    MoveList moves;
+    movegen::generate_moves<GenType::All>(position, moves);
     if (depth == 1) {
-        for (const Move& move : moves) {
-            MoveUndo undo;
-            position.make_move(move, undo);
-            stats += perft_leaf_stats(position, move, undo);
-            position.unmake_move(move, undo);
+        Position::CheckInfo check_info;
+        position.prepare_check_info(check_info);
+        stats.nodes = moves.size();
+        for (const CompactMove move : moves) {
+            if (!move.is_drop() && position.piece_at(move.to()) != 0) ++stats.captures;
+            if (move.is_promote()) ++stats.promotions;
+            if (position.gives_check(move, check_info)) {
+                ++stats.checks;
+                StateInfo st;
+                position.do_move(move, st);
+                if (!position.has_legal_move()) ++stats.mates;
+                position.undo_move(move);
+            }
         }
         return stats;
     }
 
-    for (const Move& move : moves) {
-        MoveUndo undo;
-        position.make_move(move, undo);
-        stats += perft_stats(position, depth - 1, buffers);
-        position.unmake_move(move, undo);
+    for (const CompactMove move : moves) {
+        StateInfo st;
+        position.do_move(move, st);
+        stats += perft_stats(position, depth - 1);
+        position.undo_move(move);
     }
     return stats;
 }
 
-PerftStats perft_stats_for_root_move(const Position& position, const Move& move, int depth) {
+PerftStats perft_stats_for_root_move(const Position& position, CompactMove move, int depth) {
     Position child = position;
-    MoveUndo undo;
-    child.make_move(move, undo);
+    StateInfo st;
+    child.do_move(move, st);
     if (depth == 1) {
-        return perft_leaf_stats(child, move, undo);
+        PerftStats stats;
+        stats.nodes = 1;
+        stats.captures = st.captured != 0 ? 1 : 0;
+        stats.promotions = move.is_promote() ? 1 : 0;
+        if (child.side_to_move_in_check()) {
+            stats.checks = 1;
+            if (!child.has_legal_move()) stats.mates = 1;
+        }
+        return stats;
     }
-    std::vector<std::vector<Move>> buffers(static_cast<std::size_t>(depth));
-    return perft_stats(child, depth - 1, buffers);
+    return perft_stats(child, depth - 1);
 }
 
 const std::array<BenchCase, 6>& bench_suite() {
@@ -134,13 +140,18 @@ const std::array<BenchCase, 6>& bench_suite() {
 
 }  // namespace
 
-void UsiEngine::run_bench(const std::string& line) {
-    stop_search();
-
-    const auto tokens = split_tokens(line);
+void BenchRunner::run(const std::vector<std::string>& tokens,
+                      const Position& current_position,
+                      const EngineConfig& config,
+                      Search& search,
+                      MemoryBudgetCoordinator& memory) {
     if (tokens.size() >= 2 && tokens[1] == "tsume") {
-        run_tsume_bench(tokens);
+        run_tsume(tokens, config.search.threads);
         return;
+    }
+
+    if (!memory.prepare_for_normal_search(search)) {
+        ProtocolOutput{} << "info string hash resize_failed " << memory.configured_hash_mb() << std::endl;
     }
 
     int depth = 5;
@@ -171,16 +182,11 @@ void UsiEngine::run_bench(const std::string& line) {
 
     std::vector<BenchWorkItem> items;
     if (current_only) {
-        Position snapshot;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            snapshot = position_;
-        }
-        items.push_back(BenchWorkItem{"current", snapshot});
+        items.push_back(BenchWorkItem{"current", current_position});
     } else {
         for (const BenchCase& entry : bench_suite()) {
             Position position;
-            apply_position_rules(position);
+            position.set_rules(config.rules);
             if (!load_position_from_command(entry.position_command, position)) {
                 ProtocolOutput{} << "info string bench setup_failed " << entry.name << std::endl;
                 continue;
@@ -194,10 +200,13 @@ void UsiEngine::run_bench(const std::string& line) {
         return;
     }
 
-    SearchOptions options;
+    SearchOptions options = config.base_search_options();
+    options.limit_strength = false;
+    options.multi_pv = 1;
+    options.show_currline = false;
+    options.show_refutations = false;
     options.max_depth = depth;
     options.node_limit = node_limit;
-    options.threads = std::clamp(threads_.load(), 1, kMaxThreads);
 
     const auto total_start = std::chrono::steady_clock::now();
     std::uint64_t total_nodes = 0;
@@ -207,7 +216,7 @@ void UsiEngine::run_bench(const std::string& line) {
     for (std::size_t i = 0; i < items.size(); ++i) {
         std::atomic_bool stop{false};
         const SearchResult result =
-            search_.find_best_move(items[i].position, options, stop, [](const SearchInfo&) {});
+            search.find_best_move(items[i].position, options, stop, [](const SearchInfo&) {});
         total_nodes += result.nodes;
         total_hashfull += result.hashfull_permille;
         max_hashfull = std::max(max_hashfull, result.hashfull_permille);
@@ -221,11 +230,11 @@ void UsiEngine::run_bench(const std::string& line) {
         }
 
         ProtocolOutput{} << "info string bench " << (i + 1) << "/" << items.size() << " "
-                  << items[i].name << " depth " << depth << " nodes " << result.nodes
-                  << " time " << result.elapsed_ms << " nps "
-                  << compute_nps(result.nodes, result.elapsed_ms) << " hashfull "
-                  << result.hashfull_permille << " bestmove " << bestmove
-                  << std::endl;
+                         << items[i].name << " depth " << depth << " nodes " << result.nodes
+                         << " time " << result.elapsed_ms << " nps "
+                         << compute_nps(result.nodes, result.elapsed_ms) << " hashfull "
+                         << result.hashfull_permille << " bestmove " << bestmove
+                         << std::endl;
     }
 
     const auto total_end = std::chrono::steady_clock::now();
@@ -233,17 +242,16 @@ void UsiEngine::run_bench(const std::string& line) {
         std::chrono::duration_cast<std::chrono::milliseconds>(total_end - total_start).count());
     ProtocolOutput out;
     out << "info string bench total positions " << items.size() << " depth " << depth
-              << " nodes " << total_nodes << " time " << total_ms << " nps "
-              << compute_nps(total_nodes, total_ms);
+        << " nodes " << total_nodes << " time " << total_ms << " nps "
+        << compute_nps(total_nodes, total_ms);
     if (node_limit > 0) {
         out << " node_limit " << node_limit;
     }
     out << " hashfull_avg " << (total_hashfull / static_cast<int>(items.size()))
-              << " hashfull_max " << max_hashfull << std::endl;
+        << " hashfull_max " << max_hashfull << std::endl;
 }
 
-// bench tsume [movetime M]: 固定局面の詰み探索を順に実行し、結果とノード数・時間を出力する
-void UsiEngine::run_tsume_bench(const std::vector<std::string>& tokens) {
+void BenchRunner::run_tsume(const std::vector<std::string>& tokens, int threads) {
     int millis = 600000;
     for (std::size_t i = 2; i + 1 < tokens.size(); i += 2) {
         if (tokens[i] == "movetime") {
@@ -251,6 +259,7 @@ void UsiEngine::run_tsume_bench(const std::vector<std::string>& tokens) {
         }
     }
 
+    const int clamped_threads = std::clamp(threads, 1, kMaxThreads);
     const auto& suite = tsume_bench_suite();
     std::uint64_t total_nodes = 0;
     std::uint64_t total_ms = 0;
@@ -271,30 +280,29 @@ void UsiEngine::run_tsume_bench(const std::vector<std::string>& tokens) {
         TsumeSearch solver;
         const auto start = std::chrono::steady_clock::now();
         const TsumeResult result = solver.solve(position, attacker, entry.depth, millis, stop,
-                                               std::clamp(threads_.load(), 1, kMaxThreads));
+                                                clamped_threads);
         const auto end = std::chrono::steady_clock::now();
         const auto elapsed_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
         total_nodes += result.nodes;
         total_ms += elapsed_ms;
         ProtocolOutput{} << "info string bench tsume " << (i + 1) << "/" << suite.size() << " "
-                  << entry.name << " depth " << entry.depth << " status "
-                  << tsume_status_text(result.status) << " move "
-                  << (result.move.is_valid() ? position.move_to_usi(result.move) : "none")
-                  << " plies " << result.plies << " nodes " << result.nodes << " time "
-                  << elapsed_ms << " nps " << compute_nps(result.nodes, elapsed_ms) << std::endl;
+                         << entry.name << " depth " << entry.depth << " status "
+                         << tsume_status_text(result.status) << " move "
+                         << (result.move.is_valid() ? position.move_to_usi(result.move) : "none")
+                         << " plies " << result.plies << " nodes " << result.nodes << " time "
+                         << elapsed_ms << " nps " << compute_nps(result.nodes, elapsed_ms) << std::endl;
     }
     ProtocolOutput{} << "info string bench tsume total positions " << suite.size() << " nodes "
-              << total_nodes << " time " << total_ms << " nps "
-              << compute_nps(total_nodes, total_ms) << std::endl;
+                     << total_nodes << " time " << total_ms << " nps "
+                     << compute_nps(total_nodes, total_ms) << std::endl;
 }
 
-void UsiEngine::run_perft(const std::string& line) {
-    stop_search();
-
+void PerftRunner::run(const std::vector<std::string>& tokens,
+                      const Position& position,
+                      int threads) {
     int depth = 1;
     bool divide = false;
-    const auto tokens = split_tokens(line);
     for (std::size_t i = 1; i < tokens.size(); ++i) {
         if (tokens[i] == "depth" && i + 1 < tokens.size()) {
             depth = std::max(0, parse_int(tokens[++i], depth));
@@ -305,25 +313,20 @@ void UsiEngine::run_perft(const std::string& line) {
         }
     }
 
-    Position snapshot;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        snapshot = position_;
-    }
-
+    Position snapshot = position;
     const auto start = std::chrono::steady_clock::now();
     PerftStats total;
 
-    const int requested_threads = std::clamp(threads_.load(), 1, kMaxThreads);
+    const int requested_threads = std::clamp(threads, 1, kMaxThreads);
     if (depth > 0 && (divide || (requested_threads > 1 && depth >= 3))) {
-        const auto moves = snapshot.generate_legal_moves();
+        MoveList moves;
+        movegen::generate_moves<GenType::All>(snapshot, moves);
         std::vector<PerftStats> results(moves.size());
         const int count = depth >= 3 ? std::min(requested_threads, static_cast<int>(moves.size())) : 1;
         if (count > 1) {
-            if (!perft_team_ || perft_team_->size() != static_cast<std::size_t>(count)) {
-                perft_team_ = std::make_unique<ParallelTeam>(count);
-            }
-            perft_team_->run(moves.size(), [&](std::size_t index, std::size_t) {
+            // 常駐スレッドをエンジンに保持せず、必要時だけ生成して終了時に確実に回収する。
+            ParallelTeam team(count);
+            team.run(moves.size(), [&](std::size_t index, std::size_t) {
                 results[index] = perft_stats_for_root_move(snapshot, moves[index], depth);
             });
         } else {
@@ -336,13 +339,12 @@ void UsiEngine::run_perft(const std::string& line) {
             total += child_stats;
             if (!divide) continue;
             ProtocolOutput{} << snapshot.move_to_usi(moves[i]) << ": " << child_stats.nodes
-                      << " captures " << child_stats.captures << " promotions "
-                      << child_stats.promotions << " checks " << child_stats.checks
-                      << " mates " << child_stats.mates << std::endl;
+                             << " captures " << child_stats.captures << " promotions "
+                             << child_stats.promotions << " checks " << child_stats.checks
+                             << " mates " << child_stats.mates << std::endl;
         }
     } else {
-        std::vector<std::vector<Move>> buffers(static_cast<std::size_t>(depth) + 1);
-        total = perft_stats(snapshot, depth, buffers);
+        total = perft_stats(snapshot, depth);
     }
 
     const auto end = std::chrono::steady_clock::now();
@@ -351,9 +353,9 @@ void UsiEngine::run_perft(const std::string& line) {
 
     ProtocolOutput out;
     out << "info string perft depth " << depth << " nodes " << total.nodes
-              << " captures " << total.captures << " promotions " << total.promotions
-              << " checks " << total.checks << " mates " << total.mates << " time "
-              << elapsed_ms << " nps " << compute_nps(total.nodes, elapsed_ms);
+        << " captures " << total.captures << " promotions " << total.promotions
+        << " checks " << total.checks << " mates " << total.mates << " time "
+        << elapsed_ms << " nps " << compute_nps(total.nodes, elapsed_ms);
     if (divide) {
         out << " divide";
     }

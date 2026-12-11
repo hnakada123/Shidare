@@ -9,7 +9,7 @@ import struct
 import subprocess
 import zipfile
 
-from shidare_tools.files import digest_file, read_json
+from shidare_tools.files import atomic_temp_path, digest_file, read_json
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHES = ('portable', 'avx2', 'native')
@@ -209,17 +209,15 @@ def build_package(args):
     # 展開先のフォルダー名。avx2版とportable版を同じ場所に展開しても混ざらないよう、ビルド種別を入れる。
     label = '-'.join(['shidare', match[1], system, cpu]
                      + ([arch] if arch else []) + (['preview'] if args.purpose == 'preview' else []))
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temp = args.output.with_name(args.output.name + '.tmp')
     payloads['manifest.json'] = (json.dumps(report, ensure_ascii=False, indent=2) + '\n').encode()
-    with zipfile.ZipFile(temp, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for name, data in sorted(payloads.items()):
-            item = zipfile.ZipInfo(f'{label}/{name}', (1980, 1, 1, 0, 0, 0))
-            item.create_system = 3
-            item.external_attr = (0o100755 if name == executable else 0o100644) << 16
-            item.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(item, data)
-    temp.replace(args.output)
+    with atomic_temp_path(args.output) as temp:
+        with zipfile.ZipFile(temp, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            for name, data in sorted(payloads.items()):
+                item = zipfile.ZipInfo(f'{label}/{name}', (1980, 1, 1, 0, 0, 0))
+                item.create_system = 3
+                item.external_attr = (0o100755 if name == executable else 0o100644) << 16
+                item.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(item, data)
     print(json.dumps({'output': str(args.output), 'sha256': digest_file(args.output), **report}, ensure_ascii=False, indent=2))
     return report
 

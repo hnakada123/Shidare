@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 from shidare_tools.files import atomic_write
+from shidare_tools.teacher_data import parse_sfen, square_to_usi
 
 
 def lineage(line):
@@ -21,21 +22,13 @@ def lineage(line):
     Moving a composition or extending its opening keeps the family together.
     """
     sfen, pv = line.split(" moves ")
-    board, turn, _, _ = sfen.split()
-    defender = "k" if turn == "b" else "K"
-    for rank, row in enumerate(board.split("/")):
-        file = 9
-        for piece in row:
-            if piece == defender:
-                king = f"{file}{chr(97 + rank)}"
-                break
-            if piece != "+":
-                file -= int(piece) if piece.isdigit() else 1
-        else:
-            continue
-        break
-    else:
+    position = parse_sfen(sfen)
+    turn = position.side
+    defender = "w" if turn == "b" else "b"
+    king_sq = position.king_square(defender)
+    if king_sq is None:
         raise ValueError(f"Missing defending king: {sfen}")
+    king = square_to_usi(king_sq)
     moves = pv.split()
     for move in moves:
         if move[:2] == king:

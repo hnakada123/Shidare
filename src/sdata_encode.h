@@ -1,6 +1,6 @@
 #pragma once
 
-// 局面から SdataRecord を作る（tools/native/datagen.cpp とテスト用）。
+// 局面と SdataRecord の相互変換（tools/native/datagen.cpp, sdata_tool.cpp, テスト用）。
 // Position を使うため shidare_tsume のリンクが必要。共有ローダーは sdata.h だけを使う。
 
 #include "position.h"
@@ -42,6 +42,32 @@ inline bool encode_sdata(const Position& position,
     out.score_cp = static_cast<std::int16_t>(std::clamp(score_cp, -32000, 32000));
     out.ply = ply;
     out.game_id = game_id;
+    return true;
+}
+
+// SdataRecord から SFEN 文字列を経由せず直接 Position を構築する。
+inline bool sdata_to_position(const SdataRecord& rec, Position& out) {
+    if (!sdata_record_valid(rec)) return false;
+    Position built;
+    built.clear_board();
+    for (int i = 0; i < rec.piece_count; ++i) {
+        const int sq = static_cast<int>(rec.pieces[i] >> 5);
+        const int code = static_cast<int>(rec.pieces[i] & 31);
+        const Color color = code <= 14 ? Color::Black : Color::White;
+        const auto pt = static_cast<PieceType>(code <= 14 ? code : (code - 14));
+        built.set_piece(sq, color, pt);
+    }
+    for (int c = 0; c < 2; ++c) {
+        const Color color = static_cast<Color>(c);
+        for (int t = 0; t < 7; ++t) {
+            if (rec.hands[c][t] > 0 &&
+                !built.set_hand_count(color, static_cast<PieceType>(t + 1), rec.hands[c][t])) {
+                return false;
+            }
+        }
+    }
+    built.set_side_to_move(rec.stm == 0 ? Color::Black : Color::White);
+    out = std::move(built);
     return true;
 }
 

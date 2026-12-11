@@ -1,129 +1,546 @@
 #include "tsume.h"
 
+#include "movegen.h"
+
 #include <algorithm>
+#include <utility>
 
 namespace shogi {
 
 namespace {
 
-constexpr std::uint16_t kMoveValid = 1U << 15;
-constexpr std::uint16_t kMovePromote = 1U << 14;
-constexpr int kDropFromBase = kSquareCount;  // 打つ手は from 欄に 81 + 駒種を入れる
+struct CompactResult {
+    TsumeStatus status = TsumeStatus::Limit;
+    CompactMove move{};
+    int plies = 0;
+};
 
-bool is_abort(TsumeStatus status) {
+inline bool is_abort(TsumeStatus status) noexcept {
     return status == TsumeStatus::Timeout || status == TsumeStatus::Cancelled;
 }
 
-bool is_decisive_reply(bool attack, TsumeStatus status) {
+inline bool is_decisive_reply(bool attack, TsumeStatus status) noexcept {
     return status == (attack ? TsumeStatus::Mate : TsumeStatus::NoMate);
 }
 
 // 候補順に集約し、結論または中断が確定したら true を返す。
 // 逐次探索と並列探索で、打ち切り・逃れ・最長抵抗の選択規則を共有する。
-bool accumulate_reply(bool attack, const Move& move, const TsumeResult& reply,
-                      TsumeResult& result) {
+inline bool accumulate_reply(bool attack, CompactMove move, const CompactResult& reply,
+                             CompactResult& result) noexcept {
     if (is_abort(reply.status)) {
         result = reply;
         return true;
     }
     if (is_decisive_reply(attack, reply.status)) {
-        result = TsumeResult{reply.status, move, reply.plies + 1, 0};
+        result = CompactResult{reply.status, move, reply.plies + 1};
         return true;
     }
     if (reply.status == TsumeStatus::Limit) {
-        result = TsumeResult{TsumeStatus::Limit, move, 0, 0};
+        result = CompactResult{TsumeStatus::Limit, move, 0};
     } else if (!attack && result.status == TsumeStatus::Mate && reply.plies + 1 > result.plies) {
-        // 玉方は詰みまでの手数が最も長い応手を選ぶ。
-        result = TsumeResult{TsumeStatus::Mate, move, reply.plies + 1, 0};
+        result = CompactResult{TsumeStatus::Mate, move, reply.plies + 1};
     }
     return false;
 }
 
 }  // namespace
 
-TsumeSearch::TsumeSearch() = default;
+// 軽量ワーカー: 探索用スクラッチ（スタック MoveList・StateInfo）と共有置換表への非所有参照のみを保持
+struct TsumeSearch::Worker {
+    TsumeSearch* owner = nullptr;
+    Position position;
+    Color attacker = Color::Black;
+    const std::atomic_bool* stop = nullptr;
+    const std::atomic_bool* also_stop = nullptr;
+    std::chrono::steady_clock::time_point deadline{};
+    std::uint64_t nodes = 0;
+    std::uint64_t reported_nodes = 0;
+    std::uint64_t node_limit = 0;
+    std::atomic<std::uint64_t>* shared_nodes = nullptr;
+    std::uint64_t shared_node_limit = 0;
+    std::atomic<std::uint32_t>* current_move_raw = nullptr;
+    const std::vector<CompactMove>* excluded_root_moves = nullptr;
+    Bucket* table = nullptr;
+    std::size_t bucket_count = 0;
+    std::uint16_t generation = 1;
+    bool parallel_mode = false;
+    std::size_t added_entries = 0;
+    int threads = 1;
+    const std::atomic_size_t* root_cutoff = nullptr;
+    std::size_t root_index = 0;
 
-std::uint64_t TsumeSearch::pack_entry(const Entry& entry) {
-    return static_cast<std::uint64_t>(entry.move) |
-           (static_cast<std::uint64_t>(entry.generation) << 16) |
-           (static_cast<std::uint64_t>(entry.mate_plies) << 32) |
-           (static_cast<std::uint64_t>(entry.limit_depth) << 40) |
-           (static_cast<std::uint64_t>(entry.flags) << 48);
+    std::vector<MoveList> move_stack;
+    std::array<StateInfo, kMaxPlies + 2> state_stack{};
+
+    Worker() : move_stack(static_cast<std::size_t>(kMaxPlies + 1)) {}
+
+    bool stop_requested() const noexcept {
+        return stop->load(std::memory_order_relaxed) ||
+               (also_stop != nullptr && also_stop->load(std::memory_order_relaxed));
+    }
+
+    void flush_live_nodes() noexcept {
+        if (shared_nodes == nullptr) return;
+        if (nodes > reported_nodes) {
+            shared_nodes->fetch_add(nodes - reported_nodes, std::memory_order_relaxed);
+            reported_nodes = nodes;
+        }
+    }
+
+    bool node_limit_reached() const noexcept {
+        if (node_limit > 0 && nodes >= node_limit) return true;
+        if (shared_nodes != nullptr && shared_node_limit > 0 &&
+            shared_nodes->load(std::memory_order_relaxed) >= shared_node_limit) {
+            return true;
+        }
+        return false;
+    }
+
+    bool is_excluded_root_move(CompactMove move) const noexcept {
+        if (excluded_root_moves == nullptr || excluded_root_moves->empty()) return false;
+        for (const CompactMove ex : *excluded_root_moves) {
+            if (ex == move) return true;
+        }
+        return false;
+    }
+
+    // 4-way バケット全体を走査し、並列書き込みによる重複スロット shadowing を完全に防ぐ
+    bool probe(std::uint64_t key, int remaining, CompactResult& result) const noexcept {
+        const Bucket& bucket = table[key & (bucket_count - 1)];
+        CompactMove hint{};
+        for (std::size_t i = 0; i < kBucketSize; ++i) {
+            const std::uint64_t data = bucket.entries[i].data.load(std::memory_order_relaxed);
+            const std::uint64_t key_xor =
+                bucket.entries[i].key_xor_data.load(std::memory_order_relaxed);
+            if ((key_xor ^ data) != key) continue;
+            const Entry entry = unpack_entry(key, data);
+            if (entry.generation != generation) continue;
+            if ((entry.flags & kFlagNoMate) != 0) {
+                result = CompactResult{TsumeStatus::NoMate, entry.move, 0};
+                return true;
+            }
+            if (entry.mate_plies != kUnknown && entry.mate_plies <= remaining) {
+                result = CompactResult{TsumeStatus::Mate, entry.move, entry.mate_plies};
+                return true;
+            }
+            if (entry.limit_depth != kUnknown && entry.limit_depth >= remaining) {
+                result = CompactResult{TsumeStatus::Limit, entry.move, 0};
+                return true;
+            }
+            if (hint.is_none() && !entry.move.is_none()) {
+                hint = entry.move;
+            }
+        }
+        if (!hint.is_none()) result.move = hint;
+        return false;
+    }
+
+    void store(std::uint64_t key, int remaining, const CompactResult& result) {
+        Bucket& bucket = table[key & (bucket_count - 1)];
+        std::size_t target_idx = 0;
+        std::size_t duplicate_idx = kBucketSize;
+        Entry entry;
+        bool found = false;
+        bool replaced_empty = false;
+        int victim_value = 0x7FFFFFFF;
+
+        // 全 4 スロットを走査して一致スロット（および並列レース由来の重複スロット）を確実に統合する
+        for (std::size_t i = 0; i < kBucketSize; ++i) {
+            const std::uint64_t cur_data = bucket.entries[i].data.load(std::memory_order_relaxed);
+            const std::uint64_t cur_key_xor =
+                bucket.entries[i].key_xor_data.load(std::memory_order_relaxed);
+            const std::uint64_t cur_key = cur_key_xor ^ cur_data;
+            const Entry cur = unpack_entry(cur_key, cur_data);
+            if (cur.generation == generation && cur_key == key) {
+                if (!found) {
+                    target_idx = i;
+                    entry = cur;
+                    found = true;
+                    replaced_empty = false;
+                } else {
+                    // 並列探索で重複した副スロットの情報を統合し、副スロットを無効化する
+                    if (cur.mate_plies != kUnknown &&
+                        (entry.mate_plies == kUnknown || cur.mate_plies < entry.mate_plies)) {
+                        entry.mate_plies = cur.mate_plies;
+                        entry.move = cur.move;
+                    }
+                    if ((cur.flags & kFlagNoMate) != 0) {
+                        entry.flags |= kFlagNoMate;
+                        if (entry.move.is_none()) entry.move = cur.move;
+                    }
+                    if (cur.limit_depth != kUnknown &&
+                        (entry.limit_depth == kUnknown || cur.limit_depth > entry.limit_depth)) {
+                        entry.limit_depth = cur.limit_depth;
+                    }
+                    duplicate_idx = i;
+                }
+                continue;
+            }
+            if (!found) {
+                int value = -1;
+                if (cur.generation == generation) {
+                    value = (cur.mate_plies != kUnknown || (cur.flags & kFlagNoMate) != 0)
+                                ? 1000
+                                : (cur.limit_depth == kUnknown ? 0 : cur.limit_depth + 1);
+                }
+                if (value < victim_value) {
+                    victim_value = value;
+                    target_idx = i;
+                    replaced_empty = (value < 0);
+                }
+            }
+        }
+
+        if (!found) {
+            entry = Entry{};
+            entry.key = key;
+            entry.generation = generation;
+            entry.mate_plies = kUnknown;
+            entry.limit_depth = kUnknown;
+        }
+
+        bool changed = !found || duplicate_idx < kBucketSize;
+        switch (result.status) {
+            case TsumeStatus::Mate:
+                if (entry.mate_plies == kUnknown || result.plies < entry.mate_plies) {
+                    entry.mate_plies = static_cast<std::uint8_t>(result.plies);
+                    entry.move = result.move;
+                    changed = true;
+                }
+                break;
+            case TsumeStatus::NoMate:
+                if ((entry.flags & kFlagNoMate) == 0 || entry.move.is_none()) {
+                    entry.flags = static_cast<std::uint8_t>(entry.flags | kFlagNoMate);
+                    entry.move = result.move;
+                    changed = true;
+                }
+                break;
+            case TsumeStatus::Limit:
+                if (entry.limit_depth == kUnknown || remaining > entry.limit_depth) {
+                    entry.limit_depth = static_cast<std::uint8_t>(remaining);
+                    if (entry.mate_plies == kUnknown && (entry.flags & kFlagNoMate) == 0) {
+                        entry.move = result.move;
+                    }
+                    changed = true;
+                }
+                break;
+            default:
+                return;
+        }
+        if (!changed) return;
+
+        const std::uint64_t packed = pack_entry(entry);
+        bucket.entries[target_idx].data.store(packed, std::memory_order_relaxed);
+        bucket.entries[target_idx].key_xor_data.store(key ^ packed, std::memory_order_relaxed);
+        if (duplicate_idx < kBucketSize) {
+            bucket.entries[duplicate_idx].data.store(0, std::memory_order_relaxed);
+            bucket.entries[duplicate_idx].key_xor_data.store(0, std::memory_order_relaxed);
+        }
+
+        if (replaced_empty) {
+            if (parallel_mode) {
+                ++added_entries;
+            } else {
+                ++owner->live_entries_;
+                const std::size_t total_slots = bucket_count * kBucketSize;
+                if (owner->live_entries_ * 2 > total_slots && bucket_count < kMaxBuckets) {
+                    owner->grow_table(bucket_count * 2);
+                    table = owner->table_.get();
+                    bucket_count = owner->bucket_count_;
+                }
+            }
+        }
+    }
+
+    CompactResult visit_parallel(int remaining, int ply, const MoveList& moves) {
+        const bool attack = position.side_to_move() == attacker;
+        std::array<CompactResult, MoveList::kCapacity> replies{};
+        std::array<std::size_t, MoveList::kCapacity> pending{};
+        std::size_t pending_count = 0;
+        std::size_t limit_index = moves.size();
+
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            StateInfo st;
+            position.do_move(moves[i], st);
+            CompactResult cached;
+            const bool hit = probe(position.position_key(), remaining - 1, cached);
+            position.undo_move(moves[i]);
+            if (hit) {
+                replies[i] = cached;
+                if (is_decisive_reply(attack, cached.status)) {
+                    limit_index = i + 1;
+                    break;
+                }
+            } else {
+                pending[pending_count++] = i;
+            }
+        }
+
+        if (pending_count == 1) {
+            const std::size_t idx = pending[0];
+            position.do_move(moves[idx], state_stack[static_cast<std::size_t>(ply)]);
+            replies[idx] = visit(remaining - 1, ply + 1);
+            position.undo_move(moves[idx]);
+        } else if (pending_count >= 2) {
+            const std::size_t num_workers = static_cast<std::size_t>(threads);
+            if (!owner->team_ || owner->team_->size() != num_workers) {
+                owner->team_ = std::make_unique<ParallelTeam>(num_workers);
+            }
+            if (owner->workers_.size() < num_workers + 1) {
+                const std::size_t old_size = owner->workers_.size();
+                owner->workers_.resize(num_workers + 1);
+                for (std::size_t w = old_size; w < owner->workers_.size(); ++w) {
+                    owner->workers_[w] = std::make_unique<Worker>();
+                }
+            }
+            std::atomic_size_t cutoff{pending_count};
+            const std::size_t active = std::min(num_workers, pending_count);
+            for (std::size_t w = 0; w < active; ++w) {
+                Worker& helper = *owner->workers_[w + 1];
+                helper.owner = owner;
+                helper.attacker = attacker;
+                helper.stop = stop;
+                helper.also_stop = also_stop;
+                helper.deadline = deadline;
+                helper.nodes = 0;
+                helper.reported_nodes = 0;
+                helper.node_limit = node_limit;
+                helper.shared_nodes = shared_nodes;
+                helper.shared_node_limit = shared_node_limit;
+                helper.current_move_raw = nullptr;
+                helper.excluded_root_moves = nullptr;
+                helper.table = table;
+                helper.bucket_count = bucket_count;
+                helper.generation = generation;
+                helper.parallel_mode = true;
+                helper.added_entries = 0;
+                helper.threads = 1;
+                helper.root_cutoff = &cutoff;
+                helper.root_index = 0;
+            }
+
+            owner->team_->run(pending_count, active, [&](std::size_t p_idx, std::size_t worker_idx) {
+                if (p_idx > cutoff.load(std::memory_order_relaxed)) return;
+                const std::size_t move_idx = pending[p_idx];
+                Worker& helper = *owner->workers_[worker_idx + 1];
+                helper.position = position;
+                helper.root_index = p_idx;
+                helper.position.do_move(moves[move_idx], helper.state_stack[static_cast<std::size_t>(ply)]);
+                replies[move_idx] = helper.visit(remaining - 1, ply + 1);
+                helper.position.undo_move(moves[move_idx]);
+                helper.flush_live_nodes();
+                if (is_decisive_reply(attack, replies[move_idx].status)) {
+                    std::size_t previous = cutoff.load(std::memory_order_relaxed);
+                    while (p_idx < previous && !cutoff.compare_exchange_weak(
+                               previous, p_idx, std::memory_order_relaxed)) {}
+                }
+            });
+
+            for (std::size_t w = 0; w < active; ++w) {
+                Worker& helper = *owner->workers_[w + 1];
+                nodes += helper.nodes;
+                reported_nodes += helper.reported_nodes;
+                owner->live_entries_ += helper.added_entries;
+                helper.root_cutoff = nullptr;
+                helper.table = nullptr;
+                helper.bucket_count = 0;
+            }
+            const std::size_t total_slots = bucket_count * kBucketSize;
+            if (owner->live_entries_ * 2 > total_slots && bucket_count < kMaxBuckets) {
+                owner->grow_table(bucket_count * 2);
+                table = owner->table_.get();
+                bucket_count = owner->bucket_count_;
+            }
+        }
+
+        if (stop_requested()) {
+            return CompactResult{TsumeStatus::Cancelled, {}, 0};
+        }
+
+        CompactResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0};
+        bool had_abort = false;
+        CompactResult first_abort{};
+        for (std::size_t i = 0; i < limit_index; ++i) {
+            const CompactResult& reply = replies[i];
+            if (is_decisive_reply(attack, reply.status)) {
+                return CompactResult{reply.status, moves[i], reply.plies + 1};
+            }
+            if (is_abort(reply.status)) {
+                if (!had_abort) {
+                    had_abort = true;
+                    first_abort = reply;
+                }
+                continue;
+            }
+            if (!had_abort) {
+                if (reply.status == TsumeStatus::Limit) {
+                    result = CompactResult{TsumeStatus::Limit, moves[i], 0};
+                } else if (!attack && result.status == TsumeStatus::Mate &&
+                           reply.plies + 1 > result.plies) {
+                    result = CompactResult{TsumeStatus::Mate, moves[i], reply.plies + 1};
+                }
+            }
+        }
+        return had_abort ? first_abort : result;
+    }
+
+    CompactResult visit(int remaining, int ply) {
+        ++nodes;
+        if (stop_requested()) {
+            return CompactResult{TsumeStatus::Cancelled, {}, 0};
+        }
+        if (root_cutoff != nullptr && root_index > root_cutoff->load(std::memory_order_relaxed)) {
+            return CompactResult{TsumeStatus::Cancelled, {}, 0};
+        }
+        if ((nodes & 127) == 0) {
+            flush_live_nodes();
+            if (node_limit_reached() || std::chrono::steady_clock::now() >= deadline) {
+                return CompactResult{TsumeStatus::Timeout, {}, 0};
+            }
+        } else if (node_limit > 0 && nodes >= node_limit) {
+            flush_live_nodes();
+            return CompactResult{TsumeStatus::Timeout, {}, 0};
+        }
+
+        const bool attack = position.side_to_move() == attacker;
+        if (!attack) {
+            if (ply == 0 && !position.is_in_check(position.side_to_move())) {
+                return CompactResult{TsumeStatus::NoMate, {}, 0};
+            }
+            if (remaining == 0) {
+                return position.has_legal_move() ? CompactResult{TsumeStatus::Limit, {}, 0}
+                                                 : CompactResult{TsumeStatus::Mate, {}, 0};
+            }
+        }
+
+        const bool has_root_exclusions =
+            ply == 0 && excluded_root_moves != nullptr && !excluded_root_moves->empty();
+        const std::uint64_t key = position.position_key();
+        CompactResult cached;
+        if (!has_root_exclusions && probe(key, remaining, cached)) {
+            return cached;
+        }
+
+        MoveList& moves = move_stack[static_cast<std::size_t>(ply)];
+        if (attack) {
+            movegen::generate_moves<GenType::Checks>(position, moves);
+        } else {
+            movegen::generate_moves<GenType::All>(position, moves);
+        }
+        if (has_root_exclusions) {
+            MoveList filtered;
+            for (const CompactMove mv : moves) {
+                if (!is_excluded_root_move(mv)) filtered.push_back(mv);
+            }
+            moves = filtered;
+        }
+        if (moves.empty()) {
+            const CompactResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0};
+            if (!has_root_exclusions) store(key, remaining, result);
+            return result;
+        }
+        if (remaining == 0) {
+            return CompactResult{TsumeStatus::Limit, {}, 0};
+        }
+
+        // 内層（ply > 0）の玉方応手順序付け: ルート決定性（ply == 0）には一切影響しない
+        if (!attack && ply > 0) {
+            if (!cached.move.is_none()) {
+                for (std::size_t i = 1; i < moves.size(); ++i) {
+                    if (moves[i] == cached.move) {
+                        std::rotate(moves.begin(), moves.begin() + static_cast<std::ptrdiff_t>(i),
+                                    moves.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                        break;
+                    }
+                }
+            } else {
+                // TT ヒントが無い場合は王手駒の非玉捕獲を先頭へ寄せ、高速に逃れ・深さ打ち切りを発見する
+                const Bitboard checkers = position.state()->checkers;
+                if (position.state()->checkers_valid && checkers.any() && !checkers.more_than_one()) {
+                    const int checker_sq = checkers.lsb();
+                    for (std::size_t i = 1; i < moves.size(); ++i) {
+                        const CompactMove mv = moves[i];
+                        if (!mv.is_drop() && mv.to() == checker_sq && mv.piece() != PieceType::King) {
+                            std::rotate(moves.begin(), moves.begin() + static_cast<std::ptrdiff_t>(i),
+                                        moves.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (threads > 1 && (ply == 0 || (ply == 1 && attack)) && remaining >= 3 &&
+            moves.size() >= (attack ? 2U : 4U) && (nodes >= 512 || moves.size() >= 24)) {
+            const CompactResult result = visit_parallel(remaining, ply, moves);
+            if (!has_root_exclusions && !is_abort(result.status)) store(key, remaining, result);
+            return result;
+        }
+
+        CompactResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0};
+        for (const CompactMove move : moves) {
+            if (ply == 0 && current_move_raw != nullptr) {
+                current_move_raw->store(move.raw(), std::memory_order_relaxed);
+            }
+            position.do_move(move, state_stack[static_cast<std::size_t>(ply)]);
+            const CompactResult reply = visit(remaining - 1, ply + 1);
+            position.undo_move(move);
+            if (accumulate_reply(attack, move, reply, result)) break;
+        }
+        if (!has_root_exclusions && !is_abort(result.status)) store(key, remaining, result);
+        return result;
+    }
+};
+
+TsumeSearch::TsumeSearch() = default;
+TsumeSearch::~TsumeSearch() = default;
+TsumeSearch::TsumeSearch(TsumeSearch&&) noexcept = default;
+TsumeSearch& TsumeSearch::operator=(TsumeSearch&&) noexcept = default;
+
+std::uint64_t TsumeSearch::pack_entry(const Entry& entry) noexcept {
+    return static_cast<std::uint64_t>(entry.move.raw() & 0xFFFFFU) |
+           (static_cast<std::uint64_t>(entry.generation) << 20) |
+           (static_cast<std::uint64_t>(entry.mate_plies) << 36) |
+           (static_cast<std::uint64_t>(entry.limit_depth) << 44) |
+           (static_cast<std::uint64_t>(entry.flags) << 52);
 }
 
-TsumeSearch::Entry TsumeSearch::unpack_entry(std::uint64_t key, std::uint64_t data) {
+TsumeSearch::Entry TsumeSearch::unpack_entry(std::uint64_t key, std::uint64_t data) noexcept {
     Entry entry;
     entry.key = key;
-    entry.move = static_cast<std::uint16_t>(data & 0xFFFFULL);
-    entry.generation = static_cast<std::uint16_t>((data >> 16) & 0xFFFFULL);
-    entry.mate_plies = static_cast<std::uint8_t>((data >> 32) & 0xFFULL);
-    entry.limit_depth = static_cast<std::uint8_t>((data >> 40) & 0xFFULL);
-    entry.flags = static_cast<std::uint8_t>((data >> 48) & 0xFFULL);
+    entry.move = CompactMove(static_cast<std::uint32_t>(data & 0xFFFFFULL));
+    entry.generation = static_cast<std::uint16_t>((data >> 20) & 0xFFFFULL);
+    entry.mate_plies = static_cast<std::uint8_t>((data >> 36) & 0xFFULL);
+    entry.limit_depth = static_cast<std::uint8_t>((data >> 44) & 0xFFULL);
+    entry.flags = static_cast<std::uint8_t>((data >> 52) & 0xFFULL);
     return entry;
-}
-
-std::uint16_t TsumeSearch::pack_move(const Move& move) {
-    if (!move.is_valid()) {
-        return 0;
-    }
-    const int from = move.drop ? kDropFromBase + static_cast<int>(move.piece) : move.from;
-    return static_cast<std::uint16_t>(kMoveValid | (move.promote ? kMovePromote : 0U) |
-                                      static_cast<unsigned>(from << 7) |
-                                      static_cast<unsigned>(move.to));
-}
-
-Move TsumeSearch::unpack_move(std::uint16_t packed, const Position& position) {
-    if ((packed & kMoveValid) == 0) {
-        return Move{};
-    }
-    Move move;
-    move.to = packed & 0x7F;
-    const int from = (packed >> 7) & 0x7F;
-    move.promote = (packed & kMovePromote) != 0;
-    if (move.to >= kSquareCount) {
-        return Move{};
-    }
-    if (from >= kDropFromBase) {
-        const int piece = from - kDropFromBase;
-        if (piece <= 0 || piece >= kHandPieceKinds) {
-            return Move{};
-        }
-        move.drop = true;
-        move.from = -1;
-        move.piece = static_cast<PieceType>(piece);
-    } else if (from < kSquareCount) {
-        move.from = from;
-        move.piece = piece_type(position.piece_at(from));
-    } else {
-        return Move{};
-    }
-    return move;
 }
 
 void TsumeSearch::new_generation() {
     live_entries_ = 0;
     if (++generation_ == 0) {
-        // 世代番号が一周したら全消去してやり直す
-        for (std::size_t i = 0; i < table_size_; ++i) {
-            table_[i].key_xor_data.store(0, std::memory_order_relaxed);
-            table_[i].data.store(0, std::memory_order_relaxed);
+        for (std::size_t b = 0; b < bucket_count_; ++b) {
+            for (std::size_t i = 0; i < kBucketSize; ++i) {
+                table_[b].entries[i].key_xor_data.store(0, std::memory_order_relaxed);
+                table_[b].entries[i].data.store(0, std::memory_order_relaxed);
+            }
         }
         generation_ = 1;
     }
 }
 
 void TsumeSearch::insert_entry(const Entry& entry) {
-    const std::size_t buckets = table_size_ / kBucketSize;
-    AtomicEntry* bucket = &table_[(entry.key & (buckets - 1)) * kBucketSize];
-    AtomicEntry* victim = &bucket[0];
+    Bucket& bucket = table_[entry.key & (bucket_count_ - 1)];
+    std::size_t victim = 0;
     int victim_value = 0x7FFFFFFF;
     for (std::size_t i = 0; i < kBucketSize; ++i) {
-        const std::uint64_t cur_data = bucket[i].data.load(std::memory_order_relaxed);
-        const std::uint64_t cur_key_xor = bucket[i].key_xor_data.load(std::memory_order_relaxed);
+        const std::uint64_t cur_data = bucket.entries[i].data.load(std::memory_order_relaxed);
+        const std::uint64_t cur_key_xor =
+            bucket.entries[i].key_xor_data.load(std::memory_order_relaxed);
         const std::uint64_t cur_key = cur_key_xor ^ cur_data;
         const Entry cur = unpack_entry(cur_key, cur_data);
         if (cur.generation == generation_ && cur_key == entry.key) {
-            victim = &bucket[i];
+            victim = i;
             victim_value = 0;
             break;
         }
@@ -135,464 +552,104 @@ void TsumeSearch::insert_entry(const Entry& entry) {
         }
         if (value < victim_value) {
             victim_value = value;
-            victim = &bucket[i];
+            victim = i;
         }
     }
-    if (victim_value < 0) {
-        ++live_entries_;
-    }
+    if (victim_value < 0) ++live_entries_;
     const std::uint64_t packed = pack_entry(entry);
-    victim->data.store(packed, std::memory_order_relaxed);
-    victim->key_xor_data.store(entry.key ^ packed, std::memory_order_relaxed);
+    bucket.entries[victim].data.store(packed, std::memory_order_relaxed);
+    bucket.entries[victim].key_xor_data.store(entry.key ^ packed, std::memory_order_relaxed);
 }
 
-void TsumeSearch::grow_table(std::size_t new_size) {
-    new_size = std::min(new_size, kMaxTableSize);
-    if (new_size <= table_size_) {
-        return;
-    }
-    std::unique_ptr<AtomicEntry[]> old = std::move(owned_table_);
-    const std::size_t old_size = table_size_;
-    owned_table_ = std::make_unique<AtomicEntry[]>(new_size);
-    table_ = owned_table_.get();
-    table_size_ = new_size;
+void TsumeSearch::grow_table(std::size_t new_buckets) {
+    new_buckets = std::min(new_buckets, kMaxBuckets);
+    if (new_buckets <= bucket_count_) return;
+    std::unique_ptr<Bucket[]> old = std::move(table_);
+    const std::size_t old_buckets = bucket_count_;
+    table_ = std::make_unique<Bucket[]>(new_buckets);
+    bucket_count_ = new_buckets;
     live_entries_ = 0;
-    for (std::size_t i = 0; i < old_size; ++i) {
-        const std::uint64_t cur_data = old[i].data.load(std::memory_order_relaxed);
-        const std::uint64_t cur_key_xor = old[i].key_xor_data.load(std::memory_order_relaxed);
-        const std::uint64_t cur_key = cur_key_xor ^ cur_data;
-        const Entry cur = unpack_entry(cur_key, cur_data);
-        if (cur.generation == generation_) {
-            insert_entry(cur);
-        }
-    }
-}
-
-bool TsumeSearch::probe(std::uint64_t key, int remaining, TsumeResult& result) const {
-    const std::size_t buckets = table_size_ / kBucketSize;
-    const AtomicEntry* bucket = &table_[(key & (buckets - 1)) * kBucketSize];
-    for (std::size_t i = 0; i < kBucketSize; ++i) {
-        const std::uint64_t data = bucket[i].data.load(std::memory_order_relaxed);
-        const std::uint64_t key_xor = bucket[i].key_xor_data.load(std::memory_order_relaxed);
-        if ((key_xor ^ data) != key) {
-            continue;
-        }
-        const Entry entry = unpack_entry(key, data);
-        if (entry.generation != generation_) {
-            continue;
-        }
-        if ((entry.flags & kFlagNoMate) != 0) {
-            result = TsumeResult{TsumeStatus::NoMate, unpack_move(entry.move, position_), 0, 0};
-            return true;
-        }
-        if (entry.mate_plies != kUnknown && entry.mate_plies <= remaining) {
-            result = TsumeResult{TsumeStatus::Mate, unpack_move(entry.move, position_),
-                                 entry.mate_plies, 0};
-            return true;
-        }
-        if (entry.limit_depth != kUnknown && entry.limit_depth >= remaining) {
-            result = TsumeResult{TsumeStatus::Limit, unpack_move(entry.move, position_), 0, 0};
-            return true;
-        }
-        // The shallow result cannot settle this node, but its move is still useful
-        // for finding a forcing continuation or a defense before other candidates.
-        result.move = unpack_move(entry.move, position_);
-        return false;
-    }
-    return false;
-}
-
-void TsumeSearch::store(std::uint64_t key, int remaining, const TsumeResult& result) {
-    const std::size_t buckets = table_size_ / kBucketSize;
-    AtomicEntry* bucket = &table_[(key & (buckets - 1)) * kBucketSize];
-    AtomicEntry* target = &bucket[0];
-    Entry entry;
-    bool found = false;
-    bool replaced_empty = false;
-    int victim_value = 0x7FFFFFFF;
-
-    for (std::size_t i = 0; i < kBucketSize; ++i) {
-        const std::uint64_t cur_data = bucket[i].data.load(std::memory_order_relaxed);
-        const std::uint64_t cur_key_xor = bucket[i].key_xor_data.load(std::memory_order_relaxed);
-        const std::uint64_t cur_key = cur_key_xor ^ cur_data;
-        const Entry cur = unpack_entry(cur_key, cur_data);
-        if (cur.generation == generation_ && cur_key == key) {
-            target = &bucket[i];
-            entry = cur;
-            found = true;
-            replaced_empty = false;
-            break;
-        }
-        // 空きは最優先、次に証明を持たない浅い深さ打ち切りのエントリから置き換える
-        int value = -1;
-        if (cur.generation == generation_) {
-            value = (cur.mate_plies != kUnknown || (cur.flags & kFlagNoMate) != 0)
-                        ? 1000
-                        : (cur.limit_depth == kUnknown ? 0 : cur.limit_depth + 1);
-        }
-        if (value < victim_value) {
-            victim_value = value;
-            target = &bucket[i];
-            replaced_empty = (value < 0);
-        }
-    }
-
-    if (!found) {
-        entry = Entry{};
-        entry.key = key;
-        entry.generation = generation_;
-        entry.mate_plies = kUnknown;
-        entry.limit_depth = kUnknown;
-    }
-
-    bool changed = !found;
-    switch (result.status) {
-        case TsumeStatus::Mate:
-            if (entry.mate_plies == kUnknown || result.plies < entry.mate_plies) {
-                entry.mate_plies = static_cast<std::uint8_t>(result.plies);
-                entry.move = pack_move(result.move);
-                changed = true;
-            }
-            break;
-        case TsumeStatus::NoMate:
-            if ((entry.flags & kFlagNoMate) == 0 || entry.move == 0) {
-                entry.flags = static_cast<std::uint8_t>(entry.flags | kFlagNoMate);
-                entry.move = pack_move(result.move);
-                changed = true;
-            }
-            break;
-        case TsumeStatus::Limit:
-            if (entry.limit_depth == kUnknown || remaining > entry.limit_depth) {
-                entry.limit_depth = static_cast<std::uint8_t>(remaining);
-                if (entry.mate_plies == kUnknown && (entry.flags & kFlagNoMate) == 0) {
-                    entry.move = pack_move(result.move);
-                }
-                changed = true;
-            }
-            break;
-        default:
-            return;
-    }
-    if (!changed) {
-        return;
-    }
-
-    const std::uint64_t packed = pack_entry(entry);
-    target->data.store(packed, std::memory_order_relaxed);
-    target->key_xor_data.store(key ^ packed, std::memory_order_relaxed);
-
-    if (replaced_empty) {
-        if (shared_table_) {
-            ++added_entries_;
-        } else {
-            ++live_entries_;
-            if (live_entries_ * 2 > table_size_ && table_size_ < kMaxTableSize) {
-                grow_table(table_size_ * 2);
+    for (std::size_t b = 0; b < old_buckets; ++b) {
+        for (std::size_t i = 0; i < kBucketSize; ++i) {
+            const std::uint64_t cur_data = old[b].entries[i].data.load(std::memory_order_relaxed);
+            const std::uint64_t cur_key_xor =
+                old[b].entries[i].key_xor_data.load(std::memory_order_relaxed);
+            const std::uint64_t cur_key = cur_key_xor ^ cur_data;
+            const Entry cur = unpack_entry(cur_key, cur_data);
+            if (cur.generation == generation_) {
+                insert_entry(cur);
             }
         }
     }
 }
 
-void TsumeSearch::prepare(Color attacker, const std::atomic_bool& stop,
-                          const std::atomic_bool* also_stop,
-                          std::chrono::steady_clock::time_point deadline) {
-    attacker_ = attacker;
-    stop_ = &stop;
-    also_stop_ = also_stop;
-    nodes_ = 0;
-    reported_nodes_ = 0;
-    added_entries_ = 0;
-    deadline_ = deadline;
-    root_cutoff_ = nullptr;
-    shared_table_ = false;
-    if (!owned_table_) {
-        owned_table_ = std::make_unique<AtomicEntry[]>(kInitialTableSize);
-        table_ = owned_table_.get();
-        table_size_ = kInitialTableSize;
+void TsumeSearch::prepare_table(Color attacker) {
+    if (!table_) {
+        table_ = std::make_unique<Bucket[]>(kInitialBuckets);
+        bucket_count_ = kInitialBuckets;
         table_attacker_ = attacker;
         live_entries_ = 0;
-    } else {
-        table_ = owned_table_.get();
-        if (table_attacker_ != attacker) {
-            // 証明は攻方が同じ間だけ有効なので、攻方が変わったら世代を進めて捨てる
-            table_attacker_ = attacker;
-            new_generation();
-        }
+    } else if (table_attacker_ != attacker) {
+        table_attacker_ = attacker;
+        new_generation();
     }
-}
-
-void TsumeSearch::prepare_worker(Color attacker, const std::atomic_bool& stop,
-                                 const std::atomic_bool* also_stop,
-                                 std::chrono::steady_clock::time_point deadline,
-                                 AtomicEntry* shared_table, std::size_t table_size,
-                                 std::uint16_t generation, std::uint64_t node_limit,
-                                 std::atomic<std::uint64_t>* shared_nodes,
-                                 std::uint64_t shared_node_limit) {
-    attacker_ = attacker;
-    stop_ = &stop;
-    also_stop_ = also_stop;
-    nodes_ = 0;
-    reported_nodes_ = 0;
-    node_limit_ = node_limit;
-    shared_nodes_ = shared_nodes;
-    shared_node_limit_ = shared_node_limit;
-    progress_depth_ = nullptr;
-    current_move_packed_ = nullptr;
-    excluded_root_moves_ = nullptr;
-    added_entries_ = 0;
-    deadline_ = deadline;
-    root_cutoff_ = nullptr;
-    table_ = shared_table;
-    table_size_ = table_size;
-    generation_ = generation;
-    shared_table_ = true;
-    threads_ = 1;
-}
-
-void TsumeSearch::flush_live_nodes() {
-    if (!shared_nodes_) return;
-    if (nodes_ > reported_nodes_) {
-        shared_nodes_->fetch_add(nodes_ - reported_nodes_, std::memory_order_relaxed);
-        reported_nodes_ = nodes_;
-    }
-}
-
-bool TsumeSearch::node_limit_reached() const {
-    if (node_limit_ > 0 && nodes_ >= node_limit_) return true;
-    if (shared_nodes_ != nullptr && shared_node_limit_ > 0 &&
-        shared_nodes_->load(std::memory_order_relaxed) >= shared_node_limit_) {
-        return true;
-    }
-    return false;
-}
-
-bool TsumeSearch::is_excluded_root_move(const Move& move) const {
-    if (!excluded_root_moves_ || excluded_root_moves_->empty()) return false;
-    const std::uint16_t packed = pack_move(move);
-    for (const Move& ex : *excluded_root_moves_) {
-        if (pack_move(ex) == packed) return true;
-    }
-    return false;
 }
 
 TsumeResult TsumeSearch::solve(const Position& position, Color attacker, int max_plies,
-                              int time_limit_ms, const std::atomic_bool& stop, int threads,
-                              const std::atomic_bool* also_stop) {
-    prepare(attacker, stop, also_stop,
-            time_limit_ms == 0 ? std::chrono::steady_clock::time_point::max()
-                               : std::chrono::steady_clock::now() +
-                                     std::chrono::milliseconds(std::max(1, time_limit_ms)));
+                               int time_limit_ms, const std::atomic_bool& stop, int threads,
+                               const std::atomic_bool* also_stop) {
+    prepare_table(attacker);
     max_plies = std::clamp(max_plies, 0, kMaxPlies);
-    threads_ = std::clamp(threads, 1, 128);
-    position_ = position;
+    const int use_threads = std::clamp(threads, 1, 128);
+    const auto deadline = time_limit_ms == 0
+                              ? std::chrono::steady_clock::time_point::max()
+                              : std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(std::max(1, time_limit_ms));
 
-    TsumeResult result;
-    const int first = position_.side_to_move() == attacker ? 1 : 0;
+    std::vector<CompactMove> excluded_compact;
+    if (excluded_root_moves_ != nullptr && !excluded_root_moves_->empty()) {
+        excluded_compact.reserve(excluded_root_moves_->size());
+        for (const Move& mv : *excluded_root_moves_) {
+            const CompactMove cm = CompactMove::from_move(mv);
+            if (!cm.is_none()) excluded_compact.push_back(cm);
+        }
+    }
+
+    if (workers_.empty()) {
+        workers_.push_back(std::make_unique<Worker>());
+    }
+    Worker& main = *workers_[0];
+    main.owner = this;
+    main.position = position;
+    main.attacker = attacker;
+    main.stop = &stop;
+    main.also_stop = also_stop;
+    main.deadline = deadline;
+    main.nodes = 0;
+    main.reported_nodes = 0;
+    main.node_limit = node_limit_;
+    main.shared_nodes = shared_nodes_;
+    main.shared_node_limit = shared_node_limit_;
+    main.current_move_raw = current_move_raw_;
+    main.excluded_root_moves = excluded_compact.empty() ? nullptr : &excluded_compact;
+    main.table = table_.get();
+    main.bucket_count = bucket_count_;
+    main.generation = generation_;
+    main.parallel_mode = false;
+    main.added_entries = 0;
+    main.threads = use_threads;
+    main.root_cutoff = nullptr;
+    main.root_index = 0;
+
+    CompactResult best;
+    const int first = position.side_to_move() == attacker ? 1 : 0;
     for (int depth = first; depth <= max_plies; depth += 2) {
-        if (progress_depth_) progress_depth_->store(depth, std::memory_order_relaxed);
-        result = visit(depth, 0);
-        if (result.status != TsumeStatus::Limit) break;
+        if (progress_depth_ != nullptr) progress_depth_->store(depth, std::memory_order_relaxed);
+        best = main.visit(depth, 0);
+        if (best.status != TsumeStatus::Limit) break;
     }
-    flush_live_nodes();
-    result.nodes = nodes_;
-    return result;
-}
-
-TsumeResult TsumeSearch::visit_parallel(int remaining, int ply, const std::vector<Move>& moves) {
-    const bool attack = position_.side_to_move() == attacker_;
-    std::vector<TsumeResult> replies(moves.size());
-    std::vector<std::size_t> pending;
-    pending.reserve(moves.size());
-    std::size_t limit_index = moves.size();
-
-    // 既に置換表で確定した候補を除外し、未確定の手だけを探索対象にする。
-    // 玉方の合駒などが浅い反復で確定した後に深い反復で再探索されるのを防ぐ。
-    for (std::size_t i = 0; i < moves.size(); ++i) {
-        MoveUndo undo;
-        position_.make_move(moves[i], undo);
-        TsumeResult cached;
-        const bool hit = probe(position_.position_key(), remaining - 1, cached);
-        position_.unmake_move(moves[i], undo);
-        if (hit) {
-            replies[i] = cached;
-            if (is_decisive_reply(attack, cached.status)) {
-                limit_index = i + 1;
-                break;
-            }
-        } else {
-            pending.push_back(i);
-        }
-    }
-
-    if (pending.size() == 1) {
-        // 未確定が 1 手だけなら親がそのまま降り、次の手番（ply == 1 の攻方王手など）で並列化する。
-        const std::size_t idx = pending[0];
-        MoveUndo undo;
-        position_.make_move(moves[idx], undo);
-        replies[idx] = visit(remaining - 1, ply + 1);
-        position_.unmake_move(moves[idx], undo);
-    } else if (pending.size() >= 2) {
-        // 並列探索中はテーブルを拡張しないため、事前に十分な容量を確保する。
-        if (table_size_ < kParallelMinTableSize) {
-            grow_table(kParallelMinTableSize);
-        }
-        if (!team_ || team_->size() != static_cast<std::size_t>(threads_)) {
-            team_ = std::make_unique<ParallelTeam>(threads_);
-            workers_.resize(static_cast<std::size_t>(threads_));
-        }
-        std::atomic_size_t cutoff{pending.size()};
-        for (TsumeSearch& worker : workers_) {
-            worker.prepare_worker(attacker_, *stop_, also_stop_, deadline_, table_, table_size_,
-                                  generation_, node_limit_, shared_nodes_, shared_node_limit_);
-        }
-        team_->run(pending.size(), [&](std::size_t p_idx, std::size_t worker_index) {
-            if (p_idx > cutoff.load(std::memory_order_relaxed)) return;
-            const std::size_t move_idx = pending[p_idx];
-            TsumeSearch& worker = workers_[worker_index];
-            worker.position_ = position_;
-            worker.root_cutoff_ = &cutoff;
-            worker.root_index_ = p_idx;
-            MoveUndo undo;
-            worker.position_.make_move(moves[move_idx], undo);
-            replies[move_idx] = worker.visit(remaining - 1, ply + 1);
-            worker.flush_live_nodes();
-            if (is_decisive_reply(attack, replies[move_idx].status)) {
-                std::size_t previous = cutoff.load(std::memory_order_relaxed);
-                while (p_idx < previous && !cutoff.compare_exchange_weak(
-                           previous, p_idx, std::memory_order_relaxed)) {}
-            }
-        });
-        for (TsumeSearch& worker : workers_) {
-            nodes_ += worker.nodes_;
-            reported_nodes_ += worker.reported_nodes_;
-            live_entries_ += worker.added_entries_;
-            worker.root_cutoff_ = nullptr;
-            worker.table_ = nullptr;
-            worker.table_size_ = 0;
-        }
-        if (live_entries_ * 2 > table_size_ && table_size_ < kMaxTableSize) {
-            grow_table(table_size_ * 2);
-        }
-    }
-
-    if (stop_requested()) {
-        return TsumeResult{TsumeStatus::Cancelled, {}, 0, 0};
-    }
-
-    // 元の候補順で集約する。先着順にすると最善手の選択が不安定になる。
-    // ただし時間切れの前に後続の候補で確定結果（詰み／逃れ）が見つかっていればそれを優先する。
-    TsumeResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0, 0};
-    bool had_abort = false;
-    TsumeResult first_abort{};
-    for (std::size_t i = 0; i < limit_index; ++i) {
-        const TsumeResult& reply = replies[i];
-        if (is_decisive_reply(attack, reply.status)) {
-            return TsumeResult{reply.status, moves[i], reply.plies + 1, 0};
-        }
-        if (is_abort(reply.status)) {
-            if (!had_abort) {
-                had_abort = true;
-                first_abort = reply;
-            }
-            continue;
-        }
-        if (!had_abort) {
-            if (reply.status == TsumeStatus::Limit) {
-                result = TsumeResult{TsumeStatus::Limit, moves[i], 0, 0};
-            } else if (!attack && result.status == TsumeStatus::Mate &&
-                       reply.plies + 1 > result.plies) {
-                result = TsumeResult{TsumeStatus::Mate, moves[i], reply.plies + 1, 0};
-            }
-        }
-    }
-    return had_abort ? first_abort : result;
-}
-
-TsumeResult TsumeSearch::visit(int remaining, int ply) {
-    ++nodes_;
-    if (stop_requested()) {
-        return TsumeResult{TsumeStatus::Cancelled, {}, 0, 0};
-    }
-    if (root_cutoff_ != nullptr && root_index_ > root_cutoff_->load(std::memory_order_relaxed)) {
-        return TsumeResult{TsumeStatus::Cancelled, {}, 0, 0};
-    }
-    if ((nodes_ & 127) == 0) {
-        flush_live_nodes();
-        if (node_limit_reached() || std::chrono::steady_clock::now() >= deadline_) {
-            return TsumeResult{TsumeStatus::Timeout, {}, 0, 0};
-        }
-    } else if (node_limit_ > 0 && nodes_ >= node_limit_) {
-        flush_live_nodes();
-        return TsumeResult{TsumeStatus::Timeout, {}, 0, 0};
-    }
-
-    const bool attack = position_.side_to_move() == attacker_;
-    if (!attack) {
-        // 根以外の玉方局面は直前の王手で必ず王手がかかっている
-        if (ply == 0 && !position_.is_in_check(position_.side_to_move())) {
-            return TsumeResult{TsumeStatus::NoMate, {}, 0, 0};
-        }
-        if (remaining == 0) {
-            return position_.has_legal_move() ? TsumeResult{TsumeStatus::Limit, {}, 0, 0}
-                                              : TsumeResult{TsumeStatus::Mate, {}, 0, 0};
-        }
-    }
-
-    const bool has_root_exclusions =
-        ply == 0 && excluded_root_moves_ != nullptr && !excluded_root_moves_->empty();
-    const std::uint64_t key = position_.position_key();
-    TsumeResult cached;
-    if (!has_root_exclusions && probe(key, remaining, cached)) {
-        return cached;
-    }
-
-    std::vector<Move>& moves = move_stack_[static_cast<std::size_t>(ply)];
-    if (attack) {
-        position_.generate_checking_moves(moves);
-    } else {
-        position_.generate_legal_moves(moves);
-    }
-    if (has_root_exclusions) {
-        moves.erase(std::remove_if(moves.begin(), moves.end(),
-                                   [this](const Move& move) { return is_excluded_root_move(move); }),
-                    moves.end());
-    }
-    if (moves.empty()) {
-        const TsumeResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0, 0};
-        if (!has_root_exclusions) store(key, remaining, result);
-        return result;
-    }
-    if (remaining == 0) {
-        return TsumeResult{TsumeStatus::Limit, {}, 0, 0};
-    }
-    if (!attack && ply > 0 && cached.move.is_valid()) {
-        const auto preferred = std::find_if(moves.begin(), moves.end(), [&](const Move& move) {
-            return pack_move(move) == pack_move(cached.move);
-        });
-        if (preferred != moves.end()) std::rotate(moves.begin(), preferred, preferred + 1);
-    }
-
-    // 小さい木は逐次処理。玉方の応手が少ない場合は次の攻方の王手で分割する。
-    if (threads_ > 1 && (ply == 0 || (ply == 1 && attack)) && remaining >= 3 &&
-        moves.size() >= (attack ? 2U : 4U) && (nodes_ >= 512 || moves.size() >= 24)) {
-        const TsumeResult result = visit_parallel(remaining, ply, moves);
-        if (!has_root_exclusions && !is_abort(result.status)) store(key, remaining, result);
-        return result;
-    }
-
-    TsumeResult result{attack ? TsumeStatus::NoMate : TsumeStatus::Mate, {}, 0, 0};
-    for (const Move& move : moves) {
-        if (ply == 0 && current_move_packed_) {
-            current_move_packed_->store(pack_move(move), std::memory_order_relaxed);
-        }
-        MoveUndo undo;
-        position_.make_move(move, undo);
-        const TsumeResult reply = visit(remaining - 1, ply + 1);
-        position_.unmake_move(move, undo);
-        if (accumulate_reply(attack, move, reply, result)) break;
-    }
-    if (!has_root_exclusions && !is_abort(result.status)) store(key, remaining, result);
-    return result;
+    main.flush_live_nodes();
+    return TsumeResult{best.status, best.move.to_move(), best.plies, main.nodes};
 }
 
 }  // namespace shogi

@@ -877,6 +877,34 @@ class EngineTests(unittest.TestCase):
         self.engine.send('setoption name USI_ShowCurrLine value false\nposition startpos\ngo depth 3')
         self.assertFalse(any('currline ' in line for line in self.engine.until('bestmove ')))
 
+    def test_negative_hash_option_is_ignored_without_huge_allocation(self):
+        self.engine.send('setoption name Hash value 16')
+        self.assertEqual(self.engine.ready(), ['readyok'])
+        self.engine.send('setoption name Hash value -1')
+        self.assertEqual(self.engine.ready(), ['readyok'])
+        self.engine.send('usi')
+        usi_after = self.engine.until('usiok')
+        self.assertIn('option name Hash type spin default 16 min 1 max 65536', usi_after)
+
+    def test_usi_token_dispatch_and_raw_value_spaces(self):
+        # 複数スペース・タブ区切りの "go  mate" や誤コマンド "benchfoo"、連続空白を含むパスが正しく処理されること。
+        self.engine.send('position sfen ' + PROBLEMS[0][0])
+        self.engine.send('go  \t mate   5000')
+        lines = self.engine.until('checkmate ')
+        self.assertEqual(len(lines[-1].split()) - 1, 5, lines)
+        self.engine.send('benchfoo\nperftbar\nisready')
+        self.assertEqual(self.engine.until('readyok'), ['readyok'])
+        with tempfile.TemporaryDirectory(prefix='shidare  double  space ') as directory:
+            Path(directory, 'shidare_book.db').write_text(
+                '#YANEURAOU-DB2016 1.00\n'
+                'sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n'
+                '7g7f 3c3d 10 1 1\n', encoding='utf-8')
+            self.engine.send(f'setoption name BookDir value {directory}\n'
+                             'setoption name USI_OwnBook value true\nisready')
+            self.assertTrue(any('book loaded ' in s for s in self.engine.until('readyok')))
+            self.engine.send('position startpos\ngo depth 1')
+            self.assertEqual(self.engine.until('bestmove ')[-1], 'bestmove 7g7f')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

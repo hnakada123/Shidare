@@ -1,6 +1,9 @@
 #pragma once
 
-// 探索内部で共有するスコアの値域と、評価関数の種類ごとに異なる枝刈り・延長の係数。
+// 探索内部で共有するスコア値域・詰み距離判定・駒得計算・評価関数別の探索係数。
+
+#include <cstdlib>
+#include <optional>
 
 #include "types.h"
 
@@ -18,8 +21,44 @@ inline constexpr int kEndgameMatePly = 7;
 inline constexpr int kMaxQuiescencePly = 12;
 // この反復深さから LMR・LMP などの本格的な枝刈りに切り替える（浅い反復では順序情報が乏しい）。
 inline constexpr int kFullPruningIteration = 5;
-// SearchOptions::aspiration_window_cp の既定値。既定のままなら評価関数ごとの幅を使う。
+// SearchOptions::aspiration_window_cp の HCE 既定幅。
 inline constexpr int kDefaultAspirationWindowCp = 30;
+
+// 詰みの評価値なら、詰みまでの手数（負なら詰まされる）。
+constexpr std::optional<int> mate_distance(int score) {
+    if (score >= kMateThreshold && score <= kMateScore) return kMateScore - score;
+    if (score <= -kMateThreshold && score >= -kMateScore) return -kMateScore - score;
+    return std::nullopt;
+}
+
+// 詰み・宣言勝ちなど、局面の評価ではなく勝敗が決まったことを表す評価値か。
+constexpr bool is_decisive_score(int score) {
+    return score >= kDecisiveThreshold || score <= -kDecisiveThreshold;
+}
+
+// 終局（詰み以外の確定勝敗を含む）の評価値。
+constexpr int terminal_score(const TerminalStatus& status, int ply) {
+    switch (status.outcome) {
+        case TerminalOutcome::Win: return kTerminalWinScore - ply;
+        case TerminalOutcome::Loss: return -kTerminalWinScore + ply;
+        case TerminalOutcome::Draw:
+        case TerminalOutcome::None:
+        default: return 0;
+    }
+}
+
+// 捕獲駒（盤上 + 持ち駒価値）と成りによる即座の駒得（単一ソース）。
+constexpr int capture_promo_gain(int captured, PieceType moving_piece, bool promote_flag) {
+    int gain = 0;
+    if (captured != 0) {
+        const PieceType ct = piece_type(captured);
+        gain += piece_value(ct) + piece_value(unpromote(ct));
+    }
+    if (promote_flag) {
+        gain += piece_value(promote(moving_piece)) - piece_value(moving_piece);
+    }
+    return gain;
+}
 
 // NNUE と手作り評価（HCE）では評価値の振れ幅が違うため、マージン類を別々に持つ。
 struct SearchParams {
@@ -34,7 +73,10 @@ struct SearchParams {
     // Null move の追加削減量を決める (eval - beta) の割り算の分母。
     int null_reduction_divisor;
     int probcut_margin;
-    // 静かな手の futility: eval + base + per_depth * lmr_depth <= alpha。
+    // 浅い反復（iteration < kFullPruningIteration）での静かな手の futility。
+    int early_futility_base;
+    int early_futility_per_depth;
+    // 本格枝刈りでの静かな手の futility: eval + base + per_depth * lmr_depth <= alpha。
     int futility_base;
     int futility_per_depth;
     // 静かな手の SEE 枝刈り: see < -(base + per_depth2 * d * d)。
@@ -51,7 +93,7 @@ struct SearchParams {
     int qsearch_futility_margin;
     // 静的評価の補正量と補正表に入れる差の上限。
     int max_eval_correction;
-    // aspiration_window_cp が既定値のときに使う幅。
+    // aspiration_window_cp 未指定時に使う幅。
     int default_aspiration_width;
     // Lazy SMP の投票で、最低点の手にも与える下駄。
     int smp_vote_offset;
@@ -62,6 +104,7 @@ inline constexpr SearchParams kHceSearchParams{
     /*razor_base=*/200, /*razor_per_depth=*/160,
     /*null_reduction_divisor=*/180,
     /*probcut_margin=*/220,
+    /*early_futility_base=*/140, /*early_futility_per_depth=*/130,
     /*futility_base=*/150, /*futility_per_depth=*/125,
     /*quiet_see_base=*/20, /*quiet_see_per_depth2=*/25,
     /*capture_futility_base=*/200, /*capture_futility_per_depth=*/140,
@@ -80,6 +123,7 @@ inline constexpr SearchParams kNnueSearchParams{
     /*razor_base=*/360, /*razor_per_depth=*/280,
     /*null_reduction_divisor=*/360,
     /*probcut_margin=*/420,
+    /*early_futility_base=*/140, /*early_futility_per_depth=*/130,
     /*futility_base=*/220, /*futility_per_depth=*/180,
     /*quiet_see_base=*/60, /*quiet_see_per_depth2=*/55,
     /*capture_futility_base=*/350, /*capture_futility_per_depth=*/220,

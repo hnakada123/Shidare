@@ -14,7 +14,32 @@ ROOT = Path(__file__).resolve().parents[2]
 # 1 局面・1 視点あたりの特徴量数の上限（盤上 40 枚 + 持ち駒で 64 未満）。
 MAX_FEATURES_PER_POSITION = 64
 
+# 112B バイナリレコード定義（src/sdata.h の SdataRecord と厳密一致）。
+SDATA_DTYPE = np.dtype([
+    ('pieces', '<u2', 40),
+    ('hands', 'u1', (2, 7)),
+    ('king_sq', 'i1', 2),
+    ('piece_count', 'u1'),
+    ('stm', 'u1'),
+    ('wdl', 'u1'),
+    ('bucket', 'u1'),
+    ('score_cp', '<i2'),
+    ('ply', '<u2'),
+    ('game_id', '<u8'),
+])
+assert SDATA_DTYPE.itemsize == 112
+
 _i32p, _i64p, _u64p, _f32p = (ctypes.POINTER(t) for t in (ctypes.c_int32, ctypes.c_int64, ctypes.c_uint64, ctypes.c_float))
+
+
+REF_RECORD_BITS = 40
+REF_RECORD_MASK = (1 << REF_RECORD_BITS) - 1
+
+
+def unpack_refs(refs):
+    """sdata_next_batch_with_refs の uint64 参照配列 (file_idx<<40 | rec_idx) を分解する。"""
+    arr = np.asarray(refs, dtype=np.uint64)
+    return (arr >> np.uint64(REF_RECORD_BITS)).astype(np.int64), (arr & np.uint64(REF_RECORD_MASK)).astype(np.int64)
 
 
 def default_library():
@@ -64,11 +89,28 @@ class SdataError(ValueError):
     """ローダーが .sdata を開けなかった（開けない、112 バイトの倍数でない、値域外の記録がある）。"""
 
 
+class _BatchBuffers:
+    """C ローダーへ渡す事前確保バッファ 1 スロット。"""
+    __slots__ = ('stm_idx', 'nstm_idx', 'stm_off', 'nstm_off', 'buckets', 'scores', 'wdls', 'refs')
+
+    def __init__(self, batch_size, max_indices, with_refs):
+        self.stm_idx = np.empty(max_indices, dtype=np.int32)
+        self.nstm_idx = np.empty(max_indices, dtype=np.int32)
+        self.stm_off = np.empty(batch_size, dtype=np.int64)
+        self.nstm_off = np.empty(batch_size, dtype=np.int64)
+        self.buckets = np.empty(batch_size, dtype=np.int64)
+        self.scores = np.empty(batch_size, dtype=np.float32)
+        self.wdls = np.empty(batch_size, dtype=np.float32)
+        self.refs = np.empty(batch_size, dtype=np.uint64) if with_refs else None
+
+
 class SdataReader:
     """検証は game_id % 100 < val_percent の対局。weights は訓練集合のファイル別抽出倍率。"""
 
     def __init__(self, lib, paths, batch_size, validation, val_percent, mirror_prob_pct, seed, weights=None,
                  return_refs=False):
+        if return_refs and not hasattr(lib, 'sdata_next_batch_with_refs'):
+            raise SdataError('Rebuild the shidare_sdata target for TD sidecar refs (sdata_next_batch_with_refs missing)')
         self.lib = lib
         self.return_refs = return_refs
         encoded = [str(path).encode('utf-8') for path in paths]
@@ -90,6 +132,7 @@ class SdataReader:
         self.batch_size = batch_size
         self.mirror_prob_pct = mirror_prob_pct
         self.max_indices = batch_size * MAX_FEATURES_PER_POSITION
+        self._scratch = _BatchBuffers(batch_size, self.max_indices, return_refs)
 
     def close(self):
         if self.handle:
@@ -108,51 +151,68 @@ class SdataReader:
     def reset(self):
         self.lib.sdata_reset(self.handle)
 
-    def next_batch(self):
-        """(stm_idx, stm_off, nstm_idx, nstm_off, buckets, scores_cp, wdls)、終わりなら None。"""
-        stm_idx = np.empty(self.max_indices, dtype=np.int32)
-        nstm_idx = np.empty(self.max_indices, dtype=np.int32)
-        stm_off = np.empty(self.batch_size, dtype=np.int64)
-        nstm_off = np.empty(self.batch_size, dtype=np.int64)
-        buckets = np.empty(self.batch_size, dtype=np.int64)
-        scores = np.empty(self.batch_size, dtype=np.float32)
-        wdls = np.empty(self.batch_size, dtype=np.float32)
+    def _fill_batch(self, buf, *, copy):
         stm_len, nstm_len = ctypes.c_int32(0), ctypes.c_int32(0)
         if self.return_refs:
-            refs = np.empty(self.batch_size, dtype=np.uint64)
             n = self.lib.sdata_next_batch_with_refs(
                 self.handle, self.batch_size, self.mirror_prob_pct,
-                stm_idx.ctypes.data_as(_i32p), stm_off.ctypes.data_as(_i64p),
-                nstm_idx.ctypes.data_as(_i32p), nstm_off.ctypes.data_as(_i64p), self.max_indices,
+                buf.stm_idx.ctypes.data_as(_i32p), buf.stm_off.ctypes.data_as(_i64p),
+                buf.nstm_idx.ctypes.data_as(_i32p), buf.nstm_off.ctypes.data_as(_i64p), self.max_indices,
                 ctypes.byref(stm_len), ctypes.byref(nstm_len),
-                buckets.ctypes.data_as(_i64p), scores.ctypes.data_as(_f32p), wdls.ctypes.data_as(_f32p),
-                refs.ctypes.data_as(_u64p))
-            if n <= 0:
+                buf.buckets.ctypes.data_as(_i64p), buf.scores.ctypes.data_as(_f32p), buf.wdls.ctypes.data_as(_f32p),
+                buf.refs.ctypes.data_as(_u64p))
+            if n < 0:
+                reason = self.lib.sdata_last_error().decode('utf-8', 'replace')
+                raise SdataError(reason or 'sdata_next_batch_with_refs failed')
+            if n == 0:
                 return None
-            return (stm_idx[:stm_len.value], stm_off[:n], nstm_idx[:nstm_len.value], nstm_off[:n],
-                    buckets[:n], scores[:n], wdls[:n], refs[:n])
+            arrays = (buf.stm_idx[:stm_len.value], buf.stm_off[:n], buf.nstm_idx[:nstm_len.value], buf.nstm_off[:n],
+                      buf.buckets[:n], buf.scores[:n], buf.wdls[:n], buf.refs[:n])
+            return tuple(a.copy() for a in arrays) if copy else arrays
         n = self.lib.sdata_next_batch(
             self.handle, self.batch_size, self.mirror_prob_pct,
-            stm_idx.ctypes.data_as(_i32p), stm_off.ctypes.data_as(_i64p),
-            nstm_idx.ctypes.data_as(_i32p), nstm_off.ctypes.data_as(_i64p), self.max_indices,
+            buf.stm_idx.ctypes.data_as(_i32p), buf.stm_off.ctypes.data_as(_i64p),
+            buf.nstm_idx.ctypes.data_as(_i32p), buf.nstm_off.ctypes.data_as(_i64p), self.max_indices,
             ctypes.byref(stm_len), ctypes.byref(nstm_len),
-            buckets.ctypes.data_as(_i64p), scores.ctypes.data_as(_f32p), wdls.ctypes.data_as(_f32p))
-        if n <= 0:
+            buf.buckets.ctypes.data_as(_i64p), buf.scores.ctypes.data_as(_f32p), buf.wdls.ctypes.data_as(_f32p))
+        if n < 0:
+            reason = self.lib.sdata_last_error().decode('utf-8', 'replace')
+            raise SdataError(reason or 'sdata_next_batch failed')
+        if n == 0:
             return None
-        return (stm_idx[:stm_len.value], stm_off[:n], nstm_idx[:nstm_len.value], nstm_off[:n],
-                buckets[:n], scores[:n], wdls[:n])
+        arrays = (buf.stm_idx[:stm_len.value], buf.stm_off[:n], buf.nstm_idx[:nstm_len.value], buf.nstm_off[:n],
+                  buf.buckets[:n], buf.scores[:n], buf.wdls[:n])
+        return tuple(a.copy() for a in arrays) if copy else arrays
 
-    def batches(self, prefetch=4):
-        """別スレッドで先読みしながら現在の順序でバッチを返す。"""
-        pending, done, stop = queue.Queue(maxsize=prefetch), object(), threading.Event()
+    def next_batch(self):
+        """(stm_idx, stm_off, nstm_idx, nstm_off, buckets, scores_cp, wdls[, refs])、終わりなら None。"""
+        return self._fill_batch(self._scratch, copy=True)
+
+    def batches(self, prefetch=4, *, reuse_buffers=False):
+        """別スレッドで先読みしながら現在の順序でバッチを返す。
+
+        reuse_buffers=True は prefetch+2 個の事前確保リングバッファを再利用しコピーを省く
+        （呼び出し側が 1 バッチずつ消費する学習ループ向け）。既定 False は独立配列を返す。
+        """
+        pending, done, error_tag, stop = queue.Queue(maxsize=prefetch), object(), object(), threading.Event()
+        ring = ([_BatchBuffers(self.batch_size, self.max_indices, self.return_refs)
+                 for _ in range(prefetch + 2)]
+                if reuse_buffers and hasattr(self, 'max_indices') else None)
 
         def produce():
+            slot = 0
             try:
                 while not stop.is_set():
-                    batch = self.next_batch()
+                    if ring is not None:
+                        batch = self._fill_batch(ring[slot], copy=False)
+                        slot = (slot + 1) % len(ring)
+                    else:
+                        batch = self.next_batch()
                     if batch is None:
                         break
                     pending.put(batch)
+            except BaseException as exc:
+                pending.put((error_tag, exc))
             finally:
                 pending.put(done)
 
@@ -160,6 +220,8 @@ class SdataReader:
         thread.start()
         try:
             while (item := pending.get()) is not done:
+                if isinstance(item, tuple) and len(item) == 2 and item[0] is error_tag:
+                    raise item[1]
                 yield item
         finally:
             stop.set()

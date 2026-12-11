@@ -1,26 +1,24 @@
 #pragma once
 
-#include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
-#include "position.h"
-#include "parallel.h"
 #include "evaluation.h"
+#include "parallel.h"
+#include "position.h"
+#include "search_params.h"
 #include "time_manager.h"
 
 namespace shogi {
 
-class SharedTranspositionTable;
-class TsumeDfpnSearch;
+class TranspositionTable;
+class SearchWorker;
 
 struct SearchOptions {
     static constexpr int kMinStrength = -15;
@@ -45,18 +43,9 @@ struct SearchOptions {
     bool show_currline = false;
     bool show_refutations = false;
     int aspiration_min_depth = 3;
-    int aspiration_window_cp = 30;
-    bool use_move_hints = false;
-    bool use_endgame_mate_probe = false;
-    bool use_precision_correction = false;
+    // nullopt のときは評価関数別の既定幅（HCE=30, NNUE=45）を使う。明示指定 30 を上書きしない。
+    std::optional<int> aspiration_window_cp;
     bool use_state_space_time = true;
-    bool use_replica_tempering = false;
-    bool use_eligibility_history = false;
-    bool use_free_energy_root = false;
-    bool use_rg_pruning = false;
-    bool use_percolation_pruning = false;
-    bool use_tempo_pruning = false;
-    bool use_phase_gain_schedule = false;
     bool use_reverse_futility = true;
     bool use_null_move = true;
     bool use_qsearch_pruning = true;
@@ -64,6 +53,14 @@ struct SearchOptions {
     int strength = kDefaultStrength;
 
     void apply_strength_limit();
+
+    TimeBudget time_budget() const {
+        return TimeBudget{time_limit_ms, hard_time_limit_ms, adaptive_time, byoyomi_only,
+                          infinite, ponder, use_state_space_time, ponder_hit_time};
+    }
+
+    // TimeManager::start(options, t) との後方互換を維持しつつ循環依存を断つ暗黙変換。
+    operator TimeBudget() const { return time_budget(); }
 };
 
 enum class ScoreBound { Exact, Lower, Upper };
@@ -132,32 +129,27 @@ struct EvaluationSamples {
     std::uint64_t eligible_positions = 0;
 };
 
-class SearchWorker;
-
-// 通常探索の入口。設定（評価関数・置換表）と、探索をまたいで再利用するワーカー群を持つ。
-// 1 回の探索の段取りは search.cpp の Search::Run、ノード探索は search_worker.h の SearchWorker にある。
+// 通常探索の入口。評価関数・置換表・統一ワーカー群 workers_[0..N-1] を所有する。
 class Search {
 public:
-    Search();
-    explicit Search(Evaluator evaluator);
+    static constexpr std::size_t kDefaultHashMb = 16;
+
+    explicit Search(std::size_t hash_size_mb = kDefaultHashMb);
+    explicit Search(Evaluator evaluator, std::size_t hash_size_mb = kDefaultHashMb);
     ~Search();
     Search(const Search&) = delete;
     Search& operator=(const Search&) = delete;
 
-    // 次の探索から使う評価関数。探索中には呼ばない。
     void set_evaluator(Evaluator evaluator) { evaluator_ = std::move(evaluator); }
     const Evaluator& evaluator() const { return evaluator_; }
 
-    static std::size_t hash_size_mb();
-    static bool set_hash_size_mb(std::size_t hash_size_mb);
-    // 共有置換表を容量そのままで空にする。評価関数や探索設定の変更時に使う。
-    static bool clear_hash();
-    // この探索器だけが使う置換表（0 なら共有の置換表に戻す）。
-    bool set_private_hash_mb(std::size_t hash_size_mb);
-    // 詰みの評価値なら、詰みまでの手数（負なら詰まされる）。
-    static std::optional<int> mate_distance(int score);
-    // 詰み・宣言勝ちなど、局面の評価ではなく勝敗が決まったことを表す評価値か。
-    static bool is_decisive_score(int score);
+    std::size_t hash_size_mb() const;
+    bool set_hash_size_mb(std::size_t hash_size_mb);
+    bool clear_hash();
+
+    static std::optional<int> mate_distance(int score) { return shogi::mate_distance(score); }
+    static bool is_decisive_score(int score) { return shogi::is_decisive_score(score); }
+
     void clear_learning();
     QsearchResult qsearch_leaf(const Position& root, const SearchOptions& options,
                               std::atomic_bool& stop, int max_qply = 12);
@@ -171,21 +163,16 @@ public:
                                 const std::function<void(const SearchInfo&)>& on_info);
 
 private:
-    class Run;
+    class RootSearchController;
 
-    SharedTranspositionTable& active_tt() const;
-    // ワーカーを count 個以上用意する（ワーカー 0 は主ワーカーとは別）。
+    TranspositionTable& active_tt() const;
     void ensure_workers(std::size_t count);
 
     Evaluator evaluator_;
-    std::unique_ptr<SharedTranspositionTable> own_tt_;
-    // 単一スレッドの探索、Lazy SMP の主スレッド、診断を担う。履歴表は探索をまたいで引き継ぐ。
-    std::unique_ptr<SearchWorker> main_;
-    // 複数スレッド時のワーカー。根の手の分担（MultiPV など）では 0 番から、Lazy SMP では 1 番から使う。
+    std::unique_ptr<TranspositionTable> tt_;
+    // workers_[0] がメインスレッド、workers_[1..N-1] が補助ワーカー。
     std::vector<std::unique_ptr<SearchWorker>> workers_;
     std::unique_ptr<ParallelTeam> team_;
-    // 終盤の短予算詰み確認で再利用する小型 df-pn 探索器（必要時のみ遅延確保）。
-    std::unique_ptr<TsumeDfpnSearch> endgame_dfpn_;
 };
 
 }  // namespace shogi

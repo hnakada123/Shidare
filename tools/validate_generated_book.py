@@ -78,7 +78,9 @@ def run(args):
     if book.duplicates:
         raise ValueError('Duplicate position in book')
     actual = {k: [' '.join(fields) for fields in entries] for k, entries in book.entries.items()}
-    expected_max_ply = report['max_ply'] if source_type == 'self-search' else report['import_settings']['max_ply']
+    expected_max_ply = report.get('max_ply')
+    if expected_max_ply is None:
+        expected_max_ply = report['import_settings']['max_ply']
     if (actual != expected or len(records) != report['positions'] or
             book.max_ply_headers != [expected_max_ply]):
         raise ValueError('Book and provenance differ')

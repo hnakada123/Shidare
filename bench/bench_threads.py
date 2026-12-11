@@ -21,7 +21,8 @@ def ready(engine):
 
 
 def measure(engine, command, prefix):
-    engine.send('setoption name Hash value 16\nposition startpos')
+    engine.send('setoption name Hash value 16')
+    engine.send('position startpos')
     ready(engine)
     start = time.perf_counter()
     engine.send(command)
@@ -42,8 +43,8 @@ def main():
         old, new = LineProcess([str(args.baseline.resolve())]), LineProcess([str(args.engine.resolve())])
         try:
             for engine in (old, new):
-                engine.send(f'setoption name Threads value {threads}\n'
-                            'setoption name USI_OwnBook value false')
+                engine.send(f'setoption name Threads value {threads}')
+                engine.send('setoption name USI_OwnBook value false')
                 ready(engine)
             for command, prefix in [('bench current nodes 400000', 'info string bench total'),
                                     ('perft depth 5', 'info string perft depth')]:

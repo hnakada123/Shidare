@@ -4,14 +4,18 @@
 --games is the number of games PER SHARD. --output is a directory. Each shard
 has a distinct seed/source_game namespace and is frozen with its model hashes.
 """
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
+from shidare_tools.analysis import generate_teacher_data, teacher_argument_parser
+from shidare_tools.cli import parse_usi_options, positive
 from shidare_tools.files import (changed_sources, code_fingerprint, digest_file, digest_files, frozen_manifest,
                                  option_files, output_lock, write_json)
-from shidare_tools.cli import positive
-from generate_teacher import argument_parser, generate
+from shidare_tools.parallel import WorkerPool
+
+
+def argument_parser():
+    return teacher_argument_parser(__doc__)
 
 
 def run(args):
@@ -22,7 +26,7 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=True)
     # A second invocation must not race a producer writing the same shard.
     with output_lock(args.output / '.lock'):
-        options = dict(option.split('=', 1) for option in args.option)
+        options = parse_usi_options(args.option)
         files = option_files(options)
         sources = digest_files((args.engine, args.referee))
         sources.update(code_fingerprint(__file__))
@@ -44,10 +48,10 @@ def run(args):
                 return report
             # A shard file without its report is the data/report rename gap: regenerate only this shard.
             child['force'] = child['output'].exists()
-            return generate(**child)
+            return generate_teacher_data(entry_file=__file__, **child)
 
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            reports = list(pool.map(shard, range(args.shards)))
+        with WorkerPool(args.workers) as pool:
+            reports = pool.map(range(args.shards), shard)
         if changed_sources(sources):
             raise RuntimeError('Teacher binary/model or generator changed during generation')
         result = dict(shards=args.shards, positions=sum(r['positions'] for r in reports),
@@ -59,7 +63,6 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argument_parser()
-    parser.description = __doc__
     parser.add_argument('--shards', type=positive, default=8)
     parser.add_argument('--workers', type=positive, default=4)
     run(parser.parse_args())

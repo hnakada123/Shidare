@@ -7,8 +7,6 @@
 
 namespace shogi {
 
-struct SearchOptions;
-
 // go コマンドで渡された持ち時間（手番側の値）と局面の手数。
 struct ClockInput {
     int remaining_ms = 0;
@@ -34,6 +32,18 @@ struct TimeAllocation {
     bool byoyomi_only = false;  // 持ち時間を使い切り秒読みだけが残っているか
 };
 
+// TimeManager へ渡す探索予算（search.h への循環依存を断つための独立構造体）。
+struct TimeBudget {
+    int soft_ms = 0;
+    int hard_ms = 0;
+    bool adaptive = false;
+    bool byoyomi_only = false;
+    bool infinite = false;
+    bool ponder = false;
+    bool use_state_space_time = true;
+    std::shared_ptr<std::atomic<std::int64_t>> ponder_hit_time;
+};
+
 // 持ち時間から目標時間と上限時間を求める。USI 層から呼ぶ純粋関数。
 TimeAllocation allocate_time(const ClockInput& clock, const TimeSettings& settings);
 
@@ -50,10 +60,10 @@ struct IterationSummary {
     double best_move_node_fraction = -1.0;  // 最善手に使ったノードの割合（不明なら負）
 };
 
-// 1 回の探索の時間管理。開始時刻と配分を保持し、経過時間と打ち切りを判断する。
+// 1 回の探索の時間管理（協調器のみが所有する）。
 class TimeManager {
 public:
-    void start(const SearchOptions& options, std::chrono::steady_clock::time_point start_time);
+    void start(const TimeBudget& budget, std::chrono::steady_clock::time_point start_time);
 
     std::chrono::steady_clock::time_point start_time() const { return start_time_; }
     // 探索開始からの経過時間。
