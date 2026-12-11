@@ -10,8 +10,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace shogi;
@@ -95,6 +97,13 @@ std::vector<std::string> split(const std::string& text) {
     }
     if (!token.empty()) tokens.push_back(token);
     return tokens;
+}
+
+// TsumeParallelDfpnSearch は約 0.5MB あり、スタックに置くと Windows の既定スタック（1MB）を溢れることがある。
+// エンジン本体と同じくヒープに確保する。
+template <typename... Args>
+std::unique_ptr<TsumeParallelDfpnSearch> make_parallel(Args&&... args) {
+    return std::make_unique<TsumeParallelDfpnSearch>(std::forward<Args>(args)...);
 }
 
 Position load(const std::string& sfen, const std::string& moves = "") {
@@ -750,9 +759,11 @@ TEST_CASE(dfpn_main_line_seeding_and_conclusion_reuse) {
 
 // 優先度 3: 常駐並列 df-pn（空間ピグー混雑課金＋獲得免疫結論共有＋ポートフォリオ）の正確性
 TEST_CASE(dfpn_parallel_matches_single_thread) {
-    TsumeParallelDfpnSearch parallel(4);
+    const auto parallel_owner = make_parallel(4);
+    TsumeParallelDfpnSearch& parallel = *parallel_owner;
     CHECK_EQ(parallel.thread_count(), 4);
-    TsumeParallelDfpnSearch single_pool(1);
+    const auto single_pool_owner = make_parallel(1);
+    TsumeParallelDfpnSearch& single_pool = *single_pool_owner;
     CHECK_EQ(single_pool.thread_count(), 1);
     std::atomic_bool stop{false};
 
@@ -808,7 +819,8 @@ TEST_CASE(dfpn_parallel_matches_single_thread) {
 
 // 優先度 3: 並列 df-pn の即時キャンセル応答と、同時競合時の単スレッドフォールバック安全性
 TEST_CASE(dfpn_parallel_cancel_and_contention) {
-    TsumeParallelDfpnSearch parallel(4);
+    const auto parallel_owner = make_parallel(4);
+    TsumeParallelDfpnSearch& parallel = *parallel_owner;
     const Position hard = load(kMate31Hard);
 
     // 1) 難問実行中の stop へ即座に応答して Cancelled を返すこと
@@ -1256,7 +1268,8 @@ TEST_CASE(dfpn_ultra_deep_search_and_memory_scaling) {
         CHECK_EQ(res.plies, 31);
         CHECK(valid_mate_line(p31, Color::Black, res.line));
 
-        TsumeParallelDfpnSearch parallel(2, TsumeParallelDfpnSearch::ParallelOptions{}, lim256);
+        const auto parallel_owner = make_parallel(2, TsumeParallelDfpnSearch::ParallelOptions{}, lim256);
+        TsumeParallelDfpnSearch& parallel = *parallel_owner;
         CHECK_EQ(parallel.table_limits().max_estimate_buckets, lim256.max_estimate_buckets);
         const auto pres = parallel.solve_line(p31, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
         CHECK_EQ(pres.status, Status::Mate);

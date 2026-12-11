@@ -242,7 +242,9 @@ class BookChangeAnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             # '?', '#', '%' を含むパスでも read-only SQLite URI で開けること。
-            special = root / 'book?v=1#frag%20.sqlite'
+            # Windows はファイル名に '?' を使えないので、'#' と '%' だけで確かめる。
+            query = '' if sys.platform == 'win32' else '?v=1'
+            special = root / f'book{query}#frag%20.sqlite'
             BookStore.create_database(special, {'schema_version': 1}, 'start', ['b'])
             with BookStore(special, read_only=True) as store:
                 self.assertEqual(store.db.execute('SELECT COUNT(*) FROM nodes').fetchone()[0], 1)
