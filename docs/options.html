@@ -218,7 +218,7 @@
           <tr id="opt-Hash">
             <td><code class="opt-name">Hash</code></td>
             <td><div class="opt-meta"><span class="opt-type">spin</span><span>既定: <code>16</code></span><span class="opt-range">範囲: 1〜65536 (MB)</span></div></td>
-            <td>通常探索で共有する置換表（ハッシュテーブル）の容量を MB 単位で指定します。容量が大きいほど過去の探索結果を多く再利用でき、長考や検討に強くなります。<span class="opt-note">目安: 短時間対局なら <code>256</code>〜<code>1024</code> MB、長考や検討なら <code>1024</code>〜<code>4096</code> MB 程度。搭載メモリの半分以下かつ空きメモリに十分な余裕を残してください（空きメモリを超えるとスワップによるフリーズや SSD 消耗の原因になります。詳細は<a href="#safety">安全上の注意</a>）。<code>USI_Hash</code> とまったく同じ設定を操作します。</span></td>
+            <td>通常探索の置換表および <code>go mate</code> 証明数探索（df-pn）の表に割り当てるメモリ容量の上限を MB 単位で指定します。容量が大きいほど過去に調べた局面の再利用が増え、長考・検討や超長手数詰将棋（最大 4095 手詰・ミクロコスモス 1525 手詰クラス）の解答能力が向上します。<span class="opt-note">目安: 短時間対局なら <code>256</code>〜<code>1024</code> MB、長考や検討なら <code>1024</code>〜<code>4096</code> MB、超長手数の難解詰将棋では <code>2048</code>〜<code>16384</code> MB 程度。搭載メモリの半分以下かつ空きメモリに十分な余裕を残してください（空きメモリを超えるとスワップによるフリーズや SSD 消耗の原因になります。詳細は<a href="#safety">安全上の注意</a>）。<code>USI_Hash</code> とまったく同じ設定を操作します。</span></td>
           </tr>
           <tr id="opt-USI_Hash">
             <td><code class="opt-name">USI_Hash</code></td>
@@ -573,7 +573,7 @@
       <li><strong>配布 ZIP とソースビルドで <code>EvalFile</code> の既定値が違う</strong>：実行ファイル横の <code>eval/shidare.nnue</code> がある配布 ZIP では自動で NNUE が読み込まれます。リポジトリからビルドした直後は <code>eval/</code> がないため HCE（<code>&lt;empty&gt;</code>）が既定になります。</li>
       <li><strong>定跡・評価ファイルの反映タイミング</strong>：<code>BookDir</code> と <code>BookFile</code> は変更後の <code>isready</code>（新規対局開始時など）に読み込まれます。<code>EvalFile</code> や <code>EvalWeights</code>、および多くの <code>Use*</code> 探索フラグは変更直後に探索を止めて置換表と履歴をリセットします。</li>
       <li><strong><code>USI_AnalyseMode=true</code> が優先する設定</strong>：解析モード中は <code>USI_OwnBook</code>、<code>USI_LimitStrength</code>、<code>ResignValue</code> による自動投了、および <code>USI_Ponder</code> の予想手出力が自動的に停止します。</li>
-      <li><strong>詰み探索（<code>go mate</code>）のメモリ使用量</strong>：証明数探索（df-pn）の表は <code>Hash</code> / <code>USI_Hash</code> とは別にワーカーごとに確保され、1 スレッドあたり最大で約 110 MB を使用します。</li>
+      <li><strong>詰み探索（<code>go mate</code>）の最大手数とメモリ使用量</strong>：証明数探索（df-pn）の最大探索深さは 4096 手（最大 4095 手詰）です。<code>Hash</code> / <code>USI_Hash</code> が既定（<code>16</code> MB）のときは 1 ワーカーあたり最大約 150 MB（短手数では数 MB から遅延拡張）を使い、<code>Hash</code> / <code>USI_Hash</code> を <code>16</code> MB より大きく設定すると総メモリ上限がその値に連動して df-pn ワーカー間で自動按分されます（詰み探索中は通常探索用置換表を退避して二重確保を防ぎます）。</li>
       <li><strong>設定値が範囲外のとき</strong>：数値（<code>spin</code>）オプションに範囲外の値や読めない文字列が渡された場合は、範囲内に丸められるか既定値として扱われます。</li>
     </ul>
   </div>

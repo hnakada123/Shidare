@@ -31,13 +31,27 @@ int TsumeParallelDfpnSearch::default_thread_count() {
 }
 
 TsumeParallelDfpnSearch::TsumeParallelDfpnSearch(int threads)
-    : TsumeParallelDfpnSearch(threads, ParallelOptions{}) {}
+    : TsumeParallelDfpnSearch(threads, ParallelOptions{}, TsumeDfpnSearch::TableLimits{}) {}
 
-TsumeParallelDfpnSearch::TsumeParallelDfpnSearch(int threads, ParallelOptions options)
+TsumeParallelDfpnSearch::TsumeParallelDfpnSearch(int threads, ParallelOptions options,
+                                                 TsumeDfpnSearch::TableLimits table_limits)
     : thread_count_(std::clamp(threads, 1, kMaxThreads)),
       options_(options),
-      solvers_(static_cast<std::size_t>(thread_count_)),
+      table_limits_(table_limits),
       results_(static_cast<std::size_t>(thread_count_)) {
+    // 共有レマハブの上限も表規模に応じてスケールする（131K〜2M 件）
+    const std::size_t ref_cap = table_limits_.max_refutations > 0
+                                    ? table_limits_.max_refutations
+                                    : table_limits_.verdict_slots;
+    hub_.set_limits(
+        std::clamp<std::size_t>(table_limits_.max_proofs / 4, tsume_proof::SharedLemmaHub::kMaxSharedProofs,
+                                std::size_t{1} << 21),
+        std::clamp<std::size_t>(ref_cap / 4, tsume_proof::SharedLemmaHub::kMaxSharedRefs,
+                                std::size_t{1} << 21));
+    solvers_.reserve(static_cast<std::size_t>(thread_count_));
+    for (int t = 0; t < thread_count_; ++t) {
+        solvers_.emplace_back(table_limits_);
+    }
     if (thread_count_ <= 1) return;
     configure_workers();
     threads_.reserve(static_cast<std::size_t>(thread_count_));
@@ -151,7 +165,7 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_pooled_single(
             fallback_idle_.pop_back();
         }
     }
-    if (!solver) solver = std::make_unique<TsumeDfpnSearch>();
+    if (!solver) solver = std::make_unique<TsumeDfpnSearch>(table_limits_);
     solver->set_use_learned_order(run_options.use_learned_order);
     solver->set_node_limit(run_options.node_limit);
     TsumeDfpnSearch::SearchOptions opts;

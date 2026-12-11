@@ -39,6 +39,8 @@ private:
     Search search_;
     std::unique_ptr<ParallelTeam> perft_team_;
     std::unique_ptr<TsumeParallelDfpnSearch> mate_dfpn_pool_;
+    std::size_t hash_size_mb_ = 16;
+    std::size_t mate_dfpn_pool_hash_mb_ = 0;
     Book book_;
     mutable std::mutex mutex_;
     mutable std::mutex search_state_mutex_;

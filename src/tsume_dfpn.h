@@ -46,14 +46,29 @@ public:
         std::uint64_t discarded_verdicts = 0;
     };
 
-    // 表の大きさの上限。既定は実際の探索に使う大きさ。テストでは小さくして、一杯になったときの動きを確かめる
+    // 表の大きさの上限。既定は実際の探索に使う大きさ。テストや Hash 連動で任意に調整できる
     struct TableLimits {
-        // 局面ごとの結論（不詰）の表の番地の数（2 のべき乗に切り下げ、64 より小さければ 64。
+        // 局面ごとの結論（仮定詰み）の表の番地の数（2 のべき乗に切り下げ、64 より小さければ 64。
         // 7 割まで使い、一杯になったら半分ほど捨てる）
         std::size_t verdict_slots = std::size_t{1} << 20;
+        // 詰みの結論の盤鍵表・本体の上限
+        std::size_t max_proof_slots = tsume_proof::kMaxProofSlots;
+        std::size_t max_proofs = tsume_proof::kMaxProofs;
+        // 不詰の結論の盤鍵表・本体の上限（0 のときは後方互換で verdict_slots を使う）
+        std::size_t max_refutation_slots = 0;
+        std::size_t max_refutations = 0;
+        // 見積もり表のバケット上限（1 バケット = 4 件・80 バイト）
+        std::size_t max_estimate_buckets = tsume_proof::kMaxEstimateBuckets;
+        // 経路依存不詰の覚えの番地上限
+        std::size_t max_path_disproof_slots = tsume_proof::kMaxPathDisproofSlots;
         std::size_t initial_slots = tsume_proof::kInitialSlots;
         std::size_t initial_estimate_buckets = tsume_proof::kInitialEstimateBuckets;
         std::size_t initial_path_disproof_slots = tsume_proof::kInitialPathDisproofSlots;
+
+        // 1 ワーカーあたりのメモリ予算（MB、1〜65536）から各テーブルの上限を算出する
+        static TableLimits for_memory_mb(std::size_t memory_mb);
+        // すべての表が最大まで成長したときの理論メモリ量（バイト）
+        std::size_t max_memory_bytes() const;
     };
 
     // 探索動作の拡張設定（既定値で単スレッド最良設定: 無防備合駒ペナルティ＋Settle 前世代単調 pn プライア）
@@ -106,14 +121,31 @@ public:
         tsume_proof::Disproof disproof;
     };
 
+    // 反復スタック版 visit() 用の 1 フレーム（ヒープ確保により kMaxDepth=4096 でもスタック溢れしない）
+    struct VisitFrame {
+        tsume_proof::Numbers limit;
+        int depth = 0;
+        tsume_proof::Site site;
+        std::uint64_t key = 0;
+        std::uint64_t start_nodes = 0;
+        bool attack = false;
+        bool use_pigou = false;
+        std::size_t best_idx = 0;
+        Move active_move{};
+        MoveUndo active_undo{};
+        std::uint64_t active_child_key = 0;
+    };
+
     struct Workspace {
         std::vector<std::vector<Move>> moves;
         std::vector<std::vector<ChildSlot>> children;
+        std::vector<VisitFrame> frames;
         tsume_proof::WorkerSyncState sync_state;
     };
 
     TsumeDfpnSearch() = default;
     explicit TsumeDfpnSearch(TableLimits limits);
+    TableLimits table_limits() const;
     void set_search_options(const SearchOptions& options) { options_ = options; }
     const SearchOptions& search_options() const { return options_; }
     // 永続結論表（Proof / Refutation）を明示的に初期化する

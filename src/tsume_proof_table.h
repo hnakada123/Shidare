@@ -3,16 +3,19 @@
 // 証明数探索（df-pn。tsume_dfpn.h）が使う表: 詰みの結論（証明駒つき）、局面ごとの不詰の結論、
 // 見積もり（証明数・反証数）、今の手順の上の局面、手順に頼る不詰の覚え。
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <utility>
 #include <vector>
 
 namespace shogi::tsume_proof {
 
 inline constexpr std::uint32_t kInfinite = 1000000000U;  // 証明数・反証数の無限大
-inline constexpr int kMaxDepth = 320;
+// 1525 手詰（ミクロコスモス）級の超長編や Phase 1 の非最短迂回にも余裕を持たせた最大探索深さ
+inline constexpr int kMaxDepth = 4096;
 inline constexpr int kUnlimited = 1 << 20;  // 手数を限らないときの残りの手数
 inline constexpr int kNoDepth = 1 << 30;
 inline constexpr int kMaxDependencies = 4;
@@ -21,12 +24,13 @@ inline constexpr std::uint16_t kAssumedLength = 0xFFFE;  // 深さの上限で�
 inline constexpr std::uint16_t kRefutedAlways = 0xFFFF;  // 何手かけても詰まない
 inline constexpr std::size_t kInitialSlots = std::size_t{1} << 16;
 inline constexpr std::size_t kMinSlots = 64;
-inline constexpr std::size_t kMaxProofSlots = std::size_t{1} << 20;  // 詰みの結論の盤の鍵の表（16MB）
-inline constexpr std::size_t kMaxProofs = std::size_t{1} << 20;      // 詰みの結論の本体（16MB）
+inline constexpr std::size_t kMaxProofSlots = std::size_t{1} << 20;  // 既定の詰み結論の盤鍵表上限（約17MB）
+inline constexpr std::size_t kMaxProofs = std::size_t{1} << 20;      // 既定の詰み結論の本体上限（約24MB）
 inline constexpr std::size_t kInitialEstimateBuckets = std::size_t{1} << 14;
-inline constexpr std::size_t kMaxEstimateBuckets = std::size_t{1} << 18;  // 約105万件・20MB
+inline constexpr std::size_t kMaxEstimateBuckets = std::size_t{1} << 18;  // 既定の見積もり表上限（約105万件・20MB）
 inline constexpr std::size_t kInitialPathDisproofSlots = std::size_t{1} << 12;
 inline constexpr std::size_t kMaxPathDisproofSlots = std::size_t{1} << 19;
+inline constexpr std::size_t kMaxVerdictSlotsCap = std::size_t{1} << 20;  // 仮定詰み表の最大上限（約17MB）
 
 // 証明数・反証数の飽和演算（infinite 以上を infinite へ丸める）
 inline constexpr std::uint32_t saturated(std::uint64_t value,
@@ -174,15 +178,23 @@ public:
         }
     }
 
-    // 鍵の番地を返す（無ければ作る）。max_slots まで広げても空きが無ければ nullptr
+    // 鍵の番地を返す（無ければ作る）。max_slots まで広げても空きが無ければ（またはメモリ確保失敗時は）nullptr
     Value* obtain(std::uint64_t key, std::size_t max_slots) {
         if (slots_.empty()) return nullptr;
         if (const Value* found = find(key)) return const_cast<Value*>(found);
         if ((used_ + 1) * 10 > slots_.size() * 7) {
             if (slots_.size() >= max_slots) return nullptr;
+            std::vector<Slot> next_slots;
+            std::vector<std::uint64_t> next_marks;
+            try {
+                next_slots.assign(slots_.size() * 2, Slot{});
+                next_marks.assign(next_slots.size() * kMarkBitsPerSlot / 64, 0);
+            } catch (const std::bad_alloc&) {
+                return nullptr;
+            }
             std::vector<Slot> old = std::move(slots_);
-            slots_.assign(old.size() * 2, Slot{});
-            marks_.assign(slots_.size() * kMarkBitsPerSlot / 64, 0);
+            slots_ = std::move(next_slots);
+            marks_ = std::move(next_marks);
             used_ = 0;
             for (const Slot& slot : old) {
                 if (slot.key != 0) *place(slot.key) = slot.value;
@@ -221,55 +233,90 @@ private:
     std::size_t used_ = 0;
 };
 
-// 今の手順の上にある局面と、その深さ（固定長。深さの上限 kMaxDepth より十分大きい）
+// 今の手順の上にある局面と、その深さ（動的拡張。kMaxDepth 以上の深さでも衝突飽和せず、空時は O(1) クリア）
 class PathTable {
 public:
-    void clear() { slots_.fill(Slot{}); }
+    PathTable() : slots_(kInitialSlots) {}
+
+    void clear() {
+        if (used_ == 0) return;
+        std::fill(slots_.begin(), slots_.end(), Slot{});
+        used_ = 0;
+    }
     void push(std::uint64_t key, int depth) {
-        std::size_t i = static_cast<std::size_t>(key) & kMask;
-        while (slots_[i].key != 0) i = (i + 1) & kMask;
+        if ((used_ + 1) * 2 > slots_.size()) {
+            grow();
+        }
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t i = static_cast<std::size_t>(key) & mask;
+        while (slots_[i].key != 0) i = (i + 1) & mask;
         slots_[i] = {key, depth};
+        ++used_;
     }
     void pop(std::uint64_t key) {
-        std::size_t hole = static_cast<std::size_t>(key) & kMask;
+        if (used_ == 0) return;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t hole = static_cast<std::size_t>(key) & mask;
         while (slots_[hole].key != key) {
             if (slots_[hole].key == 0) return;
-            hole = (hole + 1) & kMask;
+            hole = (hole + 1) & mask;
         }
         // Backward-shift deletion: 後続プローブ連鎖の距離不変条件を保ち、ハッシュ衝突時の探索漏れを防ぐ
-        std::size_t cur = (hole + 1) & kMask;
+        std::size_t cur = (hole + 1) & mask;
         while (slots_[cur].key != 0) {
-            const std::size_t ideal = static_cast<std::size_t>(slots_[cur].key) & kMask;
-            const std::size_t dist_to_hole = (hole - ideal) & kMask;
-            const std::size_t dist_to_cur = (cur - ideal) & kMask;
+            const std::size_t ideal = static_cast<std::size_t>(slots_[cur].key) & mask;
+            const std::size_t dist_to_hole = (hole - ideal) & mask;
+            const std::size_t dist_to_cur = (cur - ideal) & mask;
             if (dist_to_hole < dist_to_cur) {
                 slots_[hole] = slots_[cur];
                 hole = cur;
             }
-            cur = (cur + 1) & kMask;
+            cur = (cur + 1) & mask;
         }
         slots_[hole] = Slot{};
+        --used_;
     }
     const int* find(std::uint64_t key) const {
-        for (std::size_t i = static_cast<std::size_t>(key) & kMask;; i = (i + 1) & kMask) {
+        if (used_ == 0) return nullptr;
+        const std::size_t mask = slots_.size() - 1;
+        for (std::size_t i = static_cast<std::size_t>(key) & mask;; i = (i + 1) & mask) {
             if (slots_[i].key == key) return &slots_[i].depth;
             if (slots_[i].key == 0) return nullptr;
         }
     }
+    std::size_t size() const { return used_; }
+    std::size_t capacity() const { return slots_.size(); }
 
 private:
     struct Slot {
         std::uint64_t key = 0;
         int depth = 0;
     };
-    static constexpr std::size_t kMask = 1023;
-    std::array<Slot, kMask + 1> slots_{};
+
+    void grow() {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(old.size() * 2, Slot{});
+        const std::size_t mask = slots_.size() - 1;
+        for (const Slot& slot : old) {
+            if (slot.key == 0) continue;
+            std::size_t i = static_cast<std::size_t>(slot.key) & mask;
+            while (slots_[i].key != 0) i = (i + 1) & mask;
+            slots_[i] = slot;
+        }
+    }
+
+    static constexpr std::size_t kInitialSlots = 512;
+    std::vector<Slot> slots_;
+    std::size_t used_ = 0;
 };
 
 // 見積もり（証明数・反証数）の表。1 つの番地に 4 件。世代を進めるだけで空にでき、
 // 番地が埋まったら、その番地の中でいちばん手間の小さい見積もりを置き換える。
 class EstimateTable {
 public:
+    static constexpr std::size_t kWays = 4;
+
+    void set_max_buckets(std::size_t max_buckets);
     void prepare(std::size_t initial_buckets = kInitialEstimateBuckets);
     void clear(bool keep_prev_valid = false);
     const Numbers* find(std::uint64_t key) const;
@@ -277,10 +324,10 @@ public:
     const Numbers* find_or_prev(std::uint64_t key, bool& is_prev) const;
     void store(std::uint64_t key, Numbers numbers);
     std::size_t used() const { return used_; }
-    static constexpr std::size_t max_capacity() { return kMaxEstimateBuckets * kWays; }
+    std::size_t max_buckets() const { return max_buckets_; }
+    std::size_t max_capacity() const { return max_buckets_ * kWays; }
 
 private:
-    static constexpr std::size_t kWays = 4;
     struct Bucket {
         std::array<std::uint64_t, kWays> keys{};
         std::array<Numbers, kWays> values{};
@@ -290,6 +337,7 @@ private:
     void grow();
 
     std::vector<Bucket> buckets_;
+    std::size_t max_buckets_ = kMaxEstimateBuckets;
     std::uint32_t generation_ = 1;
     std::uint32_t prev_gen_ = 0;
     std::size_t used_ = 0;
@@ -299,10 +347,12 @@ private:
 // 手順の途中の局面に頼る不詰の覚えの表（開番地法。世代を進めるだけで空にできる）
 class PathDisproofTable {
 public:
+    void set_max_slots(std::size_t max_slots);
     void prepare(std::size_t initial_slots = kInitialPathDisproofSlots);
     void clear();
     const PathDisproof* find(std::uint64_t key) const;
     void store(std::uint64_t key, const PathDisproof& entry);
+    std::size_t max_slots() const { return max_slots_; }
 
 private:
     struct Slot {
@@ -315,6 +365,7 @@ private:
     void insert_in_current(std::uint64_t key, const PathDisproof& entry);
 
     std::vector<Slot> slots_;
+    std::size_t max_slots_ = kMaxPathDisproofSlots;
     std::uint32_t generation_ = 1;
     std::size_t used_ = 0;
 };
@@ -328,6 +379,10 @@ public:
                         std::size_t initial_path_disproof_slots = kInitialPathDisproofSlots);
 
     void set_verdict_slots(std::size_t verdict_slots);
+    void set_proof_limits(std::size_t max_proof_slots, std::size_t max_proofs);
+    void set_refutation_limits(std::size_t max_refutation_slots, std::size_t max_refutations);
+    void set_estimate_max_buckets(std::size_t max_buckets);
+    void set_path_disproof_max_slots(std::size_t max_slots);
     void set_initial_sizes(std::size_t initial_slots, std::size_t initial_estimate_buckets,
                            std::size_t initial_path_disproof_slots);
     // 1 回の solve() の初めに、結論の表と作業用の表を空にする（確保した見積もり・覚えの表は使い回す）。
@@ -365,6 +420,14 @@ public:
     int hashfull_permille() const;
     bool is_initialized() const { return initialized_; }
 
+    std::size_t verdict_slots() const { return verdict_slots_; }
+    std::size_t max_proof_slots() const { return max_proof_slots_; }
+    std::size_t max_proofs() const { return max_proofs_; }
+    std::size_t max_refutation_slots() const { return max_refutation_slots_; }
+    std::size_t max_refutations() const { return max_refutations_; }
+    std::size_t max_estimate_buckets() const { return estimates_.max_buckets(); }
+    std::size_t max_path_disproof_slots() const { return path_disproofs_.max_slots(); }
+
 private:
     static std::uint64_t estimate_key(std::uint64_t key, int depth);
     void prune_proofs();
@@ -381,6 +444,11 @@ private:
     PathTable on_path_;
     PathDisproofTable path_disproofs_;
     std::size_t verdict_slots_ = std::size_t{1} << 20;
+    std::size_t max_proof_slots_ = kMaxProofSlots;
+    std::size_t max_proofs_ = kMaxProofs;
+    std::size_t max_refutation_slots_ = std::size_t{1} << 20;
+    std::size_t max_refutations_ = std::size_t{1} << 20;
+    bool refutation_limits_explicit_ = false;
     std::size_t initial_slots_ = kInitialSlots;
     std::size_t initial_estimate_buckets_ = kInitialEstimateBuckets;
     std::size_t initial_path_disproof_slots_ = kInitialPathDisproofSlots;

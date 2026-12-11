@@ -39,7 +39,7 @@ std::string extract_ponder_move(const std::string& pv) {
 
 }  // namespace
 
-UsiEngine::UsiEngine() = default;
+UsiEngine::UsiEngine() : hash_size_mb_(Search::hash_size_mb()) {}
 
 UsiEngine::~UsiEngine() {
     stop_search();
@@ -315,14 +315,19 @@ std::vector<Option> UsiEngine::options() {
     table.push_back(spin_option("Threads", kDefaultThreads, 1, kMaxThreads,
                                 [this](int value) { threads_.store(value); }));
     // 既定値として現在の容量を示す。巨大な値も 64 ビットで読んでから範囲に収める。
-    Option hash = spin_option("Hash", static_cast<int>(Search::hash_size_mb()), static_cast<int>(kMinHashSizeMb),
+    Option hash = spin_option("Hash", static_cast<int>(hash_size_mb_), static_cast<int>(kMinHashSizeMb),
                               static_cast<int>(kMaxHashSizeMb), nullptr);
     hash.apply = [this](const std::string& value) {
-        const std::size_t hash_size_mb = std::clamp<std::size_t>(
-            parse_uint64(value, Search::hash_size_mb()), kMinHashSizeMb, kMaxHashSizeMb);
+        const std::size_t requested_mb = std::clamp<std::size_t>(
+            parse_uint64(value, hash_size_mb_), kMinHashSizeMb, kMaxHashSizeMb);
         stop_search();
-        if (!Search::set_hash_size_mb(hash_size_mb)) {
-            ProtocolOutput{} << "info string hash resize_failed " << hash_size_mb << std::endl;
+        // 先に詰み探索プールを解放してピークメモリ倍増を防いでから通常置換表を再確保する
+        mate_dfpn_pool_.reset();
+        mate_dfpn_pool_hash_mb_ = 0;
+        if (!Search::set_hash_size_mb(requested_mb)) {
+            ProtocolOutput{} << "info string hash resize_failed " << requested_mb << std::endl;
+        } else {
+            hash_size_mb_ = requested_mb;
         }
     };
     table.push_back(hash);
@@ -432,6 +437,16 @@ void UsiEngine::stop_search(bool report_bestmove) {
 
 void UsiEngine::start_search(const std::string& line) {
     stop_search();
+    // 詰み探索向けに大容量プールを保持していた場合は解放し、通常探索の置換表を設定容量へ戻す
+    if (mate_dfpn_pool_hash_mb_ > 0) {
+        mate_dfpn_pool_.reset();
+        mate_dfpn_pool_hash_mb_ = 0;
+    }
+    if (Search::hash_size_mb() != hash_size_mb_) {
+        if (!Search::set_hash_size_mb(hash_size_mb_)) {
+            ProtocolOutput{} << "info string hash resize_failed " << hash_size_mb_ << std::endl;
+        }
+    }
     stop_requested_.store(false);
 
     Position snapshot;
@@ -532,8 +547,24 @@ void UsiEngine::start_mate(const std::string& line) {
     const Position snapshot = position_;
     const int threads = std::clamp(threads_.load(), 1, kMaxThreads);
     const int dfpn_threads = tsume_dfpn_thread_count(threads);
-    if (!mate_dfpn_pool_ || mate_dfpn_pool_->thread_count() != dfpn_threads) {
-        mate_dfpn_pool_ = std::make_unique<TsumeParallelDfpnSearch>(dfpn_threads);
+    // Hash / USI_Hash が既定（16MB）より大きく設定されている場合は総容量を df-pn ワーカー間で按分する。
+    // 通常探索 TT と二重確保しないよう、詰み探索中は通常 TT を既定最小サイズ（16MB）へ退避する。
+    constexpr std::size_t kNormalTtParkMb = 16;
+    const std::size_t mate_hash_mb = hash_size_mb_ > kNormalTtParkMb ? hash_size_mb_ : 0;
+    if (mate_hash_mb > 0 && Search::hash_size_mb() > kNormalTtParkMb) {
+        Search::set_hash_size_mb(kNormalTtParkMb);
+    }
+    if (!mate_dfpn_pool_ || mate_dfpn_pool_->thread_count() != dfpn_threads ||
+        mate_dfpn_pool_hash_mb_ != mate_hash_mb) {
+        mate_dfpn_pool_.reset();
+        const TsumeDfpnSearch::TableLimits limits =
+            mate_hash_mb == 0
+                ? TsumeDfpnSearch::TableLimits{}
+                : TsumeDfpnSearch::TableLimits::for_memory_mb(
+                      std::max<std::size_t>(16, mate_hash_mb / static_cast<std::size_t>(dfpn_threads)));
+        mate_dfpn_pool_ = std::make_unique<TsumeParallelDfpnSearch>(
+            dfpn_threads, TsumeParallelDfpnSearch::ParallelOptions{}, limits);
+        mate_dfpn_pool_hash_mb_ = mate_hash_mb;
     }
     TsumeParallelDfpnSearch* dfpn_pool = mate_dfpn_pool_.get();
     const TsumePostSearchLevel post_level = post_search_level_;
@@ -578,7 +609,8 @@ void UsiEngine::start_mate(const std::string& line) {
             for (const Move& move : solution.line) {
                 if (!pv.empty()) pv += ' ';
                 pv += work.move_to_usi(move);
-                work.do_move(move);
+                MoveUndo step_undo;
+                work.make_move(move, step_undo);
             }
             response = pv;
         }
@@ -853,7 +885,8 @@ void UsiEngine::print_mate_info(const TsumeProgressInfo& info, const Position& s
         out << " pv";
         for (const Move& move : info.pv) {
             out << ' ' << work.move_to_usi(move);
-            work.do_move(move);
+            MoveUndo step_undo;
+            work.make_move(move, step_undo);
         }
     }
     out << std::endl;

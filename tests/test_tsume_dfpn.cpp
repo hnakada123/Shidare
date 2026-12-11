@@ -855,17 +855,18 @@ TEST_CASE(dfpn_parallel_cancel_and_contention) {
     CHECK(res_b.status == Status::Mate && res_b.exact && res_b.plies == 33);
 }
 
-// 最大手数 320・PathTable の backward-shift 削除・ProofTable の満杯退避（prune_proofs）
+// 最大手数 4096・PathTable の動的拡張と backward-shift 削除・ProofTable の満杯退避
 TEST_CASE(dfpn_max_plies_path_table_and_proof_pruning) {
-    CHECK_EQ(TsumeDfpnSearch::kMaxPlies, 320);
+    CHECK_EQ(TsumeDfpnSearch::kMaxPlies, 4096);
 
     // 1) PathTable: 衝突チェイン先頭とラップアラウンド位置からの削除で後続キーが失われない
     tsume_proof::PathTable path;
     path.clear();
-    const std::uint64_t k1 = 1023ULL;          // slot 1023
-    const std::uint64_t k2 = 1023ULL + 1024;   // slot 1023 -> 0
-    const std::uint64_t k3 = 1023ULL + 2048;   // slot 1023 -> 1
-    const std::uint64_t k4 = 1024ULL;          // slot 0 -> 2
+    const std::size_t cap0 = path.capacity();
+    const std::uint64_t k1 = cap0 - 1;          // slot cap0 - 1
+    const std::uint64_t k2 = cap0 - 1 + cap0;   // slot cap0 - 1 -> 0
+    const std::uint64_t k3 = cap0 - 1 + cap0 * 2;  // slot cap0 - 1 -> 1
+    const std::uint64_t k4 = cap0;              // slot 0 -> 2
     path.push(k1, 1);
     path.push(k2, 2);
     path.push(k3, 3);
@@ -879,6 +880,27 @@ TEST_CASE(dfpn_max_plies_path_table_and_proof_pruning) {
     CHECK(path.find(k2) == nullptr);
     CHECK(path.find(k3) != nullptr && *path.find(k3) == 3);
     CHECK(path.find(k4) != nullptr && *path.find(k4) == 4);
+
+    // 1b) PathTable: ミクロコスモス（1525手）や kMaxDepth=4096 を超える経路長でも動的拡張して全件検索・削除できる
+    path.clear();
+    CHECK_EQ(path.size(), std::size_t{0});
+    for (int d = 0; d <= tsume_proof::kMaxDepth; ++d) {
+        const std::uint64_t key = static_cast<std::uint64_t>(d + 1) * 0x9E3779B97F4A7C15ULL;
+        path.push(key, d);
+    }
+    CHECK_EQ(path.size(), static_cast<std::size_t>(tsume_proof::kMaxDepth + 1));
+    CHECK(path.capacity() >= static_cast<std::size_t>(tsume_proof::kMaxDepth * 2));
+    for (int d = 0; d <= tsume_proof::kMaxDepth; ++d) {
+        const std::uint64_t key = static_cast<std::uint64_t>(d + 1) * 0x9E3779B97F4A7C15ULL;
+        const int* found_depth = path.find(key);
+        CHECK(found_depth != nullptr && *found_depth == d);
+    }
+    for (int d = tsume_proof::kMaxDepth; d >= 0; --d) {
+        const std::uint64_t key = static_cast<std::uint64_t>(d + 1) * 0x9E3779B97F4A7C15ULL;
+        path.pop(key);
+    }
+    CHECK_EQ(path.size(), std::size_t{0});
+    path.clear();
 
     // 2) ProofTable: verdict_slots を小さくしても不詰優越表の満杯退避（prune_refutations）で破損しない
     tsume_proof::ProofTable table(64);
@@ -1168,6 +1190,109 @@ TEST_CASE(tsume_solver_komoring_options_multipv_and_progress) {
         CHECK(std::any_of(updates.begin(), updates.end(), [](const TsumeProgressInfo& info) {
             return info.nodes > 0 && info.depth >= 0;
         }));
+    }
+}
+
+// 1525 手詰（ミクロコスモス）級の深さ上限・Hash 連動テーブル拡張・反復スタック探索の検証
+TEST_CASE(dfpn_ultra_deep_search_and_memory_scaling) {
+    // 1) TableLimits::for_memory_mb: 1MB〜64GB の全スケールで予算内・単調増加・オーバーフローなし
+    std::size_t prev_est = 0;
+    std::size_t prev_proof = 0;
+    std::size_t prev_ref = 0;
+    for (std::size_t mb : {std::size_t{1}, std::size_t{16}, std::size_t{128}, std::size_t{256},
+                           std::size_t{1024}, std::size_t{4096}, std::size_t{16384}, std::size_t{65536}}) {
+        const Dfpn::TableLimits limits = Dfpn::TableLimits::for_memory_mb(mb);
+        CHECK(limits.max_memory_bytes() <= mb * 1024ULL * 1024ULL);
+        CHECK(limits.max_estimate_buckets >= prev_est);
+        CHECK(limits.max_proofs >= prev_proof);
+        CHECK(limits.max_refutations >= prev_ref);
+        CHECK(limits.initial_slots <= limits.max_proof_slots);
+        CHECK(limits.initial_slots <= limits.max_refutation_slots);
+        CHECK(limits.initial_estimate_buckets <= limits.max_estimate_buckets);
+        CHECK(limits.initial_path_disproof_slots <= limits.max_path_disproof_slots);
+        prev_est = limits.max_estimate_buckets;
+        prev_proof = limits.max_proofs;
+        prev_ref = limits.max_refutations;
+    }
+    // 4GB 指定時は見積もり 67M 件超・証明/不詰各 16M 件超を確保できる設計であること
+    const Dfpn::TableLimits lim4g = Dfpn::TableLimits::for_memory_mb(4096);
+    CHECK(lim4g.max_estimate_buckets * tsume_proof::EstimateTable::kWays >= 60000000ULL);
+    CHECK(lim4g.max_proofs >= 16000000ULL);
+    CHECK(lim4g.max_refutations >= 16000000ULL);
+
+    // 2) ProofTable: 1525 手・4095 手の証明と不詰を正常に格納・照合できる
+    {
+        tsume_proof::ProofTable table;
+        table.begin_search(false);
+        tsume_proof::Hand h;
+        h.set(0, 1);
+        const tsume_proof::Site s1525{0x1525152515251525ULL, h};
+        const tsume_proof::Site s4095{0x4095409540954095ULL, h};
+        CHECK(table.store_proof(s1525, h, 1525));
+        CHECK(table.store_proof(s4095, h, 4095));
+        const tsume_proof::Proof* p1525 = table.find_proof(s1525, 1525);
+        CHECK(p1525 != nullptr && p1525->length == 1525);
+        CHECK(table.find_proof(s1525, 1523) == nullptr);
+        const tsume_proof::Proof* p4095 = table.find_proof(s4095, 4095);
+        CHECK(p4095 != nullptr && p4095->length == 4095);
+        CHECK(table.store_refutation(s1525, h, true, 1523, 100));
+        const tsume_proof::Refutation* r1523 = table.find_refutation(s1525, 1523);
+        CHECK(r1523 != nullptr && r1523->valid_up_to == 1523);
+    }
+
+    // 3) 拡張 TableLimits 付き単体・並列 df-pn および solve_tsume_ex(hash_mb) で既存問題が正確に解ける
+    {
+        std::atomic_bool stop{false};
+        const Dfpn::TableLimits lim256 = Dfpn::TableLimits::for_memory_mb(256);
+        Dfpn solver(lim256);
+        CHECK_EQ(solver.table_limits().max_estimate_buckets, lim256.max_estimate_buckets);
+        CHECK_EQ(solver.table_limits().max_proofs, lim256.max_proofs);
+        CHECK_EQ(solver.table_limits().max_refutations, lim256.max_refutations);
+
+        const Position p31 = load(kMate31.sfen);
+        const auto res = solver.solve_line(p31, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(res.status, Status::Mate);
+        CHECK(res.exact);
+        CHECK_EQ(res.plies, 31);
+        CHECK(valid_mate_line(p31, Color::Black, res.line));
+
+        TsumeParallelDfpnSearch parallel(2, TsumeParallelDfpnSearch::ParallelOptions{}, lim256);
+        CHECK_EQ(parallel.table_limits().max_estimate_buckets, lim256.max_estimate_buckets);
+        const auto pres = parallel.solve_line(p31, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(pres.status, Status::Mate);
+        CHECK(pres.exact);
+        CHECK_EQ(pres.plies, 31);
+
+        TsumeSolveOptions solve_opts;
+        solve_opts.hash_mb = 256;
+        const Position p5 = load(kShortProblems[0].sfen);
+        const TsumeSolution sol = solve_tsume_ex(p5, kAmpleMs, stop, 2, solve_opts, nullptr);
+        CHECK_EQ(sol.status, TsumeSolution::Status::Mate);
+        CHECK_EQ(sol.plies, 5);
+    }
+
+    // 4) 反復スタック版 visit_root(): 旧上限（320手）を超える深さまでスタック溢れなく探索・中断復帰できる
+    {
+        std::atomic_bool stop{false};
+        const Position deep_pos = load("9/9/9/9/4k4/9/9/9/4R4 b r2b4g4s4n4l18p 1");
+        Dfpn solver(Dfpn::TableLimits::for_memory_mb(64));
+        solver.set_node_limit(20000);
+        std::atomic<int> max_depth{0};
+        Dfpn::SearchOptions opts;
+        opts.progress_depth = &max_depth;
+        solver.set_search_options(opts);
+        const auto res = solver.solve(deep_pos, Color::Black, 2000, kAmpleMs, stop);
+        CHECK(res.status == Status::Unknown || res.status == Status::NoMate ||
+              res.status == Status::TooLong || res.status == Status::Mate);
+        CHECK(res.nodes > 0);
+        // 探索後に on_path 等が汚染されておらず、続けて通常問題が解けること
+        solver.set_node_limit(0);
+        solver.set_search_options(Dfpn::SearchOptions{});
+        const Position p5 = load(kShortProblems[0].sfen);
+        const auto follow = solver.solve_line(p5, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(follow.status, Status::Mate);
+        CHECK(follow.exact);
+        CHECK_EQ(follow.plies, 5);
     }
 }
 

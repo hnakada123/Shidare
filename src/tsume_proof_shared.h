@@ -50,6 +50,12 @@ public:
     static constexpr std::size_t kMaxSharedProofs = 131072;
     static constexpr std::size_t kMaxSharedRefs = 131072;
 
+    void set_limits(std::size_t max_proofs, std::size_t max_refs) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        max_proofs_ = std::max<std::size_t>(1024, max_proofs);
+        max_refs_ = std::max<std::size_t>(1024, max_refs);
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         proofs_.clear();
@@ -83,8 +89,8 @@ public:
         if (!has_out && !has_in) return;
 
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!out_proofs.empty() && proofs_.size() < kMaxSharedProofs) {
-            const std::size_t room = kMaxSharedProofs - proofs_.size();
+        if (!out_proofs.empty() && proofs_.size() < max_proofs_) {
+            const std::size_t room = max_proofs_ - proofs_.size();
             const std::size_t count = std::min(room, out_proofs.size());
             proofs_.insert(proofs_.end(), out_proofs.begin(),
                            out_proofs.begin() + static_cast<std::ptrdiff_t>(count));
@@ -92,8 +98,8 @@ public:
         }
         out_proofs.clear();
 
-        if (!out_refs.empty() && refs_.size() < kMaxSharedRefs) {
-            const std::size_t room = kMaxSharedRefs - refs_.size();
+        if (!out_refs.empty() && refs_.size() < max_refs_) {
+            const std::size_t room = max_refs_ - refs_.size();
             const std::size_t count = std::min(room, out_refs.size());
             refs_.insert(refs_.end(), out_refs.begin(),
                          out_refs.begin() + static_cast<std::ptrdiff_t>(count));
@@ -113,6 +119,8 @@ public:
 
 private:
     std::mutex mutex_;
+    std::size_t max_proofs_ = kMaxSharedProofs;
+    std::size_t max_refs_ = kMaxSharedRefs;
     std::vector<SharedProof> proofs_;
     std::vector<SharedRefutation> refs_;
     std::atomic<std::size_t> proof_count_{0};

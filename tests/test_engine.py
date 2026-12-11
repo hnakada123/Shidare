@@ -511,6 +511,21 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(any(line.startswith('info depth ') and ' nodes ' in line and ' nps ' in line
                             and ' hashfull ' in line for line in lines), lines)
 
+        # USI_Hash 変更が go mate に反映され、usi の設定値表示や後続の通常探索も壊れないこと
+        self.engine.send('setoption name USI_Hash value 256\nisready')
+        self.assertEqual(self.engine.until('readyok')[-1], 'readyok')
+        self.engine.send('position sfen ' + LONG_PROBLEM + '\ngo mate 30000')
+        lines = self.engine.until('checkmate ', timeout=30)
+        self.assertEqual(len(lines[-1].split()) - 1, 59, lines)
+        self.engine.send('usi')
+        usi_after = self.engine.until('usiok')
+        self.assertIn('option name Hash type spin default 256 min 1 max 65536', usi_after)
+        self.assertIn('option name USI_Hash type spin default 256 min 1 max 65536', usi_after)
+        self.engine.send('position startpos\ngo depth 4')
+        self.assertTrue(self.engine.until('bestmove ', timeout=10)[-1].startswith('bestmove '))
+        self.engine.send('setoption name USI_Hash value 16\nisready')
+        self.assertEqual(self.engine.until('readyok')[-1], 'readyok')
+
     def test_signed_mate_scores_and_search_information(self):
         position = 'position sfen 9/9/6R1+R/5k3/9/7+S1/9/9/4K4 b 2b4g3s4n4l18p 1'
         for threads in (1, 4):

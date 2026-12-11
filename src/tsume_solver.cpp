@@ -157,7 +157,7 @@ TsumeDfpnSearch::Result run_dfpn(const Position& position, Color attacker, int m
                                  const std::atomic_bool& stop, const std::atomic_bool& also_stop,
                                  int dfpn_threads, bool auto_budget, bool want_line,
                                  const TsumeParallelDfpnSearch::RunOptions& run_options,
-                                 TsumeParallelDfpnSearch* dfpn_pool) {
+                                 TsumeParallelDfpnSearch* dfpn_pool, std::size_t hash_mb = 0) {
     TsumeThreadBudget::Grant budget_grant;
     if (auto_budget) {
         budget_grant = TsumeThreadBudget::acquire(dfpn_threads);
@@ -166,12 +166,16 @@ TsumeDfpnSearch::Result run_dfpn(const Position& position, Color attacker, int m
         return dfpn_pool->solve_ex(position, attacker, max_plies, time_limit_ms, stop, &also_stop,
                                    want_line, run_options);
     }
+    const TsumeDfpnSearch::TableLimits limits =
+        hash_mb > 0 ? TsumeDfpnSearch::TableLimits::for_memory_mb(
+                          std::max<std::size_t>(16, hash_mb / static_cast<std::size_t>(std::max(1, dfpn_threads))))
+                    : TsumeDfpnSearch::TableLimits{};
     if (dfpn_threads > 1) {
-        TsumeParallelDfpnSearch parallel(dfpn_threads);
+        TsumeParallelDfpnSearch parallel(dfpn_threads, TsumeParallelDfpnSearch::ParallelOptions{}, limits);
         return parallel.solve_ex(position, attacker, max_plies, time_limit_ms, stop, &also_stop,
                                  want_line, run_options);
     }
-    TsumeDfpnSearch solver;
+    TsumeDfpnSearch solver(limits);
     solver.set_use_learned_order(run_options.use_learned_order);
     solver.set_node_limit(run_options.node_limit);
     TsumeDfpnSearch::SearchOptions opts;
@@ -192,12 +196,13 @@ Outcome solve_by_proof_numbers(const Position& position, Color attacker, int tim
                                const std::atomic_bool& stop, const std::atomic_bool& also_stop,
                                int dfpn_threads, bool auto_budget,
                                const TsumeParallelDfpnSearch::RunOptions& run_options,
-                               TsumeParallelDfpnSearch* dfpn_pool, TsumeDetailLevel detail_level) {
+                               TsumeParallelDfpnSearch* dfpn_pool, TsumeDetailLevel detail_level,
+                               std::size_t hash_mb) {
     Outcome outcome;
     const bool want_line = (detail_level == TsumeDetailLevel::FullLine);
     TsumeDfpnSearch::Result result =
         run_dfpn(position, attacker, TsumeDfpnSearch::kNoPlyLimit, time_limit_ms, stop, also_stop,
-                 dfpn_threads, auto_budget, want_line, run_options, dfpn_pool);
+                 dfpn_threads, auto_budget, want_line, run_options, dfpn_pool, hash_mb);
     outcome.nodes = result.nodes;
     if (result.status == TsumeDfpnSearch::Status::NoMate) {
         outcome.concluded = true;
@@ -356,7 +361,8 @@ SingleRunResult solve_single_dual(const Position& position, Color attacker, bool
     std::thread proof_thread([&]() {
         try {
             proof = solve_by_proof_numbers(position, attacker, rem_ms, stop, stop_proof, dfpn_threads,
-                                           auto_budget, dfpn_opts, dfpn_pool, options.detail_level);
+                                           auto_budget, dfpn_opts, dfpn_pool, options.detail_level,
+                                           options.hash_mb);
         } catch (...) {
             proof = Outcome{};
         }

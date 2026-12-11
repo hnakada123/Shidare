@@ -100,10 +100,16 @@ void Dependencies::merge(const Dependencies& other) {
 
 // ---- EstimateTable ----
 
+void EstimateTable::set_max_buckets(std::size_t max_buckets) {
+    max_buckets_ = floor_power_of_two(max_buckets, kMinSlots);
+}
+
 void EstimateTable::prepare(std::size_t initial_buckets) {
-    if (buckets_.empty()) {
-        const std::size_t size = floor_power_of_two(initial_buckets, kMinSlots);
-        buckets_.assign(size, Bucket{});
+    const std::size_t init_size =
+        std::min(floor_power_of_two(initial_buckets, kMinSlots), max_buckets_);
+    if (buckets_.empty() || buckets_.size() > max_buckets_) {
+        std::vector<Bucket>().swap(buckets_);
+        buckets_.assign(init_size, Bucket{});
         generation_ = 1;
         prev_gen_ = 0;
         used_ = 0;
@@ -155,8 +161,15 @@ const Numbers* EstimateTable::find_or_prev(std::uint64_t key, bool& is_prev) con
 }
 
 void EstimateTable::grow() {
+    std::vector<Bucket> next;
+    try {
+        next.assign(buckets_.size() * 2, Bucket{});
+    } catch (const std::bad_alloc&) {
+        max_buckets_ = buckets_.size();
+        return;
+    }
     std::vector<Bucket> old = std::move(buckets_);
-    buckets_.assign(old.size() * 2, Bucket{});
+    buckets_ = std::move(next);
     const std::size_t mask = buckets_.size() - 1;
     const std::uint32_t gen = generation_;
     used_ = 0;
@@ -181,7 +194,7 @@ void EstimateTable::grow() {
 void EstimateTable::store(std::uint64_t key, Numbers numbers) {
     if (buckets_.empty()) prepare();
     const std::size_t capacity = buckets_.size() * kWays;
-    if (buckets_.size() < kMaxEstimateBuckets && (used_ + 1) * 10 > capacity * 7) {
+    if (buckets_.size() < max_buckets_ && (used_ + 1) * 10 > capacity * 7) {
         grow();
     }
     Bucket& bucket = buckets_[static_cast<std::size_t>(key) & (buckets_.size() - 1)];
@@ -223,10 +236,16 @@ void EstimateTable::store(std::uint64_t key, Numbers numbers) {
 
 // ---- PathDisproofTable ----
 
+void PathDisproofTable::set_max_slots(std::size_t max_slots) {
+    max_slots_ = floor_power_of_two(max_slots, kMinSlots);
+}
+
 void PathDisproofTable::prepare(std::size_t initial_slots) {
-    if (slots_.empty()) {
-        const std::size_t size = floor_power_of_two(initial_slots, kMinSlots);
-        slots_.assign(size, Slot{});
+    const std::size_t init_size =
+        std::min(floor_power_of_two(initial_slots, kMinSlots), max_slots_);
+    if (slots_.empty() || slots_.size() > max_slots_) {
+        std::vector<Slot>().swap(slots_);
+        slots_.assign(init_size, Slot{});
         generation_ = 1;
         used_ = 0;
         return;
@@ -260,8 +279,16 @@ const PathDisproof* PathDisproofTable::find(std::uint64_t key) const {
 }
 
 void PathDisproofTable::grow() {
+    std::vector<Slot> next;
+    try {
+        next.assign(slots_.size() * 2, Slot{});
+    } catch (const std::bad_alloc&) {
+        max_slots_ = slots_.size();
+        clear();
+        return;
+    }
     std::vector<Slot> old = std::move(slots_);
-    slots_.assign(old.size() * 2, Slot{});
+    slots_ = std::move(next);
     const std::uint32_t gen = generation_;
     used_ = 0;
     for (const Slot& slot : old) {
@@ -290,7 +317,7 @@ void PathDisproofTable::insert_in_current(std::uint64_t key, const PathDisproof&
 void PathDisproofTable::store(std::uint64_t key, const PathDisproof& entry) {
     if (slots_.empty()) prepare();
     if ((used_ + 1) * 10 > slots_.size() * 7) {
-        if (slots_.size() < kMaxPathDisproofSlots) {
+        if (slots_.size() < max_slots_) {
             grow();
         } else {
             // 覚えは探索を速くするだけなので、上限に達したら世代を進めて空にする
@@ -311,6 +338,33 @@ ProofTable::ProofTable(std::size_t verdict_slots, std::size_t initial_slots,
 
 void ProofTable::set_verdict_slots(std::size_t verdict_slots) {
     verdict_slots_ = floor_power_of_two(verdict_slots, kMinSlots);
+    if (!refutation_limits_explicit_) {
+        max_refutation_slots_ = verdict_slots_;
+        max_refutations_ = verdict_slots_;
+    }
+    initialized_ = false;
+}
+
+void ProofTable::set_proof_limits(std::size_t max_proof_slots, std::size_t max_proofs) {
+    max_proof_slots_ = floor_power_of_two(max_proof_slots, kMinSlots);
+    max_proofs_ = std::max<std::size_t>(kMinSlots, max_proofs);
+    initialized_ = false;
+}
+
+void ProofTable::set_refutation_limits(std::size_t max_refutation_slots, std::size_t max_refutations) {
+    max_refutation_slots_ = floor_power_of_two(max_refutation_slots, kMinSlots);
+    max_refutations_ = std::max<std::size_t>(kMinSlots, max_refutations);
+    refutation_limits_explicit_ = true;
+    initialized_ = false;
+}
+
+void ProofTable::set_estimate_max_buckets(std::size_t max_buckets) {
+    estimates_.set_max_buckets(max_buckets);
+    initialized_ = false;
+}
+
+void ProofTable::set_path_disproof_max_slots(std::size_t max_slots) {
+    path_disproofs_.set_max_slots(max_slots);
     initialized_ = false;
 }
 
@@ -324,13 +378,15 @@ void ProofTable::set_initial_sizes(std::size_t initial_slots, std::size_t initia
 
 void ProofTable::begin_search(bool keep_conclusions) {
     const std::size_t init_verdicts = std::min(initial_slots_, verdict_slots_);
+    const std::size_t init_proofs = std::min(initial_slots_, max_proof_slots_);
+    const std::size_t init_refs = std::min(initial_slots_, max_refutation_slots_);
     if (!initialized_ || !keep_conclusions) {
         verdicts_.reset(init_verdicts);
         discarded_verdicts_ = 0;
-        proof_heads_.reset(std::min(initial_slots_, kMaxProofSlots));
+        proof_heads_.reset(init_proofs);
         proofs_.clear();
         proof_boards_.clear();
-        refutation_heads_.reset(init_verdicts);
+        refutation_heads_.reset(init_refs);
         refutations_.clear();
         refutation_meta_.clear();
         initialized_ = true;
@@ -372,7 +428,7 @@ const Proof* ProofTable::find_proof(const Site& site, int remaining) const {
 void ProofTable::prune_proofs() {
     // 手数の短い証明は高頻度で再利用されるため優先的に残し、長い証明の半分を退避する
     discarded_verdicts_ += prune_chained_entries(
-        proof_heads_, proofs_, proof_boards_, kMaxProofs, kMaxProofSlots,
+        proof_heads_, proofs_, proof_boards_, max_proofs_, max_proof_slots_,
         [](const Proof& proof, std::uint64_t) { return proof.length; },
         [](const Proof& proof, std::uint64_t, std::uint16_t threshold) { return proof.length < threshold; },
         [](std::uint64_t board) { return board; });
@@ -380,10 +436,10 @@ void ProofTable::prune_proofs() {
 
 bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length, bool* stored_new) {
     if (stored_new) *stored_new = false;
-    std::uint32_t* head = proof_heads_.obtain(site.board, kMaxProofSlots);
+    std::uint32_t* head = proof_heads_.obtain(site.board, max_proof_slots_);
     if (!head) {
         prune_proofs();
-        head = proof_heads_.obtain(site.board, kMaxProofSlots);
+        head = proof_heads_.obtain(site.board, max_proof_slots_);
         if (!head) return false;
     }
     const auto value = static_cast<std::uint16_t>(length);
@@ -400,13 +456,18 @@ bool ProofTable::store_proof(const Site& site, Hand proof_hand, int length, bool
         }
         index = proof.next;
     }
-    if (proofs_.size() >= kMaxProofs) {
+    if (proofs_.size() >= max_proofs_) {
         prune_proofs();
-        head = proof_heads_.obtain(site.board, kMaxProofSlots);
-        if (!head || proofs_.size() >= kMaxProofs) return false;
+        head = proof_heads_.obtain(site.board, max_proof_slots_);
+        if (!head || proofs_.size() >= max_proofs_) return false;
     }
-    proofs_.push_back(Proof{proof_hand, value, *head});
-    proof_boards_.push_back(site.board);
+    try {
+        proofs_.push_back(Proof{proof_hand, value, *head});
+        proof_boards_.push_back(site.board);
+    } catch (const std::bad_alloc&) {
+        if (proofs_.size() > proof_boards_.size()) proofs_.pop_back();
+        return false;
+    }
     *head = static_cast<std::uint32_t>(proofs_.size());
     if (stored_new) *stored_new = true;
     return true;
@@ -431,9 +492,8 @@ const Refutation* ProofTable::find_refutation(const Site& site, int remaining) c
 }
 
 void ProofTable::prune_refutations() {
-    const std::size_t max_entries = std::max<std::size_t>(kMinSlots, verdict_slots_);
     discarded_verdicts_ += prune_chained_entries(
-        refutation_heads_, refutations_, refutation_meta_, max_entries, verdict_slots_,
+        refutation_heads_, refutations_, refutation_meta_, max_refutations_, max_refutation_slots_,
         [](const Refutation&, const RefutationMeta& meta) { return meta.work; },
         [](const Refutation&, const RefutationMeta& meta, std::uint32_t threshold) { return meta.work > threshold; },
         [](const RefutationMeta& meta) { return meta.board; });
@@ -448,10 +508,10 @@ bool ProofTable::store_refutation(const Site& site, Hand disproof_hand, bool lim
                 : kRefutedAlways;
     const std::uint32_t work_sat = saturated(work, kInfinite);
 
-    std::uint32_t* head = refutation_heads_.obtain(site.board, verdict_slots_);
+    std::uint32_t* head = refutation_heads_.obtain(site.board, max_refutation_slots_);
     if (!head) {
         prune_refutations();
-        head = refutation_heads_.obtain(site.board, verdict_slots_);
+        head = refutation_heads_.obtain(site.board, max_refutation_slots_);
         if (!head) return false;
     }
     for (std::uint32_t index = *head; index != 0;) {
@@ -470,14 +530,18 @@ bool ProofTable::store_refutation(const Site& site, Hand disproof_hand, bool lim
         }
         index = entry.next;
     }
-    const std::size_t max_entries = std::max<std::size_t>(kMinSlots, verdict_slots_);
-    if (refutations_.size() >= max_entries) {
+    if (refutations_.size() >= max_refutations_) {
         prune_refutations();
-        head = refutation_heads_.obtain(site.board, verdict_slots_);
-        if (!head || refutations_.size() >= max_entries) return false;
+        head = refutation_heads_.obtain(site.board, max_refutation_slots_);
+        if (!head || refutations_.size() >= max_refutations_) return false;
     }
-    refutations_.push_back(Refutation{disproof_hand, valid, *head});
-    refutation_meta_.push_back(RefutationMeta{site.board, work_sat});
+    try {
+        refutations_.push_back(Refutation{disproof_hand, valid, *head});
+        refutation_meta_.push_back(RefutationMeta{site.board, work_sat});
+    } catch (const std::bad_alloc&) {
+        if (refutations_.size() > refutation_meta_.size()) refutations_.pop_back();
+        return false;
+    }
     *head = static_cast<std::uint32_t>(refutations_.size());
     if (stored_new) *stored_new = true;
     return true;
@@ -544,9 +608,9 @@ int ProofTable::hashfull_permille() const {
         const std::size_t permille = (used * 1000ULL) / cap;
         return static_cast<int>(std::min<std::size_t>(permille, 1000));
     };
-    const int proof_load = ratio(proofs_.size(), kMaxProofs);
-    const int ref_load = ratio(refutations_.size(), verdict_slots_);
-    const int est_load = ratio(estimates_.used(), EstimateTable::max_capacity());
+    const int proof_load = ratio(proofs_.size(), max_proofs_);
+    const int ref_load = ratio(refutations_.size(), max_refutations_);
+    const int est_load = ratio(estimates_.used(), estimates_.max_capacity());
     return std::max({proof_load, ref_load, est_load});
 }
 

@@ -58,6 +58,8 @@ struct TsumeSolveOptions {
     TsumePostSearchLevel post_search_level = TsumePostSearchLevel::MinLength;
     bool root_is_and_if_checked = false;
     std::uint64_t node_limit = 0;
+    // df-pn 表の総メモリ上限（MB。0 は既定の TableLimits を使う。dfpn_pool 指定時はプール側の設定を使う）
+    std::size_t hash_mb = 0;
     int multi_pv = 1;
     int grace_ms = 500;
     bool use_learned_order = false;

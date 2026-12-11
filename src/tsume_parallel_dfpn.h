@@ -60,12 +60,14 @@ public:
     static int default_thread_count();
 
     explicit TsumeParallelDfpnSearch(int threads = default_thread_count());
-    TsumeParallelDfpnSearch(int threads, ParallelOptions options);
+    TsumeParallelDfpnSearch(int threads, ParallelOptions options,
+                            TsumeDfpnSearch::TableLimits table_limits = TsumeDfpnSearch::TableLimits{});
     ~TsumeParallelDfpnSearch();
     TsumeParallelDfpnSearch(const TsumeParallelDfpnSearch&) = delete;
     TsumeParallelDfpnSearch& operator=(const TsumeParallelDfpnSearch&) = delete;
 
     int thread_count() const { return thread_count_; }
+    const TsumeDfpnSearch::TableLimits& table_limits() const { return table_limits_; }
     std::size_t last_shared_proofs() const { return hub_.shared_proof_count(); }
     std::size_t last_shared_refs() const { return hub_.shared_ref_count(); }
 
@@ -101,6 +103,7 @@ private:
 
     int thread_count_ = 1;
     ParallelOptions options_;
+    TsumeDfpnSearch::TableLimits table_limits_;
     std::mutex busy_mutex_;
 
     tsume_proof::SharedLemmaHub hub_;
