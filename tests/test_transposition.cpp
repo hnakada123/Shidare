@@ -40,6 +40,44 @@ TEST_CASE(transposition_table) {
         table.store(update);
         CHECK(table.probe(e.key, out));
         CHECK(out.depth == 7 && out.static_eval == -1234 && out.tt_pv);
+
+        // 同世代の深い Exact エントリは、浅い Exact / 同深さの非 Exact で上書きされない。
+        shogi::TTEntry exact_deep;
+        exact_deep.key = 0x0FEDCBA987654321ULL;
+        exact_deep.depth = 0;
+        exact_deep.score = 29997;
+        exact_deep.bound = shogi::BoundType::Exact;
+        exact_deep.generation = 1;
+        exact_deep.best_move = move;
+        table.store(exact_deep);
+
+        shogi::TTEntry shallow_exact = exact_deep;
+        shallow_exact.depth = -1;
+        shallow_exact.score = 2500;
+        shallow_exact.best_move = a.generate_legal_moves().back();
+        table.store(shallow_exact);
+        CHECK(table.probe(exact_deep.key, out));
+        CHECK_EQ(out.depth, 0);
+        CHECK_EQ(out.score, 29997);
+        CHECK(out.best_move == move);
+
+        shogi::TTEntry same_depth_lower = exact_deep;
+        same_depth_lower.bound = shogi::BoundType::Lower;
+        same_depth_lower.score = 1000;
+        table.store(same_depth_lower);
+        CHECK(table.probe(exact_deep.key, out));
+        CHECK_EQ(out.bound, shogi::BoundType::Exact);
+        CHECK_EQ(out.score, 29997);
+
+        // 次世代の浅い Exact でも深い Exact は劣化させず世代のみ更新する。
+        shogi::TTEntry next_gen_shallow = shallow_exact;
+        next_gen_shallow.generation = 2;
+        table.store(next_gen_shallow);
+        CHECK(table.probe(exact_deep.key, out));
+        CHECK_EQ(out.depth, 0);
+        CHECK_EQ(out.score, 29997);
+        CHECK_EQ(out.generation, 2);
+        CHECK(out.best_move == move);
     }
     std::atomic_bool start{false};
     std::atomic_int mismatches{0};

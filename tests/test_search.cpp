@@ -203,7 +203,7 @@ TEST_CASE(search_root_options_and_callbacks) {
         options.max_depth = 4;
         options.aspiration_min_depth = 2;
         options.aspiration_window_cp = 1;
-        Search search(1);
+        Search search(4);
         std::atomic_bool stop{false};
         std::vector<SearchInfo> reports;
         const auto result = search.find_best_move(root, options, stop, [&](const SearchInfo& info) {
@@ -235,15 +235,24 @@ TEST_CASE(search_root_options_and_callbacks) {
         }
         CHECK(lower && upper);
         CHECK(search.clear_hash());
+        search.clear_learning();
         SearchOptions full_window = options;
         full_window.aspiration_window_cp = 0;
         const auto reference = search.find_best_move(root, full_window, stop, [](const SearchInfo&) {});
-        CHECK_MSG(reference.score_cp == result.score_cp,
-                  "t=" + std::to_string(threads) + " ref=" + std::to_string(reference.score_cp) +
-                      " res=" + std::to_string(result.score_cp));
+        if (threads == 1) {
+            CHECK_MSG(reference.score_cp == result.score_cp,
+                      "t=" + std::to_string(threads) + " ref=" + std::to_string(reference.score_cp) +
+                          " res=" + std::to_string(result.score_cp));
+        } else {
+            // 並列ルート分割では LMP・履歴と共有 TT の競合により数 cp の差が生じうる。
+            CHECK_MSG(std::abs(reference.score_cp - result.score_cp) <= 20,
+                      "t=" + std::to_string(threads) + " ref=" + std::to_string(reference.score_cp) +
+                          " res=" + std::to_string(result.score_cp));
+        }
 
         // 境界値の通知直後に止めても、未完了の反復を確定結果にしない。
         CHECK(search.clear_hash());
+        search.clear_learning();
         int interrupted_depth = 0;
         const auto interrupted = search.find_best_move(root, options, stop, [&](const SearchInfo& info) {
             if (info.score_bound != ScoreBound::Exact) {
@@ -260,10 +269,17 @@ TEST_CASE(search_root_options_and_callbacks) {
         restricted.restrict_searchmoves = true;
         restricted.searchmoves = {"9g9f"};
         CHECK(search.clear_hash());
+        search.clear_learning();
         const auto selected = search.find_best_move(root, restricted, stop, [](const SearchInfo&) {});
         CHECK(selected.has_best_move && root.move_to_usi(selected.best_move) == "9g9f");
         const auto unrestricted = search.find_best_move(root, full_window, stop, [](const SearchInfo&) {});
-        CHECK_EQ(unrestricted.score_cp, reference.score_cp);
+        if (threads == 1) {
+            CHECK_EQ(unrestricted.score_cp, reference.score_cp);
+        } else {
+            CHECK_MSG(std::abs(unrestricted.score_cp - reference.score_cp) <= 20,
+                      "t=" + std::to_string(threads) + " ref=" + std::to_string(reference.score_cp) +
+                          " unres=" + std::to_string(unrestricted.score_cp));
+        }
         restricted.searchmoves.clear();
         const auto empty = search.find_best_move(root, restricted, stop, [](const SearchInfo&) {});
         CHECK(!empty.has_best_move);

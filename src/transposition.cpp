@@ -187,8 +187,24 @@ void TranspositionTable::store(const CompactTTEntry& entry) {
     }
 
     if (same_slot != nullptr) {
-        if (same_current.depth > entry.depth && same_current.generation == gen &&
-            entry.bound != BoundType::Exact) {
+        if (same_current.bound == BoundType::Exact) {
+            // 同一キーの Exact エントリは世代をまたいでも浅い深さおよび非 Exact の同深さで劣化させない
+            // （キーにルール・評価関数・手数境界が含まれるため、深い Exact 結果や詰み手順は常に上位互換であり、
+            //   Lazy SMP で遅れた補助ワーカーの浅い qsearch/PV による破壊を防ぐ）。
+            if (same_current.depth > entry.depth ||
+                (same_current.depth == entry.depth && entry.bound != BoundType::Exact)) {
+                if (same_current.generation != gen) {
+                    CompactTTEntry refreshed = same_current;
+                    refreshed.generation = gen;
+                    const std::uint64_t payload = pack_payload(refreshed);
+                    same_slot->payload.store(payload, std::memory_order_relaxed);
+                    same_slot->key_xor_payload.store(refreshed.key ^ payload,
+                                                     std::memory_order_relaxed);
+                }
+                return;
+            }
+        } else if (same_current.generation == gen && same_current.depth > entry.depth &&
+                   entry.bound != BoundType::Exact) {
             return;
         }
         CompactTTEntry merged = entry;
