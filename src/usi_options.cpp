@@ -79,6 +79,17 @@ Option string_option(std::string name, std::string default_value, std::function<
     return option;
 }
 
+Option filename_option(std::string name, std::string default_value, std::function<void(const std::string&)> apply,
+                       InvalidationPolicy invalidation) {
+    Option option;
+    option.name = std::move(name);
+    option.type = OptionType::Filename;
+    option.default_value = std::move(default_value);
+    option.invalidation = invalidation;
+    option.apply = std::move(apply);
+    return option;
+}
+
 Option alias_option(std::string name, Option target, bool listed) {
     target.name = std::move(name);
     target.listed = listed;
@@ -102,6 +113,9 @@ std::string option_line(const Option& option) {
             break;
         case OptionType::String:
             line += "string default " + def;
+            break;
+        case OptionType::Filename:
+            line += "filename default " + def;
             break;
     }
     return line;

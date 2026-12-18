@@ -1,13 +1,12 @@
 #include "book.h"
+#include "safe_file_io.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <new>
 #include <string_view>
-#include <system_error>
 
 namespace shogi {
 
@@ -94,18 +93,11 @@ BookLoadResult Book::load_detailed(const std::filesystem::path& path) {
 
     constexpr std::uint64_t kMaxBookFileBytes = 256ULL * 1024ULL * 1024ULL;
     constexpr std::size_t kMaxBookEntries = 10000000;
-    std::error_code ec;
-    const auto status = std::filesystem::status(path, ec);
-    if (ec || !std::filesystem::is_regular_file(status)) {
-        return result;
-    }
-    const auto file_bytes = std::filesystem::file_size(path, ec);
-    if (ec || file_bytes > kMaxBookFileBytes) {
-        return result;
-    }
+    constexpr std::size_t kMaxBookLineBytes = 4096;
+    constexpr std::size_t kMaxSfenKeyBytes = 256;
 
-    std::ifstream file(path);
-    if (!file.is_open()) {
+    BoundedRegularFile file;
+    if (!file.open(path, kMaxBookFileBytes, /*reject_symlink=*/true)) {
         return result;
     }
 
@@ -113,9 +105,17 @@ BookLoadResult Book::load_detailed(const std::filesystem::path& path) {
         std::string line;
         std::string current_key;
 
-        while (std::getline(file, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
+        for (;;) {
+            const LineReadStatus st = file.read_line(line, kMaxBookLineBytes);
+            if (st == LineReadStatus::Eof) break;
+            if (st == LineReadStatus::LineTooLong) {
+                ++result.skipped_lines;
+                clear();
+                return BookLoadResult{};
+            }
+            if (st != LineReadStatus::Ok) {
+                clear();
+                return BookLoadResult{};
             }
             std::string_view sv(line);
             constexpr std::string_view kMaxPlyHeader = "# SHIDARE_MAX_PLY ";
@@ -135,7 +135,8 @@ BookLoadResult Book::load_detailed(const std::filesystem::path& path) {
             if (sv.size() >= kSfenPrefix.size() && sv.substr(0, kSfenPrefix.size()) == kSfenPrefix) {
                 int ply = 0;
                 current_key = parse_book_key(sv.substr(kSfenPrefix.size()), ply);
-                if (current_key.empty()) {
+                if (current_key.empty() || current_key.size() > kMaxSfenKeyBytes) {
+                    current_key.clear();
                     ++result.skipped_lines;
                 }
                 continue;

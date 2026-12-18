@@ -357,6 +357,45 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(any('book hit 2g2f' in s for s in lines), lines)
         self.assertEqual(lines[-1], 'bestmove 2g2f')
 
+    def test_book_file_rejects_traversal_absolute_and_oversized_line(self):
+        # M5: BookFile に相対パス脱出（../）や絶対パスを指定しても BookDir 外の定跡は読まれない。
+        outer = Path(self.directory.name) / 'secret_outer.db'
+        outer.write_text(
+            '#YANEURAOU-DB2016 1.00\n'
+            f'sfen {START}\n'
+            '2g2f 8c8d 15 6 8\n',
+            encoding='ascii',
+        )
+        sub = Path(self.directory.name) / 'sub'
+        sub.mkdir()
+        for bad_name in ('../secret_outer.db', str(outer), 'a/b.db', '..'):
+            with self.subTest(bad_name=bad_name):
+                self.engine.send(
+                    f'setoption name BookDir value {sub}\n'
+                    f'setoption name BookFile value {bad_name}'
+                )
+                ready = self.engine.ready()
+                self.assertFalse(any('book loaded ' in s for s in ready), ready)
+                lines = self.search()
+                self.assertFalse(any('book hit ' in s for s in lines), lines)
+
+        # M6: 上限長（4096 バイト）を超える行を含む定跡は拒否される。
+        oversized = sub / 'oversized.db'
+        oversized.write_text(
+            '#YANEURAOU-DB2016 1.00\n'
+            f'sfen {START}\n'
+            '7g7f 3c3d 10 5 10 ' + ('A' * 5000) + '\n',
+            encoding='ascii',
+        )
+        self.engine.send(
+            f'setoption name BookDir value {sub}\n'
+            'setoption name BookFile value oversized.db'
+        )
+        ready = self.engine.ready()
+        self.assertFalse(any('book loaded ' in s for s in ready), ready)
+        lines = self.search()
+        self.assertFalse(any('book hit ' in s for s in lines), lines)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

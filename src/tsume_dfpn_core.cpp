@@ -81,8 +81,10 @@ public:
     VisitFrame& top() noexcept { return ws_.frames.back(); }
 
     void push_frame(const VisitFrame& frame) {
-        ws_.frames.push_back(frame);
+        // frames と on_path_ の同期が例外時に壊れないよう予約・登録順を保護する（M7）
+        ws_.frames.reserve(ws_.frames.size() + 1);
         on_path_.push(frame.key, frame.depth);
+        ws_.frames.push_back(frame);
     }
 
     void descend(VisitFrame& parent, std::uint32_t best_offset, CompactMove move,

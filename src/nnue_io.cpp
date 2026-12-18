@@ -3,6 +3,7 @@
 
 #include "nnue.h"
 #include "path_text.h"
+#include "safe_file_io.h"
 
 #include <algorithm>
 #include <array>
@@ -117,7 +118,7 @@ std::int8_t decode_i8(std::uint8_t b) {
 // 境界検証＋逐次 CRC32 付きのストリーミングリーダー（100+ MiB モデルのピークメモリを半減する）。
 class CheckedBinaryReader {
 public:
-    CheckedBinaryReader(std::ifstream& file, std::size_t expected_bytes)
+    CheckedBinaryReader(BoundedRegularFile& file, std::size_t expected_bytes)
         : file_(file), remaining_(expected_bytes) {}
 
     bool read_i8_array(std::int8_t* dst, std::size_t count) {
@@ -160,7 +161,7 @@ public:
     bool read_i32(std::int32_t& out) { return read_i32_array(&out, 1); }
 
     bool at_exact_end() {
-        return remaining_ == 0 && file_.peek() == std::char_traits<char>::eof();
+        return remaining_ == 0 && file_.at_eof();
     }
 
     std::uint32_t crc32() const { return crc_.finish(); }
@@ -168,7 +169,7 @@ public:
 private:
     bool read_chunk(std::size_t bytes) {
         if (bytes > remaining_) return false;
-        if (!file_.read(reinterpret_cast<char*>(buf_.data()), static_cast<std::streamsize>(bytes))) {
+        if (!file_.read_exact(buf_.data(), bytes)) {
             return false;
         }
         crc_.update(buf_.data(), bytes);
@@ -176,7 +177,7 @@ private:
         return true;
     }
 
-    std::ifstream& file_;
+    BoundedRegularFile& file_;
     std::size_t remaining_ = 0;
     StreamingCrc32 crc_;
     std::array<std::uint8_t, 65536> buf_{};
@@ -318,29 +319,22 @@ std::shared_ptr<const NnueModel> NnueModel::create_v3(NnueV3Parameters parameter
 std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& path, std::string& error) {
     error.clear();
     constexpr std::uint64_t kMaxNnueFileBytes = 256ULL * 1024ULL * 1024ULL;
-    std::error_code ec;
-    const auto status = std::filesystem::status(path, ec);
-    if (ec || !std::filesystem::exists(status)) {
-        error = "Cannot read NNUE header: " + path_to_text(path);
+    BoundedRegularFile file;
+    SafeReadError open_err = SafeReadError::None;
+    if (!file.open(path, kMaxNnueFileBytes, /*reject_symlink=*/true, &open_err)) {
+        if (open_err == SafeReadError::NotRegularFile) {
+            error = "NNUE path is not a regular file: " + path_to_text(path);
+        } else if (open_err == SafeReadError::TooLarge) {
+            error = "NNUE file size outside supported range: " + path_to_text(path);
+        } else {
+            error = "Cannot read NNUE header: " + path_to_text(path);
+        }
         return {};
     }
-    if (!std::filesystem::is_regular_file(status)) {
-        error = "NNUE path is not a regular file: " + path_to_text(path);
-        return {};
-    }
-    const auto file_bytes = std::filesystem::file_size(path, ec);
-    if (ec) {
-        error = "Cannot read NNUE header: " + path_to_text(path);
-        return {};
-    }
-    if (file_bytes > kMaxNnueFileBytes) {
-        error = "NNUE file size outside supported range: " + path_to_text(path);
-        return {};
-    }
+    const std::uint64_t file_bytes = file.file_size();
 
-    std::ifstream file(path, std::ios::binary);
     std::array<std::uint8_t, 36> header{};
-    if (!file.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()))) {
+    if (!file.read_exact(header.data(), header.size())) {
         error = "Cannot read NNUE header: " + path_to_text(path);
         return {};
     }

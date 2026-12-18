@@ -566,9 +566,16 @@ void TsumeSearch::insert_entry(const Entry& entry) {
 void TsumeSearch::grow_table(std::size_t new_buckets) {
     new_buckets = std::min(new_buckets, kMaxBuckets);
     if (new_buckets <= bucket_count_) return;
+    // OOM 時に既存表を破壊しないよう先に新バッファを確保してから置換する（強い例外保証・M7）
+    std::unique_ptr<Bucket[]> next_table;
+    try {
+        next_table = std::make_unique<Bucket[]>(new_buckets);
+    } catch (const std::bad_alloc&) {
+        return;
+    }
     std::unique_ptr<Bucket[]> old = std::move(table_);
     const std::size_t old_buckets = bucket_count_;
-    table_ = std::make_unique<Bucket[]>(new_buckets);
+    table_ = std::move(next_table);
     bucket_count_ = new_buckets;
     live_entries_ = 0;
     for (std::size_t b = 0; b < old_buckets; ++b) {

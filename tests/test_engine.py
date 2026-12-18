@@ -617,12 +617,23 @@ class EngineTests(unittest.TestCase):
         self.engine.until('info string input line too long')
         self.assertEqual(self.engine.ready(), ['readyok'])
 
-        # 4) 非通常ファイル（/dev/null やディレクトリ）や極端スコア定跡でも安全に処理される。
+        # 4) 非通常ファイル（/dev/null・FIFO・ディレクトリ）や極端スコア定跡でも安全に処理される。
+        self.assertIn('option name EvalWeights type filename default <empty>', self.usi_lines)
         if os.name != 'nt':
             self.engine.send('setoption name EvalFile value /dev/null')
             self.assertIn('not a regular file', self.engine.until('info string EvalFile load failed: ')[-1])
             self.engine.send('setoption name EvalWeights value /dev/null')
             self.assertIn('not a regular file', self.engine.until('info string EvalWeights load failed: ')[-1])
+            with tempfile.TemporaryDirectory() as fifo_dir:
+                fifo_path = Path(fifo_dir) / 'hang.fifo'
+                os.mkfifo(fifo_path)
+                self.engine.send(f'setoption name EvalWeights value {fifo_path}')
+                self.assertIn('not a regular file',
+                              self.engine.until('info string EvalWeights load failed: ', timeout=3)[-1])
+                self.engine.send(f'setoption name EvalFile value {fifo_path}')
+                self.assertIn('not a regular file',
+                              self.engine.until('info string EvalFile load failed: ', timeout=3)[-1])
+                self.assertEqual(self.engine.ready(), ['readyok'])
 
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'shidare_book.db').write_text(
@@ -989,12 +1000,23 @@ class EngineTests(unittest.TestCase):
         self.engine.until('info string input line too long')
         self.assertEqual(self.engine.ready(), ['readyok'])
 
-        # 4) 非通常ファイル（/dev/null やディレクトリ）や極端スコア定跡でも安全に処理される。
+        # 4) 非通常ファイル（/dev/null・FIFO・ディレクトリ）や極端スコア定跡でも安全に処理される。
+        self.assertIn('option name EvalWeights type filename default <empty>', self.usi_lines)
         if os.name != 'nt':
             self.engine.send('setoption name EvalFile value /dev/null')
             self.assertIn('not a regular file', self.engine.until('info string EvalFile load failed: ')[-1])
             self.engine.send('setoption name EvalWeights value /dev/null')
             self.assertIn('not a regular file', self.engine.until('info string EvalWeights load failed: ')[-1])
+            with tempfile.TemporaryDirectory() as fifo_dir:
+                fifo_path = Path(fifo_dir) / 'hang.fifo'
+                os.mkfifo(fifo_path)
+                self.engine.send(f'setoption name EvalWeights value {fifo_path}')
+                self.assertIn('not a regular file',
+                              self.engine.until('info string EvalWeights load failed: ', timeout=3)[-1])
+                self.engine.send(f'setoption name EvalFile value {fifo_path}')
+                self.assertIn('not a regular file',
+                              self.engine.until('info string EvalFile load failed: ', timeout=3)[-1])
+                self.assertEqual(self.engine.ready(), ['readyok'])
 
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'shidare_book.db').write_text(

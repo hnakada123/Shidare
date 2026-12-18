@@ -3,12 +3,12 @@
 #include "nnue.h"
 #include "path_text.h"
 #include "position.h"
+#include "safe_file_io.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fstream>
-#include <system_error>
+#include <sstream>
 
 namespace shogi {
 
@@ -606,24 +606,28 @@ bool validate_evaluation_weights(const EvaluationWeights& weights, std::string* 
 
 bool read_evaluation_weights(const std::filesystem::path& path, EvaluationWeights& weights, std::string& error) {
     constexpr std::uint64_t kMaxWeightsFileBytes = 64ULL * 1024ULL;
-    std::error_code ec;
-    const auto status = std::filesystem::status(path, ec);
-    if (ec || !std::filesystem::exists(status)) {
-        error = "Cannot open evaluation weights: " + path_to_text(path);
+    BoundedRegularFile file;
+    SafeReadError open_err = SafeReadError::None;
+    if (!file.open(path, kMaxWeightsFileBytes, /*reject_symlink=*/true, &open_err)) {
+        if (open_err == SafeReadError::NotRegularFile) {
+            error = "Evaluation weights path is not a regular file: " + path_to_text(path);
+        } else if (open_err == SafeReadError::TooLarge) {
+            error = "Evaluation weights file is too large: " + path_to_text(path);
+        } else {
+            error = "Cannot open evaluation weights: " + path_to_text(path);
+        }
         return false;
     }
-    if (!std::filesystem::is_regular_file(status)) {
-        error = "Evaluation weights path is not a regular file: " + path_to_text(path);
-        return false;
-    }
-    const auto file_bytes = std::filesystem::file_size(path, ec);
-    if (ec || file_bytes > kMaxWeightsFileBytes) {
-        error = "Evaluation weights file is too large: " + path_to_text(path);
+    std::string content;
+    SafeReadError read_err = SafeReadError::None;
+    if (!file.read_all(content, &read_err)) {
+        error = (read_err == SafeReadError::TooLarge)
+            ? ("Evaluation weights file is too large: " + path_to_text(path))
+            : ("Cannot open evaluation weights: " + path_to_text(path));
         return false;
     }
 
-    std::ifstream input(path);
-    if (!input) { error = "Cannot open evaluation weights: " + path_to_text(path); return false; }
+    std::istringstream input(content);
     std::string magic;
     int version = 0;
     if (!(input >> magic >> version) || magic != "SHIDARE_HCE" || version != 1) {

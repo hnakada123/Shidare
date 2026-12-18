@@ -29,7 +29,7 @@ inline constexpr const char* kDefaultBookDir = "book";
 inline constexpr const char* kDefaultBookFile = "shidare_book.db";
 inline constexpr const char* kNoBook = "no_book";
 
-enum class OptionType { Check, Spin, Combo, String };
+enum class OptionType { Check, Spin, Combo, String, Filename };
 
 // オプション適用前後に必要な探索状態への影響。
 enum class InvalidationPolicy {
@@ -64,6 +64,8 @@ Option combo_option(std::string name, std::string default_value, std::vector<std
                     InvalidationPolicy invalidation = InvalidationPolicy::None);
 Option string_option(std::string name, std::string default_value, std::function<void(const std::string&)> apply,
                      InvalidationPolicy invalidation = InvalidationPolicy::None);
+Option filename_option(std::string name, std::string default_value, std::function<void(const std::string&)> apply,
+                       InvalidationPolicy invalidation = InvalidationPolicy::None);
 Option alias_option(std::string name, Option target, bool listed);
 
 // usi コマンドへ返す "option name ..." の 1 行（改行なし）。

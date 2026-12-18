@@ -73,15 +73,29 @@ fs::path compute_executable_directory() {
     return resolved.parent_path();
 }
 
+#if defined(__APPLE__)
 fs::path macos_resources_root(const fs::path& exe_dir) {
     return exe_dir / ".." / "Resources" / "Shidare";
+}
+#endif
+
+bool has_nul(const std::string& raw) {
+    return raw.find('\0') != std::string::npos;
+}
+
+bool is_safe_book_filename(const std::string& raw) {
+    return !raw.empty() && !has_nul(raw) && raw != "." && raw != ".." &&
+           raw.find('/') == std::string::npos && raw.find('\\') == std::string::npos &&
+           raw.find(':') == std::string::npos;
 }
 
 fs::path find_in_exe_or_bundle(const fs::path& exe_dir, const fs::path& rel) {
     const fs::path beside_exe = exe_dir / rel;
     if (is_existing_file(beside_exe)) return beside_exe;
+#if defined(__APPLE__)
     const fs::path in_bundle = macos_resources_root(exe_dir) / rel;
     if (is_existing_file(in_bundle)) return in_bundle;
+#endif
     return {};
 }
 
@@ -93,6 +107,7 @@ const std::filesystem::path& executable_directory() {
 }
 
 std::filesystem::path resolve_engine_asset(AssetKind kind, const std::string& raw) {
+    if (raw.empty() || has_nul(raw)) return {};
     const fs::path p = path_from_text(raw);
     if (p.empty() || p.is_absolute()) {
         return p;
@@ -102,14 +117,11 @@ std::filesystem::path resolve_engine_asset(AssetKind kind, const std::string& ra
         if (const fs::path found = find_in_exe_or_bundle(exe_dir, p); !found.empty()) {
             return found;
         }
-    }
-    if (is_existing_file(p)) {
-        return p;
-    }
-    if (kind == AssetKind::Book && !exe_dir.empty()) {
+        // CWD フォールバックは行わず、常に実行ファイル基準で解決する（M5）
+        (void)kind;
         return exe_dir / p;
     }
-    return p;
+    return {};
 }
 
 std::string default_bundled_eval_option_value() {
@@ -118,9 +130,11 @@ std::string default_bundled_eval_option_value() {
     if (is_existing_file(exe_dir / "eval" / "shidare.nnue")) {
         return "eval/shidare.nnue";
     }
+#if defined(__APPLE__)
     if (is_existing_file(macos_resources_root(exe_dir) / "eval" / "shidare.nnue")) {
         return "../Resources/Shidare/eval/shidare.nnue";
     }
+#endif
     return {};
 }
 
@@ -131,14 +145,20 @@ std::filesystem::path default_bundled_eval_path() {
 }
 
 std::filesystem::path resolve_book_path(const std::string& book_dir, const std::string& book_file) {
+    if (has_nul(book_dir) || !is_safe_book_filename(book_file)) {
+        return {};
+    }
     const fs::path dir = path_from_text(book_dir);
     const fs::path file = path_from_text(book_file);
-    if (dir.is_absolute() || file.is_absolute()) {
-        return file.is_absolute() ? file : (dir / file);
+    if (file.empty() || file.is_absolute() || file.has_root_path()) {
+        return {};
+    }
+    if (dir.is_absolute()) {
+        return dir / file;
     }
     const fs::path rel = dir / file;
     const fs::path& exe_dir = executable_directory();
-    if (exe_dir.empty()) return rel;
+    if (exe_dir.empty()) return {};
     if (const fs::path found = find_in_exe_or_bundle(exe_dir, rel); !found.empty()) {
         return found;
     }

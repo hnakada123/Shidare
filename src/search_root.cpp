@@ -414,6 +414,10 @@ void RootSearchController::prepare_workers() {
     } catch (const std::exception&) {
         worker_count_ = 1;
         lazy_smp_ = false;
+        shared_.worker_count = 1;
+        shared_.lazy_smp = false;
+        shared_.split_mode = false;
+        reporter_.configure(root_, options_, worker_count_, legal_.size(), on_info_);
         return;
     }
 

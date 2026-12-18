@@ -294,7 +294,7 @@ void UsiEngine::build_options() {
         },
         InvalidationPolicy::StopSearch));
 
-    options_.add(string_option(
+    options_.add(filename_option(
         "EvalWeights", "<empty>",
         [this](const std::string& value) {
             std::string error;
@@ -382,12 +382,22 @@ void UsiEngine::build_options() {
     }));
 
     // 任意の定跡ファイル名を指定できるよう BookFile は string 型とする（no_book で無効化）。
+    // BookDir 外へのトラバーサルを防ぐため単一ファイル名のみ受理する（M5）。
     options_.add(string_option("BookFile", kDefaultBookFile, [this](const std::string& value) {
-        if (!value.empty()) {
-            config_.book.file = value;
-            config_.book.loaded = false;
-            book_.clear();
+        if (value.empty()) return;
+        const bool is_safe_name =
+            value != "." && value != ".." &&
+            value.find('/') == std::string::npos &&
+            value.find('\\') == std::string::npos &&
+            value.find(':') == std::string::npos &&
+            value.find('\0') == std::string::npos;
+        if (!is_safe_name) {
+            ProtocolOutput{} << "info string BookFile rejected: invalid filename" << std::endl;
+            return;
         }
+        config_.book.file = value;
+        config_.book.loaded = false;
+        book_.clear();
     }));
 
     options_.add(check_option("UseLearnedTsumeOrder", false,

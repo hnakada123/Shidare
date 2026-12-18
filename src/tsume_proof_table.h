@@ -29,8 +29,10 @@ public:
 
     void reset(std::size_t slot_count) {
         const std::size_t clamped = std::max<std::size_t>(8, slot_count);
-        slots_.assign(clamped, Slot{});
-        marks_.assign(std::max<std::size_t>(1, clamped * kMarkBitsPerSlot / 64), 0);
+        std::vector<Slot> next_slots(clamped, Slot{});
+        std::vector<std::uint64_t> next_marks(std::max<std::size_t>(1, clamped * kMarkBitsPerSlot / 64), 0);
+        slots_.swap(next_slots);
+        marks_.swap(next_marks);
         used_ = 0;
         erases_since_rebuild_ = 0;
     }
@@ -62,8 +64,14 @@ public:
 
     template <typename Keep>
     void retain(Keep keep) {
+        const std::size_t target = std::max<std::size_t>(8, slots_.size());
+        std::vector<Slot> next_slots(target, Slot{});
+        std::vector<std::uint64_t> next_marks(std::max<std::size_t>(1, target * kMarkBitsPerSlot / 64), 0);
         std::vector<Slot> old = std::move(slots_);
-        reset(old.size());
+        slots_.swap(next_slots);
+        marks_.swap(next_marks);
+        used_ = 0;
+        erases_since_rebuild_ = 0;
         for (const Slot& slot : old) {
             if (slot.key != 0 && keep(slot.value)) *place(slot.key) = slot.value;
         }
@@ -255,7 +263,7 @@ public:
         ++used_;
     }
     void pop(std::uint64_t key) noexcept {
-        if (used_ == 0) return;
+        if (slots_.empty() || used_ == 0) return;
         const std::size_t mask = slots_.size() - 1;
         std::size_t hole = static_cast<std::size_t>(key) & mask;
         while (slots_[hole].key != key) {
@@ -278,7 +286,7 @@ public:
         --used_;
     }
     const int* find(std::uint64_t key) const noexcept {
-        if (used_ == 0) return nullptr;
+        if (slots_.empty() || used_ == 0) return nullptr;
         const std::size_t mask = slots_.size() - 1;
         for (std::size_t i = static_cast<std::size_t>(key) & mask;; i = (i + 1) & mask) {
             if (slots_[i].key == key) return &slots_[i].depth;
@@ -295,18 +303,23 @@ private:
     };
 
     void grow() {
-        std::vector<Slot> old = std::move(slots_);
-        slots_.assign(old.size() * 2, Slot{});
-        const std::size_t mask = slots_.size() - 1;
-        for (const Slot& slot : old) {
+        const std::size_t next_size = slots_.empty() ? kInitialSlots : slots_.size() * 2;
+        if (next_size > kMaxSlots) {
+            throw std::bad_alloc();
+        }
+        std::vector<Slot> next_slots(next_size, Slot{});
+        const std::size_t mask = next_size - 1;
+        for (const Slot& slot : slots_) {
             if (slot.key == 0) continue;
             std::size_t i = static_cast<std::size_t>(slot.key) & mask;
-            while (slots_[i].key != 0) i = (i + 1) & mask;
-            slots_[i] = slot;
+            while (next_slots[i].key != 0) i = (i + 1) & mask;
+            next_slots[i] = slot;
         }
+        slots_.swap(next_slots);
     }
 
     static constexpr std::size_t kInitialSlots = 512;
+    static constexpr std::size_t kMaxSlots = 1ULL << 20;
     std::vector<Slot> slots_;
     std::size_t used_ = 0;
 };
