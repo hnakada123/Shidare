@@ -121,6 +121,14 @@ bool BoundedRegularFile::open(const std::filesystem::path& path, std::uint64_t m
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             return fail(SafeReadError::NotFound);
         }
+        // FILE_FLAG_BACKUP_SEMANTICS なしの CreateFileW はディレクトリを ERROR_ACCESS_DENIED で拒否する。
+        // 開き方は変えず（バックアップ特権を使わない）、属性を見て非通常ファイルとして分類し直す。
+        if (err == ERROR_ACCESS_DENIED) {
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return fail(SafeReadError::NotRegularFile);
+            }
+        }
         return fail(SafeReadError::IoError);
     }
     if (GetFileType(h) != FILE_TYPE_DISK) {
