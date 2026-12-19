@@ -48,7 +48,7 @@
     <div class="hero-actions">
       <a class="button primary" href="https://github.com/hnakada123/Shidare/releases/latest">ダウンロード</a>
       <a class="button" href="#start">使い方を見る</a>
-      <a class="button" href="#training">学習と検証を見る</a>
+      <a class="button" href="#training">NNUE 強化学習の仕組み</a>
     </div>
     <ul class="home-facts">
       <li><span class="fact-value">C++17</span><span class="fact-label">外部ライブラリ不要</span></li>
@@ -97,7 +97,7 @@
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M17.9 3v3.6h-3.6M6.1 21v-3.6h3.6"/></svg></span>
         <h3>教師生成・学習・比較対局</h3>
-        <p>外部の USI 教師や、C++ 製の自己対局生成器 <code>shidare_datagen</code> で教師データを作り、Retrace TD(λ) サイドカー（<code>build_td_sidecars.py</code>）と合わせて GPU（PyTorch CUDA）で NNUE v3/v4 を学習します。候補は先後を入れ替えた比較対局と SPRT で評価し、棋譜と集計は検証器で確かめ直します。</p>
+        <p>外部の USI 教師（<code>generate_teacher_batch.py</code>）や自己対局から教師データを作り、GPU（PyTorch CUDA）で NNUE v3/v4 を学習します。<a href="#training">自己対局による強化学習</a>では、数手先の形勢と実際の勝敗を学習に生かします。比較対局では先後を入れ替え、逐次確率比検定（SPRT）も使えます。</p>
         <ul class="tag-list"><li><code>shidare_datagen</code></li><li><code>train_nnue_gpu.py</code></li><li><code>match_search.py</code></li></ul>
       </li>
     </ul>
@@ -237,22 +237,50 @@ go mate 5000</code></pre>
   <div class="home-section-inner">
     <div class="train-card">
       <div>
-        <p class="eyebrow">学習と検証</p>
-        <h2 id="training-title">誤差ではなく、<br>対局で強さを確かめる</h2>
-        <p>教師への誤差が下がっても、棋力が上がるとは限りません。Shidare では、学習に使っていない開始局面で先後を入れ替えて対局させ、SPRT で採用を判断します。開発記録には、自己対局による世代別の学習（Gen 0〜Gen 2B、累計約 3,835 万局面）の経過をまとめています。</p>
-        <div class="hero-actions">
-          <a class="button primary" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/gen2b_td_2026_12_07.md">Gen 2B 開発記録を読む</a>
-          <a class="button" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/nnue_reinforcement_learning.md">Gen 0〜2A 記録</a>
-          <a class="button" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/future_rl_roadmap.md">今後の計画</a>
-        </div>
+        <p class="eyebrow">自己対局と検証</p>
+        <h2 id="training-title">NNUE 強化学習</h2>
+        <p>NNUE は、玉の位置やほかの駒の配置、持駒から、手番側がどれくらい有利かを見積もるニューラルネットワークです。一手ごとに変化した部分だけを更新できるので、探索中に多くの局面を評価できます。</p>
+        <p>Shidare 同士の対局では、今の NNUE を使って先を読み、指し手を選びます。次の NNUE が同じ深さまで読まずに形勢を見積もれるよう、探索で得た評価値と実際の勝敗を教材にします。比較対局で採用したモデルを次の自己対局に使い、これを世代ごとに繰り返します。</p>
+        <p>学習は開発時に行います。配布版で対局しても、手元の評価関数は書き換わりません。</p>
       </div>
       <ol class="flow-list">
-        <li><span class="flow-title"><span class="flow-num">1</span>教師データを作る</span><span class="flow-desc">外部 USI 教師（<code>generate_teacher_batch.py</code>）や自己対局（<code>shidare_datagen</code>）</span></li>
-        <li><span class="flow-title"><span class="flow-num">2</span>データを整える</span><span class="flow-desc">重複・左右反転の局面を除き、対局単位で学習と検証に分ける</span></li>
-        <li><span class="flow-title"><span class="flow-num">3</span>学習する</span><span class="flow-desc">GPU の <code>train_nnue_gpu.py</code>（Retrace TD(λ) 併用可）</span></li>
-        <li><span class="flow-title"><span class="flow-num">4</span>比較対局で選ぶ</span><span class="flow-desc"><code>match_search.py</code> で先後交換の対局と SPRT</span></li>
-        <li><span class="flow-title"><span class="flow-num">5</span>結果を検証する</span><span class="flow-desc"><code>validate_matches.py</code> で棋譜・時計・集計を確かめ直す</span></li>
+        <li><span class="flow-title"><span class="flow-num">1</span>自己対局で局面を集める</span><span class="flow-desc"><code>shidare_datagen</code> で開始局面を変えながら対局し、局面・探索の評価値・勝敗を <code>.sdata</code> に記録します。</span></li>
+        <li><span class="flow-title"><span class="flow-num">2</span>数手先の評価を取り込む</span><span class="flow-desc"><code>build_td_sidecars.py</code> で一局の記録をさかのぼり、その後の展開を各局面の評価に反映します。</span></li>
+        <li><span class="flow-title"><span class="flow-num">3</span>NNUE の重みを更新する</span><span class="flow-desc">対局単位で学習用と検証用に分け、<code>train_nnue_gpu.py</code> で予測を目標値に近づけます。</span></li>
+        <li><span class="flow-title"><span class="flow-num">4</span>候補と現行モデルを対戦させる</span><span class="flow-desc"><code>match_search.py</code> で学習に使っていない開始局面から、先後を入れ替えて 2 局ずつ指します。</span></li>
+        <li><span class="flow-title"><span class="flow-num">5</span>結果を検証して次の世代へ</span><span class="flow-desc"><code>validate_matches.py</code> で棋譜・時計・集計を確かめ、対局成績をもとに採用を判断します。</span></li>
       </ol>
+    </div>
+
+    <h3>数手先の形勢から何を学べるか</h3>
+    <p>たとえば、駒得で先手有利と読んでいても、数手進むうちに先手玉の薄さが響き、評価が下がることがあります。この変化を元の局面の評価に織り込むと、NNUE が似た局面で玉の危険を早めに見積もる手がかりになります。</p>
+    <p>Shidare では、時間差学習（TD 学習）の一種である <strong>Retrace TD(λ)</strong> を使います。評価値を先手から見た値にそろえ、後の局面の評価を前の局面に反映します。遠い局面ほど影響が小さくなるよう、1 手さかのぼるごとに係数 λ を掛けます。悪手で逆転した場合など、評価が急変したところでは、それより前の局面への反映を止めます。</p>
+    <div class="callout">
+      <p><strong>Gen 2B-TD35 の学習目標を求める例</strong></p>
+      <p>先手番で、探索の評価値が +200 cp、後の展開を取り込んだ値（TD 値）が +100 cp だったとします。cp は歩 1 枚を約 100 とする単位です。元の評価値に 65%、TD 値に 35% の重みを付けます。</p>
+      <p><strong>200 × 0.65 ＋ 100 × 0.35 ＝ 165 cp</strong></p>
+      <p>次に、評価値を 0〜1 の得点に換算します。+165 cp なら <code>sigmoid(165 / 600)</code> で約 0.568 です。この予測を 88%、実際の結果（勝ち 1、引き分け 0.5、負け 0）を 12% として平均すると、学習の目標値は<strong>先手が勝てば約 0.62、負ければ約 0.50</strong> になります。</p>
+    </div>
+
+    <h3>比較対局で棋力を確かめる</h3>
+    <p>Gen 2B では、前世代の Gen 2A による自己対局で 300 万局面を追加しました。過去のデータと合わせた約 3,835 万局面を学習用と検証用に分け、TD 補正を使う <strong>Gen 2B-TD35</strong> と、使わない Gen 2B-Plain を学習しました。</p>
+    <p>検証用の局面で探索の評価値とのずれを測ると、平均絶対誤差はそれぞれ 213.6 cp と 213.9 cp で、差はわずかでした。実際に探索量や持ち時間を変えて対局させると、Gen 2B-TD35 は前世代にも Gen 2B-Plain にも勝ち越し、採用されました。</p>
+    <div class="table-wrap">
+      <table class="compare-table" aria-label="Gen 2B-TD35 から見た比較対局の合計">
+        <thead>
+          <tr><th scope="col">比較相手</th><th scope="col">勝</th><th scope="col">敗</th><th scope="col">分</th><th scope="col">得点率</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Gen 2A</th><td>263</td><td>180</td><td>5</td><td>59.26%</td></tr>
+          <tr><th scope="row">Gen 2B-Plain</th><td>204</td><td>177</td><td>3</td><td>53.52%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>表は Gen 2B-TD35 から見た各条件の合計で、得点率は引き分けを 0.5 勝として計算しています。Gen 2B の 2 モデルは学習時の乱数の種も異なるため、この対局結果だけで TD 補正の効果の大きさは決められません。</p>
+    <div class="hero-actions">
+      <a class="button primary" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/gen2b_td_2026_12_07.md">Gen 2B 開発記録を読む</a>
+      <a class="button" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/nnue_reinforcement_learning.md">Gen 0〜2A 記録</a>
+      <a class="button" href="https://github.com/hnakada123/Shidare/blob/main/docs/dev/future_rl_roadmap.md">今後の計画</a>
     </div>
   </div>
 </section>
