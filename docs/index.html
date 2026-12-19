@@ -67,7 +67,7 @@
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="5.5" r="2"/><circle cx="5" cy="12" r="2"/><circle cx="5" cy="18.5" r="2"/><circle cx="19" cy="8.5" r="2"/><circle cx="19" cy="15.5" r="2"/><path d="M7 5.5l10 3M7 5.5l10 10M7 12l10-3.5M7 12l10 3.5M7 18.5l10-10M7 18.5l10-3"/></svg></span>
         <h3>NNUE と HCE の評価関数</h3>
-        <p>既定は手作り評価関数（HCE）で、10 成分の係数を教師データから調整できます。NNUE は玉位置を条件とする多層量子化ネットワークで、v3（<code>HalfKA_hm</code>・Pairwise CReLU・8 位相バケット・PSQT）および v4（SCReLU・可変 <code>l2</code>）を読み込みます。探索中は差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD で推論を速めます。</p>
+        <p>既定は手作り評価関数（HCE）で、10 成分の係数を教師データから調整できます。<a href="nnue.html">NNUE</a> は玉位置を条件とする多層量子化ネットワークで、v3（<code>HalfKA_hm</code>・Pairwise CReLU・8 位相バケット・PSQT）および v4（SCReLU・可変 <code>l2</code>）を読み込みます。探索中は差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD で推論を速めます。</p>
         <ul class="tag-list"><li><code>EvalFile</code></li><li><code>EvalWeights</code></li><li><code>SHIDNN01</code></li></ul>
       </li>
       <li class="feature">
@@ -239,9 +239,10 @@ go mate 5000</code></pre>
       <div>
         <p class="eyebrow">自己対局と検証</p>
         <h2 id="training-title">NNUE 強化学習</h2>
-        <p>NNUE は、玉の位置やほかの駒の配置、持駒から、手番側がどれくらい有利かを見積もるニューラルネットワークです。一手ごとに変化した部分だけを更新できるので、探索中に多くの局面を評価できます。</p>
+        <p>NNUE は、玉の位置やほかの駒の配置、持駒から、手番側がどれくらい有利かを見積もる<a href="neural-network.html">ニューラルネットワーク</a>です。一手ごとに変化した部分だけを更新できるので、探索中に多くの局面を評価できます。</p>
         <p>Shidare 同士の対局では、今の NNUE を使って先を読み、指し手を選びます。次の NNUE が同じ深さまで読まずに形勢を見積もれるよう、探索で得た評価値と実際の勝敗を教材にします。比較対局で採用したモデルを次の自己対局に使い、これを世代ごとに繰り返します。</p>
         <p>学習は開発時に行います。配布版で対局しても、手元の評価関数は書き換わりません。</p>
+        <a href="nnue.html">NNUE とは？　初手を比べて仕組みを知る →</a>
       </div>
       <ol class="flow-list">
         <li><span class="flow-title"><span class="flow-num">1</span>自己対局で局面を集める</span><span class="flow-desc"><code>shidare_datagen</code> で開始局面を変えながら対局し、局面・探索の評価値・勝敗を <code>.sdata</code> に記録します。</span></li>

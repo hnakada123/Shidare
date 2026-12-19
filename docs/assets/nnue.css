@@ -1,0 +1,113 @@
+/* 盤面・差分・評価値を同じラジオボタンから切り替える。 */
+.position-demo {
+  display: grid;
+  grid-template-columns: 44% repeat(3, minmax(0, 1fr));
+  gap: 1.5rem .6rem;
+  padding: clamp(1rem, 3vw, 2rem);
+  margin-bottom: 1.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.position-demo input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+.position-demo label {
+  align-self: end;
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  color: var(--accent);
+  font-weight: 700;
+  font-size: .92rem;
+  cursor: pointer;
+}
+.position-demo label:hover { background: var(--accent-tint); }
+.position-demo input:checked + label {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.position-demo input:focus-visible + label {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.shogi-board {
+  grid-area: 1 / 1 / 3 / 2;
+  align-self: center;
+  width: 95%;
+  fill: #362415;
+  font: 700 23px var(--font-serif);
+  text-anchor: middle;
+  letter-spacing: 0;
+}
+.shogi-board .coordinates {
+  font: 500 16px var(--font-sans);
+  fill: var(--muted);
+}
+.position-reading {
+  grid-column: 2 / -1;
+  align-self: start;
+}
+.position-reading .fact-label { margin: 0; font-size: .9rem; }
+.position-reading strong {
+  font: 700 2.25rem/1.4 var(--font-serif);
+  color: var(--accent);
+}
+.position-reading .raw-score {
+  margin-bottom: 0;
+  padding-top: .75rem;
+  border-top: 1px solid var(--border);
+  font-size: .9rem;
+  color: var(--muted);
+}
+#start:not(:checked) ~ * .at-start,
+#bishop:not(:checked) ~ * .after-bishop,
+#rook:not(:checked) ~ * .after-rook { display: none; }
+#bishop:checked ~ svg .pawn-seven,
+#rook:checked ~ svg .pawn-two { transform: translateY(-40px); }
+
+.delta-example {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 1rem 2rem;
+  margin: 1.75rem 0;
+  padding: 1.5rem;
+  border-radius: var(--radius);
+  background: var(--accent-tint);
+}
+.delta-example figcaption {
+  color: var(--heading);
+  font-family: var(--font-serif);
+  font-weight: 700;
+}
+.delta-sum { display: grid; font-size: .95rem; }
+.delta-sum span:first-child { padding-left: 1.25em; }
+.delta-sum strong {
+  margin-top: .35rem;
+  padding-top: .35rem;
+  border-top: 1px solid var(--accent);
+}
+details.callout summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--accent);
+}
+details.callout[open] summary { margin-bottom: .75rem; }
+
+@media (max-width: 760px) {
+  .position-demo { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem .4rem; }
+  .shogi-board {
+    grid-area: 2 / 1 / 3 / -1;
+    width: min(100%, 360px);
+    justify-self: center;
+  }
+  .position-reading { grid-column: 1 / -1; }
+}

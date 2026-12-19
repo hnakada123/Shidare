@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NNUE とは？　将棋 AI の形勢判断と差分更新 — Shidare</title>
+<meta name="description" content="初手の▲７六歩と▲２六歩を盤面で比べながら、NNUE が形勢を数値にする仕組みを解説します。Shidare の評価値を使って、探索、差分更新、自己対局による強化学習のつながりをたどります。">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/shidare-icon-small.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/nnue.css">
+</head>
+<body>
+<a class="skip-link" href="#main">本文へスキップ</a>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html">
+      <img src="assets/shidare-icon-small.svg" alt="" width="36" height="36">
+      <span class="brand-text"><span class="brand-name">Shidare</span><span class="brand-sub">USI 将棋エンジン</span></span>
+    </a>
+    <nav class="site-nav" aria-label="サイト">
+      <a href="index.html">トップ</a>
+      <a class="nav-secondary" href="nnue.html" aria-current="page">NNUE</a>
+      <a class="nav-secondary" href="index.html#training">強化学習</a>
+      <a href="options.html">設定一覧</a>
+      <a class="nav-secondary" href="https://github.com/hnakada123/Shidare">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <div class="page-hero-inner">
+    <p class="breadcrumb"><a href="index.html">Shidare</a> / 評価関数</p>
+    <h1 class="page-title">NNUE とは？</h1>
+    <p class="page-lead"><strong>NNUE は、将棋の形勢を数値で表す<a href="neural-network.html">ニューラルネットワーク</a>です。</strong>盤上の駒や持駒から、どちらがどれくらい有利かを見積もります。一手指すたびに前の局面の計算結果を再利用できるため、CPU で多くの局面を素早く評価できます。</p>
+    <p class="page-lead">名前は <span lang="en">Efficiently Updatable Neural Network</span>（効率よく更新できるニューラルネットワーク）の頭文字を逆に並べたものです。2018 年に那須悠氏が<a href="https://www.apply.computer-shogi.org/wcsc28/appeal/the_end_of_genesis_T.N.K.evolution_turbo_type_D/nnue.pdf">コンピュータ将棋の評価関数として提案</a>し、後にチェスの <a href="https://official-stockfish.github.io/docs/nnue-pytorch-wiki/docs/nnue.html">Stockfish</a> にも採用されました。</p>
+    <ul class="toc-list" aria-label="ページ内目次">
+      <li><a href="#position">一手で変わる評価</a></li>
+      <li><a href="#search">探索と形勢判断</a></li>
+      <li><a href="#update">差分更新</a></li>
+      <li><a href="#network">ネットワークの構造</a></li>
+      <li><a href="#learning">自己対局と学習</a></li>
+    </ul>
+  </div>
+</section>
+
+<section class="home-section" aria-labelledby="position">
+  <div class="home-section-inner">
+    <h2 id="position">一手で変わる評価</h2>
+    <p class="section-lead">初手の ▲７六歩と ▲２六歩。どちらも歩を一つ進める手ですが、駒の働きはどう変わるでしょうか。局面を切り替えて、Shidare が先を読む前の形勢判断（静的評価）を比べてみましょう。</p>
+    <div class="position-demo" role="group" aria-label="初期局面と初手を切り替える">
+      <input id="start" type="radio" name="position">
+      <label for="start">初期局面</label>
+      <input id="bishop" type="radio" name="position" checked>
+      <label for="bishop">▲７六歩</label>
+      <input id="rook" type="radio" name="position">
+      <label for="rook">▲２六歩</label>
+      <svg class="shogi-board" viewBox="-6 -28 394 394" role="img" aria-label="先手から見た将棋盤。初手を選ぶと歩の移動元と移動先が色付きます。">
+        <defs>
+          <path id="piece" d="M-15 16 -12 -11 0 -16 12 -11 15 16Z" fill="#fff0c9" stroke="#906435" stroke-width="1"/>
+          <g id="pawn"><use href="#piece"/><text y="10">歩</text></g>
+          <g id="back-ranks">
+            <use href="#piece" x="20"/><text x="20" y="10">香</text>
+            <use href="#piece" x="60"/><text x="60" y="10">桂</text>
+            <use href="#piece" x="100"/><text x="100" y="10">銀</text>
+            <use href="#piece" x="140"/><text x="140" y="10">金</text>
+            <use href="#piece" x="180"/>
+            <use href="#piece" x="220"/><text x="220" y="10">金</text>
+            <use href="#piece" x="260"/><text x="260" y="10">銀</text>
+            <use href="#piece" x="300"/><text x="300" y="10">桂</text>
+            <use href="#piece" x="340"/><text x="340" y="10">香</text>
+            <use href="#piece" x="60" y="-40"/><text x="60" y="-30">角</text>
+            <use href="#piece" x="300" y="-40"/><text x="300" y="-30">飛</text>
+          </g>
+          <g id="fixed-pawns">
+            <use href="#pawn" x="20"/><use href="#pawn" x="60"/>
+            <use href="#pawn" x="140"/><use href="#pawn" x="180"/>
+            <use href="#pawn" x="220"/><use href="#pawn" x="260"/>
+            <use href="#pawn" x="340"/>
+          </g>
+          <g id="changed-squares">
+            <rect width="40" height="40" fill="#81bed0"/>
+            <rect y="40" width="40" height="40" fill="#c2dedb"/>
+          </g>
+        </defs>
+        <g class="coordinates">
+          <text x="20 60 100 140 180 220 260 300 340" y="-9">９８７６５４３２１</text>
+          <text x="374 374 374 374 374 374 374 374 374" y="26 66 106 146 186 226 266 306 346">一二三四五六七八九</text>
+        </g>
+        <rect width="360" height="360" fill="#f0cd91"/>
+        <use class="after-bishop" href="#changed-squares" x="80" y="200"/>
+        <use class="after-rook" href="#changed-squares" x="280" y="200"/>
+        <path d="M0 0H360V360H0Z M40 0V360 M80 0V360 M120 0V360 M160 0V360 M200 0V360 M240 0V360 M280 0V360 M320 0V360 M0 40H360 M0 80H360 M0 120H360 M0 160H360 M0 200H360 M0 240H360 M0 280H360 M0 320H360" fill="none" stroke="#87613d"/>
+        <g fill="#634221">
+          <circle cx="120" cy="120" r="2.8"/><circle cx="240" cy="120" r="2.8"/>
+          <circle cx="120" cy="240" r="2.8"/><circle cx="240" cy="240" r="2.8"/>
+        </g>
+        <g transform="translate(360 20) rotate(180)">
+          <use href="#back-ranks"/><text x="180" y="10">王</text>
+          <use href="#fixed-pawns" y="-80"/>
+          <use href="#pawn" x="100" y="-80"/><use href="#pawn" x="300" y="-80"/>
+        </g>
+        <use href="#back-ranks" y="340"/><text x="180" y="350">玉</text>
+        <use href="#fixed-pawns" y="260"/>
+        <use class="pawn-seven" href="#pawn" x="100" y="260"/>
+        <use class="pawn-two" href="#pawn" x="300" y="260"/>
+        <g fill="#1d3550" stroke="#1d3550" stroke-width="3">
+          <g class="after-bishop">
+            <path d="M77 283L237 123" stroke-dasharray="8 5"/>
+            <path d="M245 115L230 120L240 130Z" stroke="none"/>
+          </g>
+          <g class="after-rook">
+            <path d="M300 281V264"/>
+            <path d="M300 253L292 266H308Z" stroke="none"/>
+          </g>
+        </g>
+      </svg>
+      <div class="position-reading" aria-live="polite" aria-atomic="true">
+        <div class="at-start">
+          <p class="fact-label">初期局面・先手から見た評価</p>
+          <strong>+43 cp</strong>
+          <p>８八の角の斜め前には７七の歩が、２八の飛車の前には２七の歩があります。どちらかの歩を動かしてみましょう。</p>
+          <p class="raw-score">先手番の <code>eval</code> は +43</p>
+        </div>
+        <div class="after-bishop">
+          <p class="fact-label">▲７六歩のあと・先手から見た評価</p>
+          <strong>+76 cp</strong>
+          <p>７七の歩が７六へ進み、角道が開きました。矢印のように、８八の角は元の位置のまま３三の後手の歩まで利いています。</p>
+          <p class="raw-score">後手番の <code>eval</code> は −76</p>
+        </div>
+        <div class="after-rook">
+          <p class="fact-label">▲２六歩のあと・先手から見た評価</p>
+          <strong>+40 cp</strong>
+          <p>２七の歩が２六へ進み、２八の飛車が２七へ動けるようになりました。７七には歩が残り、角道は閉じています。</p>
+          <p class="raw-score">後手番の <code>eval</code> は −40</p>
+        </div>
+      </div>
+    </div>
+    <p>単位の <strong>cp</strong> は、歩 1 枚の価値をおよそ 100 とする目安です。Shidare の <code>eval</code> は手番側が有利なら正の値を返します。ここでは先手から見た値に統一するため、後手番では符号を反転しています。</p>
+    <p>盤上の矢印は、歩を進めたことで角や飛車の利きがどこまで伸びたかを示します。評価値には局面全体の駒の配置や手番が反映されます。数値は Shidare 1.0.6 と NNUE モデル Gen 2B-TD35 で事前に測ったものです。</p>
+  </div>
+</section>
+
+<section class="home-section alt" aria-labelledby="search">
+  <div class="home-section-inner">
+    <h2 id="search">探索で相手の応手を読む</h2>
+    <p>初手を指した直後の評価は、▲７六歩のほうが 36 cp 高くなりました。では、後手が応じたらどうなるでしょうか。ここからは、複数の手順をたどって局面を比べる<strong>探索</strong>の出番です。</p>
+    <p>先手の初手も後手の応手も 2 通りに絞り、2 手進めたところで NNUE に評価させました。数値はすべて先手から見た評価値です。</p>
+    <div class="table-wrap">
+      <table class="compare-table" aria-label="初手と応手を組み合わせた4局面の静的評価。単位は cp">
+        <thead>
+          <tr><th scope="col">初手</th><th scope="col">△３四歩</th><th scope="col">△８四歩</th><th scope="col">低い方</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">▲７六歩</th><td>+40</td><td>+101</td><td><strong>+40</strong></td></tr>
+          <tr><th scope="row">▲２六歩</th><td>−8</td><td>+55</td><td><strong>−8</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>後手も自分に有利な手を選ぶと考え、各行で先手の評価が低い方を取ります。たとえば ▲７六歩に対しては、後手は先手に +101 を許す △８四歩より、+40 に抑える △３四歩を選びます。先手は各行に残った +40 と −8 を比べ、高い方の <strong>▲７六歩</strong> を選びます。これがミニマックス法の考え方です。</p>
+    <p>この例の結論は 4 通りの手順に限られます。実際の Shidare では、さらに先の手順も読み、αβ 探索で手の選択に影響しないと分かった枝を省きます。限られた時間で多くの手を読むには、個々の局面を素早く評価する必要があります。</p>
+    <details class="callout">
+      <summary>Shidare で 7 局面の値を確かめる</summary>
+      <p>Gen 2B-TD35 を同梱した配布版を起動し、次のコマンドを順に送ります。別の場所にモデルを置いた場合は、<a href="options.html#opt-EvalFile">EvalFile</a> にそのファイルを指定してください。</p>
+<pre><code>usi
+isready
+position startpos
+eval
+position startpos moves 7g7f
+eval
+position startpos moves 2g2f
+eval
+position startpos moves 7g7f 3c3d
+eval
+position startpos moves 7g7f 8c8d
+eval
+position startpos moves 2g2f 3c3d
+eval
+position startpos moves 2g2f 8c8d
+eval
+quit</code></pre>
+      <p><code>info string evaluation NNUE</code> と <code>readyok</code> を確認します。各 <code>info string eval</code> の直後に出る手番側の値は、上から順に 43、−76、−40、40、101、−8、55 です。</p>
+    </details>
+  </div>
+</section>
+
+<section class="home-section" aria-labelledby="update">
+  <div class="home-section-inner">
+    <h2 id="update">差分更新で計算を省く</h2>
+    <p>▲７六歩で角の利きは変わりましたが、位置が変わった駒は 40 枚のうち歩 1 枚です。NNUE はこの小さな変化を利用して、計算量の大きい最初の層の処理を短縮します。</p>
+    <p>Shidare では「自玉が５九にあり、７七に自分の歩がある」といった一つひとつの情報を<strong>特徴量</strong>と呼びます。それぞれに、学習で決めた数値の列（重み）が対応します。盤上と持駒の特徴量に対応する重みを初期値に足し合わせ、途中結果を<strong>アキュムレータ</strong>に保存します。</p>
+    <figure class="delta-example">
+      <figcaption>▲７六歩を指したときの更新</figcaption>
+      <div class="delta-sum">
+        <span>指す前の途中結果</span>
+        <span>− ７七の先手の歩の重み</span>
+        <span>＋ ７六の先手の歩の重み</span>
+        <strong>＝ 指した後の途中結果</strong>
+      </div>
+    </figure>
+    <p>この足し引きで、初めから計算し直した場合と同じ途中結果が得られます。後段のネットワークは、更新した数値を使ってほかの駒との組み合わせを計算し、角道が開いた局面全体の評価を出します。</p>
+    <h3>駒を取ったり、玉が動いたりしたら？</h3>
+    <ul>
+      <li><strong>駒を取る手</strong>では、自分の駒の移動に加え、相手の駒が盤上から消えて持駒が増える変化も計算に入れます。成駒を取ったときは元の駒種で持駒にします。</li>
+      <li><strong>玉を動かす手</strong>では、自玉の位置を基準とする多くの特徴量が変わります。Shidare は玉の位置ごとに以前の計算結果を保存する Finny キャッシュを使い、再計算の負担を減らします。</li>
+    </ul>
+    <p>さらに、学習した重みを整数で扱う<strong>量子化</strong>を行います。AVX2 対応版では、複数の数値を一度に処理する SIMD 命令も使い、CPU での計算を速めています。</p>
+  </div>
+</section>
+
+<section class="home-section alt" aria-labelledby="network">
+  <div class="home-section-inner">
+    <h2 id="network">駒の配置を評価値に変える</h2>
+    <p>同じ３九の銀でも、玉の近くで守りに働く場合と、玉から遠く離れている場合があります。Shidare の 2 種類の評価関数は、こうした駒の働きを次のように扱います。</p>
+    <div class="table-wrap">
+      <table class="compare-table" aria-label="Shidare の評価関数の比較">
+        <thead><tr><th scope="col">評価関数</th><th scope="col">局面の見方</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">手作り評価（HCE）</th><td>駒の損得や玉の安全度など、人が設計した 10 成分を組み合わせます。各成分の係数は教師データで調整できます。</td></tr>
+          <tr><th scope="row">NNUE</th><td>玉の位置と、駒の種類・位置・持駒を組み合わせて入力します。どの組み合わせをどれくらい重視するかを、ネットワークの複数の層で学習します。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3>Shidare の採用モデル Gen 2B-TD35 の構造</h3>
+    <p>このモデルは <code>SHIDNN01</code> v3 形式です。ここでいう「次元」は、各段階で受け渡す数値の個数を表します。<a href="neural-network.html#layers">入力層から出力層までの計算例</a>では、小さなネットワークで重みの働きを試せます。</p>
+    <ol class="tuning-list">
+      <li>
+        <h3>先手・後手の両方から盤面を見る</h3>
+        <p><code>HalfKA_hm</code> という表し方を使い、先手と後手それぞれの自玉を基準に駒の配置を読み取ります。片方の視点につき 104,098 種類の特徴量のうち、その局面に当てはまるものだけを使います。</p>
+      </li>
+      <li>
+        <h3>各視点で 512 個の数値を更新する</h3>
+        <p>各視点のアキュムレータは 512 次元です。先ほどの差分更新はこの段階で行います。▲７六歩なら先手側では自分の歩、後手側では相手の歩の位置が変わります。</p>
+      </li>
+      <li>
+        <h3>二つの視点をまとめる</h3>
+        <p>各視点で 512 個の値を一定の範囲に収め、前半と後半から一つずつ取り出して掛け合わせます（Pairwise CReLU）。手番側の 256 個と相手側の 256 個を順につなぎます。</p>
+      </li>
+      <li>
+        <h3>形勢を一つの値にする</h3>
+        <p>持駒の枚数と成駒の数に応じて 8 組の出力層から 1 組を選び、512 → 32 → 32 → 1 と計算します。両者の駒の配置に応じた点数（PSQT）の差と手番の補正を加え、最終的な評価値を出します。</p>
+      </li>
+    </ol>
+    <details class="callout">
+      <summary>104,098 種類の内訳</summary>
+      <p>玉の位置は左右反転で 5 筋 × 9 段の 45 通りにまとめ、玉がない場合を加えて 46 通りです。各区分で盤上の駒は自分の 13 種類、相手の 13 種類と相手玉の計 27 種類を 81 マスで区別します。持駒には先後各 38 個の枠があります。</p>
+      <p><strong>46 ×（27 × 81 ＋ 38 × 2）＝ 104,098</strong></p>
+      <p>詳細は <a href="https://github.com/hnakada123/Shidare/blob/main/src/nnue_features.h">特徴量の定義</a>と<a href="https://github.com/hnakada123/Shidare/blob/main/src/nnue.cpp">評価値の計算</a>を参照してください。</p>
+    </details>
+  </div>
+</section>
+
+<section class="home-section" aria-labelledby="learning">
+  <div class="home-section-inner">
+    <h2 id="learning">自己対局で形勢判断を学ぶ</h2>
+    <p>ある局面を NNUE が +100 cp と評価し、さらに深く読んだ探索では +350 cp になったとします。こうした例を集め、予測が学習の目標に近づくようにネットワークの重みを少しずつ調整します。これが<strong>教師あり学習</strong>です。</p>
+    <p>Shidare では、自己対局で得た経験を使って次の世代を育てる<strong>強化学習</strong>の中に、この調整を組み込んでいます。途中の評価が数手後にどう変わったかを取り込む時間差学習（TD 学習）も使います。</p>
+    <ol class="steps">
+      <li>
+        <h3>今のモデルで対局する</h3>
+        <p>Shidare 同士で指し、局面、探索で得た評価値、最終的な勝敗を記録します。</p>
+      </li>
+      <li>
+        <h3>新しい重みを学習する</h3>
+        <p>数手先の評価や実際の勝敗を反映した目標を作り、GPU で学習します。重みを量子化し、<code>.nnue</code> ファイルに書き出します。</p>
+      </li>
+      <li>
+        <h3>対局して強さを確かめる</h3>
+        <p>新旧のモデルが同じ開始局面から先後を入れ替えて対局します。採用したモデルを次の自己対局に使います。</p>
+      </li>
+    </ol>
+    <h3>対局中にも学習する？</h3>
+    <p>配布版の Shidare が対局中に更新するのは、局面に応じた計算の途中結果です。学習済みの重みは変わりません。NNUE は形勢を計算する仕組みで、強化学習はその重みを改善するために開発時に使う方法です。</p>
+    <p>Gen 2B-TD35 の開発には、検証用を含めて約 3,835 万局面のデータを使いました。学習の目標値を求める計算例と比較対局の結果は、トップページの「NNUE 強化学習」で紹介しています。</p>
+    <div class="hero-actions">
+      <a class="button primary" href="index.html#training">NNUE 強化学習の実例を見る</a>
+      <a class="button" href="options.html#eval">評価関数の設定を見る</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="site-footer">
+  <div class="inner">
+    <a class="footer-brand" href="index.html"><img src="assets/shidare-icon-small.svg" alt="" width="28" height="28"><span>Shidare</span></a>
+    <p class="footer-note">ソースコード: <a href="https://github.com/hnakada123/Shidare">github.com/hnakada123/Shidare</a> ／ GPL-3.0</p>
+  </div>
+</footer>
+</body>
+</html>
