@@ -18,6 +18,8 @@ inline constexpr int kDecisiveThreshold = kTerminalWinScore - 256;
 inline constexpr int kNullMoveBaseReduction = 4;
 inline constexpr int kMateSearchMaxPly = 5;
 inline constexpr int kMaxQuiescencePly = 12;
+// 静止探索の 1 局面で読む、王手でも取り返しでもない駒取り・成りの数の上限。
+inline constexpr int kMaxQuiescenceMoves = 1;
 inline constexpr int kTtNoEval = 32767;
 // この反復深さから LMR・LMP などの本格的な枝刈りに切り替える（浅い反復では順序情報が乏しい）。
 inline constexpr int kFullPruningIteration = 5;
@@ -67,6 +69,8 @@ struct SearchParams {
     int rfp_per_depth;
     int rfp_improving;
     int rfp_tt_pv;
+    // 静的評価が beta をこれだけ超えていれば「形勢がよくなっている」とみなす。
+    int improving_beta_margin;
     // Razoring: eval + base + per_depth * depth <= alpha なら静止探索で確かめる。
     int razor_base;
     int razor_per_depth;
@@ -82,6 +86,8 @@ struct SearchParams {
     // 静かな手の SEE 枝刈り: see < -(base + per_depth2 * d * d)。
     int quiet_see_base;
     int quiet_see_per_depth2;
+    // 駒を取らない王手の SEE 枝刈り: see < -per_depth * depth。
+    int check_see_per_depth;
     // 駒取り・成りの futility: eval + gain + base + per_depth * depth <= alpha。
     int capture_futility_base;
     int capture_futility_per_depth;
@@ -101,12 +107,14 @@ struct SearchParams {
 
 inline constexpr SearchParams kHceSearchParams{
     /*rfp_base=*/60, /*rfp_per_depth=*/95, /*rfp_improving=*/55, /*rfp_tt_pv=*/0,
+    /*improving_beta_margin=*/60,
     /*razor_base=*/200, /*razor_per_depth=*/160,
     /*null_reduction_divisor=*/180,
     /*probcut_margin=*/220,
     /*early_futility_base=*/140, /*early_futility_per_depth=*/130,
     /*futility_base=*/150, /*futility_per_depth=*/125,
     /*quiet_see_base=*/20, /*quiet_see_per_depth2=*/25,
+    /*check_see_per_depth=*/150,
     /*capture_futility_base=*/200, /*capture_futility_per_depth=*/140,
     /*capture_see_per_depth=*/80,
     /*singular_margin_per_depth=*/4,
@@ -119,22 +127,24 @@ inline constexpr SearchParams kHceSearchParams{
 };
 
 inline constexpr SearchParams kNnueSearchParams{
-    /*rfp_base=*/0, /*rfp_per_depth=*/175, /*rfp_improving=*/85, /*rfp_tt_pv=*/55,
-    /*razor_base=*/360, /*razor_per_depth=*/280,
-    /*null_reduction_divisor=*/360,
-    /*probcut_margin=*/420,
-    /*early_futility_base=*/140, /*early_futility_per_depth=*/130,
-    /*futility_base=*/220, /*futility_per_depth=*/180,
+    /*rfp_base=*/0, /*rfp_per_depth=*/193, /*rfp_improving=*/94, /*rfp_tt_pv=*/61,
+    /*improving_beta_margin=*/110,
+    /*razor_base=*/508, /*razor_per_depth=*/397,
+    /*null_reduction_divisor=*/397,
+    /*probcut_margin=*/463,
+    /*early_futility_base=*/154, /*early_futility_per_depth=*/143,
+    /*futility_base=*/243, /*futility_per_depth=*/199,
     /*quiet_see_base=*/60, /*quiet_see_per_depth2=*/55,
-    /*capture_futility_base=*/350, /*capture_futility_per_depth=*/220,
+    /*check_see_per_depth=*/150,
+    /*capture_futility_base=*/276, /*capture_futility_per_depth=*/182,
     /*capture_see_per_depth=*/180,
-    /*singular_margin_per_depth=*/6,
-    /*double_extension_margin=*/180,
-    /*deeper_research_margin=*/120,
-    /*qsearch_futility_margin=*/350,
-    /*max_eval_correction=*/512,
-    /*default_aspiration_width=*/45,
-    /*smp_vote_offset=*/40,
+    /*singular_margin_per_depth=*/7,
+    /*double_extension_margin=*/66,
+    /*deeper_research_margin=*/132,
+    /*qsearch_futility_margin=*/386,
+    /*max_eval_correction=*/565,
+    /*default_aspiration_width=*/50,
+    /*smp_vote_offset=*/44,
 };
 
 }  // namespace shogi

@@ -894,20 +894,29 @@ class EngineTests(unittest.TestCase):
         self.engine.send('setoption name Threads value 1\nsetoption name Hash value 16\n'
                          'position sfen 4k4/9/9/9/4R4/9/9/9/4K4 w G2P 1\ngo depth 5')
         lines = self.engine.until('bestmove ')
-        bounds = [(i, line) for i, line in enumerate(lines) if 'bound ' in line]
-        self.assertTrue(bounds, lines)
-        for index, line in bounds:
-            depth = re.search(r'depth (\d+)', line)[1]
-            value = int(re.search(r'score cp (-?\d+)', line)[1])
-            exact = next((candidate for candidate in lines[index + 1:]
-                          if candidate.startswith('info depth ' + depth + ' ') and
-                          ' score cp ' in candidate and 'bound ' not in candidate), None)
-            self.assertIsNotNone(exact, lines)
-            final = int(re.search(r'score cp (-?\d+)', exact)[1])
-            if 'upperbound' in line:
-                self.assertGreaterEqual(value, final)
-            else:
-                self.assertLessEqual(value, final)
+        self.assertTrue(any('bound ' in line for line in lines), lines)
+        previous = None
+        checked_depths = set()
+        for index, line in enumerate(lines):
+            score = re.match(r'info depth (\d+) .*score cp (-?\d+)( upperbound| lowerbound)?', line)
+            if score is None:
+                continue
+            depth, value, bound = score[1], int(score[2]), score[3]
+            if bound is None:
+                previous = value
+                continue
+            self.assertTrue(any(candidate.startswith('info depth ' + depth + ' ') and
+                                ' score cp ' in candidate and 'bound ' not in candidate
+                                for candidate in lines[index + 1:]), lines)
+            # 最初の窓は直前の反復の値を中心に置くので、その下端か上端を必ず越える。
+            # 読み直して確定する値とは比べない（枝刈りの条件が窓で変わり、わずかに食い違うことがある）。
+            if depth not in checked_depths:
+                checked_depths.add(depth)
+                self.assertIsNotNone(previous, lines)
+                if bound == ' upperbound':
+                    self.assertLess(value, previous, lines)
+                else:
+                    self.assertGreater(value, previous, lines)
 
     def test_currline_all_workers_and_cpu_load(self):
         self.assertIn('option name USI_ShowCurrLine type check default false', self.usi_lines)

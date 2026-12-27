@@ -11,14 +11,18 @@
 
 namespace shogi {
 
+// 削減量（1/1024 手単位）= base + scale * ln(depth) * ln(move_index)。
+constexpr int kLmrBase = 1100;
+constexpr int kLmrScale = 621;
+
 const std::array<std::array<int, 256>, 64>& lmr_table() {
     static const auto table = [] {
         std::array<std::array<int, 256>, 64> t{};
         for (int d = 1; d < 64; ++d) {
             for (int m = 1; m < 256; ++m) {
-                t[static_cast<std::size_t>(d)][static_cast<std::size_t>(m)] = static_cast<int>(
-                    1024.0 * (1.20 + std::log(static_cast<double>(d)) *
-                                         std::log(static_cast<double>(m)) / 1.65));
+                t[static_cast<std::size_t>(d)][static_cast<std::size_t>(m)] =
+                    kLmrBase + static_cast<int>(kLmrScale * std::log(static_cast<double>(d)) *
+                                                std::log(static_cast<double>(m)));
             }
         }
         return t;
@@ -85,8 +89,6 @@ void SearchWorker::start(const StartParams& params) {
 
     policy_.apply_eval_correction = !options_.limit_strength;
     policy_.learn_eval_correction = policy_.apply_eval_correction && !options_.restrict_searchmoves;
-    policy_.probe_mate3 = !options_.limit_strength &&
-                          (options_.node_limit == 0 || options_.node_limit > 512);
 }
 
 void SearchWorker::finish() {
@@ -367,28 +369,6 @@ bool SearchWorker::try_razoring(Position& position, SearchStack* ss, int depth,
     return false;
 }
 
-bool SearchWorker::try_mate_in_three(Position& position, SearchStack* ss, int depth,
-                                     int raw_static_eval, std::uint64_t key, bool tt_pv,
-                                     int& out_score) {
-    const int ply = ss->ply;
-    if (ply <= 0 || depth != 1 || !policy_.probe_mate3) return false;
-    CompactMove m3_move{};
-    const int mply = mate_prober::mate_in_three(position, ply, make_mate_hooks(), &m3_move);
-    if (aborted_) {
-        out_score = 0;
-        return true;
-    }
-    if (mply > 0) {
-        seldepth_ = std::max(seldepth_, ply + mply);
-        const int score = kMateScore - ply - mply;
-        store_tt(key, depth, ply, score, -kInfinity, kInfinity, m3_move, raw_static_eval,
-                 tt_pv && !options_.restrict_searchmoves);
-        out_score = score;
-        return true;
-    }
-    return false;
-}
-
 bool SearchWorker::try_null_move(Position& position, SearchStack* ss, int depth,
                                  int beta, int eval, bool cut_node,
                                  const TTProbeResult& tt_res,
@@ -486,7 +466,7 @@ int SearchWorker::compute_extension(Position& position, SearchStack* ss, int dep
     }
     if (single_evasion) return 1;
 
-    if (depth >= (iteration_depth_ >= 6 ? 6 : 7) && tt_res.hit && move == tt_res.tt_move &&
+    if (depth >= 7 && tt_res.hit && move == tt_res.tt_move &&
         tt_res.entry.depth >= depth - 3 && tt_res.entry.bound != BoundType::Upper &&
         !is_decisive_score(tt_res.tt_score)) {
         const SearchParams& params = eval_.params();
@@ -505,7 +485,7 @@ int SearchWorker::compute_extension(Position& position, SearchStack* ss, int dep
         if (aborted_) return 0;
 
         if (se_score < singular_beta) {
-            if (!pv_node && depth >= 8 && se_score < singular_beta - params.double_extension_margin &&
+            if (!pv_node && depth >= 5 && se_score < singular_beta - params.double_extension_margin &&
                 ply < iteration_depth_) {
                 return 2;
             }
@@ -521,6 +501,11 @@ int SearchWorker::compute_extension(Position& position, SearchStack* ss, int dep
         }
     }
     return 0;
+}
+
+// 履歴表に加える点数。深い探索で得た結果ほど重く扱う。
+constexpr int history_bonus(int depth) {
+    return std::min(1400, depth * depth * 24 + depth * 110);
 }
 
 int SearchWorker::compute_lmr(const LmrInput& in) const {
@@ -577,7 +562,10 @@ void SearchWorker::update_cutoff_stats(
     const MoveList& tried_quiets,
     const std::array<std::pair<CompactMove, int>, MoveList::kCapacity>& tried_captures,
     std::size_t tried_cap_count) {
-    const int bonus = std::min(2000, depth * depth * 24 + depth * 32);
+    // 先に試して beta を超えられなかった手は、並べ替えの誤りとして点数を下げる。
+    const int bonus = history_bonus(depth);
+    const int quiet_malus = bonus * 100 / 64;
+    const int capture_malus = bonus * 110 / 64;
     const int ply = ss->ply;
     const CompactMove p1 = (ss - 1)->current_move;
     const CompactMove p2 = (ss - 2)->current_move;
@@ -588,17 +576,28 @@ void SearchWorker::update_cutoff_stats(
         hist_.record_countermove(mover, p1, move);
         hist_.record_quiet(mover, ss->pawn_key, move, bonus, ply, p1, p2, p4);
         for (const CompactMove failed : tried_quiets) {
-            hist_.record_quiet(mover, ss->pawn_key, failed, -bonus, ply, p1, p2, p4);
+            hist_.record_quiet(mover, ss->pawn_key, failed, -quiet_malus, ply, p1, p2, p4);
         }
         for (std::size_t i = 0; i < tried_cap_count; ++i) {
-            hist_.record_capture(mover, tried_captures[i].first, tried_captures[i].second, -bonus / 2);
+            hist_.record_capture(mover, tried_captures[i].first, tried_captures[i].second,
+                                 -capture_malus);
         }
     } else if (captured != 0) {
         hist_.record_capture(mover, move, captured, bonus);
         for (std::size_t i = 0; i < tried_cap_count; ++i) {
-            hist_.record_capture(mover, tried_captures[i].first, tried_captures[i].second, -bonus / 2);
+            hist_.record_capture(mover, tried_captures[i].first, tried_captures[i].second,
+                                 -capture_malus);
         }
     }
+}
+
+// 置換表だけで beta を超えた局面でも、その静かな手の点数を上げておく。
+void SearchWorker::learn_from_tt_cutoff(const Position& position, const SearchStack* ss, int depth,
+                                        CompactMove tt_move) {
+    if (!tt_move.is_valid() || position.piece_at(tt_move.to()) != 0 || tt_move.is_promote()) return;
+    hist_.record_quiet(position.side_to_move(), position.pawn_key(), tt_move,
+                       history_bonus(depth) * 110 / 64, ss->ply, (ss - 1)->current_move,
+                       (ss - 2)->current_move, (ss - 4)->current_move);
 }
 
 int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int alpha, int beta,
@@ -639,7 +638,10 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
     const int original_alpha = alpha;
     const std::uint64_t key = tt_key(position, repeated_in_history);
     const TTProbeResult tt_res = probe_tt(key, depth, ply, alpha, beta, pv_node, has_excluded);
-    if (tt_res.cutoff) return tt_res.cutoff_score;
+    if (tt_res.cutoff) {
+        if (tt_res.cutoff_score >= beta) learn_from_tt_cutoff(position, ss, depth, tt_res.tt_move);
+        return tt_res.cutoff_score;
+    }
 
     const CompactMove tt_move = tt_res.tt_move;
     const bool tt_pv = pv_node || (tt_res.hit && tt_res.entry.tt_pv);
@@ -667,7 +669,10 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
                                                           (ss - 2)->current_move,
                                                           eval_.params().max_eval_correction),
                   -kDecisiveThreshold + 1, kDecisiveThreshold - 1);
-    if (!has_excluded) ss->static_eval = corrected_eval;
+    // 王手されている局面では 2 手前（同じ手番）の値を引き継ぎ、王手のあとでも形勢の変化を比べられるようにする。
+    if (!has_excluded) {
+        ss->static_eval = (in_check && ply >= 2) ? (ss - 2)->static_eval : corrected_eval;
+    }
 
     int eval = corrected_eval;
     if (!in_check && tt_res.hit && !is_decisive_score(tt_res.tt_score) &&
@@ -677,22 +682,15 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
         eval = tt_res.tt_score;
     }
 
-    int prev_eval = kTtNoEval;
-    if (!in_check) {
-        if ((ss - 2)->static_eval != kTtNoEval) prev_eval = (ss - 2)->static_eval;
-        else if ((ss - 4)->static_eval != kTtNoEval) prev_eval = (ss - 4)->static_eval;
-    }
-    const bool improving = !in_check && prev_eval != kTtNoEval && corrected_eval > prev_eval;
+    const int prev_eval = (ss - 2)->static_eval;
+    bool improving = !in_check && prev_eval != kTtNoEval && corrected_eval > prev_eval;
     const bool worsening = !in_check && prev_eval != kTtNoEval && corrected_eval < prev_eval;
 
-    // 事前枝刈り（RFP / 3 手詰 / Razoring / Null Move / ProbCut）
+    // 事前枝刈り（RFP / Razoring / Null Move / ProbCut）
     bool mate_threat = false;
     if (!has_excluded && !in_check) {
         int prune_score = 0;
         if (try_rfp(depth, beta, eval, pv_node, improving, tt_pv, prune_score)) {
-            return prune_score;
-        }
-        if (try_mate_in_three(position, ss, depth, raw_static_eval, key, tt_pv, prune_score)) {
             return prune_score;
         }
         if (try_razoring(position, ss, depth, alpha, eval, pv_node, prune_score)) {
@@ -707,6 +705,9 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
             return prune_score;
         }
     }
+
+    // 静的評価がすでに beta を十分に超えていれば、形勢がよくなっている局面と同じ基準で手を絞る。
+    if (!in_check && corrected_eval >= beta + eval_.params().improving_beta_margin) improving = true;
 
     const Color mover = position.side_to_move();
     const std::uint64_t pkey = position.pawn_key();
@@ -762,6 +763,8 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
             if (cut_node) node_lmr_r += (tt_pv ? 1024 : 1792) + (!tt_move.is_valid() ? 512 : 0);
             if (mate_threat) node_lmr_r -= 1024;
             if (tt_capture) node_lmr_r += 768;
+            // PV に近い局面で、置換表が alpha を超える見込みを示していれば慎重に減らす。
+            if (tt_pv && tt_res.hit && tt_res.tt_score > alpha) node_lmr_r -= 1400;
             full_lmr_r = node_lmr_r;
             if (is_special_quiet) full_lmr_r -= 1024;
             if (move.is_drop() &&
@@ -795,7 +798,7 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
                 const int lmp_limit =
                     (iteration_depth_ < kFullPruningIteration)
                         ? ((worsening ? 5 : 8) + depth * depth * (worsening ? 2 : 3))
-                        : ((3 + depth * depth) / ((improving || mate_threat) ? 1 : 2));
+                        : ((5 + depth * depth) / ((improving || mate_threat) ? 1 : 2));
                 const bool lmp_prune = quiet_count >= lmp_limit;
                 const bool futility_prune =
                     !mate_threat && options_.use_reverse_futility && !is_decisive_score(alpha) &&
@@ -814,7 +817,7 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
                         alpha;
                 const bool history_prune = iteration_depth_ >= kFullPruningIteration &&
                                            lmr_depth <= 5 && quiet_count >= 3 &&
-                                           history < -2000 * lmr_depth;
+                                           history < -3200 * lmr_depth;
                 if (lmp_prune || mono_futility) picker.skip_quiets();
                 if ((lmp_prune || futility_prune || history_prune) && !check_gives_check()) {
                     ++quiet_count;
@@ -825,6 +828,11 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
                 if (lmr_depth <= 7 && !check_gives_check() &&
                     !see_ge(position, move, -quiet_see_margin)) {
                     ++quiet_count;
+                    continue;
+                }
+                // 静かな王手は上の枝刈りを受けない代わりに、残り深さに見合わない駒損になるものを省く。
+                if (depth <= 7 && !mate_threat && check_gives_check() &&
+                    !see_ge(position, move, -params.check_see_per_depth * depth)) {
                     continue;
                 }
             } else {
@@ -852,13 +860,18 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
         // 延長（単一王手回避・Singular Extension）
         bool multi_cut = false;
         int multi_cut_score = 0;
-        const int extension = compute_extension(position, ss, depth, beta, move, pv_node, cut_node,
-                                                picker.is_single_evasion(), tt_res,
-                                                multi_cut, multi_cut_score);
+        int extension = compute_extension(position, ss, depth, beta, move, pv_node, cut_node,
+                                          picker.is_single_evasion(), tt_res,
+                                          multi_cut, multi_cut_score);
         if (aborted_) return 0;
         if (multi_cut) return multi_cut_score;
 
         const bool gives_check = check_gives_check();
+        // 駒損にならない王手は 1 手延長する（反復の深さより先では延長せず、王手の連続で深くなりすぎない）。
+        if (extension == 0 && gives_check && !has_excluded && ply < iteration_depth_ &&
+            see_ge(position, move, 0)) {
+            extension = 1;
+        }
         int check_see = move_see;
         if (depth >= 3 && gives_check && quiet_candidate && !in_check && !pv_node &&
             move_index >= 2) {
@@ -938,9 +951,8 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
     // 親の静かな手が fail-low させたら親に小さな履歴ボーナスを与える。
     if (!has_excluded && best_score <= original_alpha && depth >= 3 && ply >= 1 &&
         (ss - 1)->current_move.is_valid() && (ss - 1)->quiet) {
-        const int fail_low_bonus = std::min(1000, depth * depth * 12 + depth * 16);
         hist_.record_quiet(opposite(mover), (ss - 1)->pawn_key, (ss - 1)->current_move,
-                           fail_low_bonus, ply - 1, (ss - 2)->current_move, (ss - 3)->current_move,
+                           history_bonus(depth) / 2, ply - 1, (ss - 2)->current_move, (ss - 3)->current_move,
                            (ss - 5)->current_move);
     }
 
@@ -1070,11 +1082,21 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
         return best;
     }
 
+    // 窓の外でも実際に得た値を返す（fail-soft）。親は枝刈りと置換表の境界に、より正確な値を使える。
+    int best_score = in_check ? -kInfinity : stand_pat;
     if (!in_check) {
-        if (stand_pat >= beta) return stand_pat;
+        if (stand_pat >= beta) {
+            // 静的評価だけで beta を超えた結果も残す。同じ局面で評価関数を計算し直さずに済む。
+            if (!tt_hit) {
+                store_tt(key, tt_depth, ply, stand_pat, original_alpha, beta, CompactMove::none(),
+                         raw_qeval);
+            }
+            return stand_pat;
+        }
         alpha = std::max(alpha, stand_pat);
     }
 
+    const SearchParams& params = eval_.params();
     const bool include_quiet_checks = (!in_check && qply == 0 && !options_.use_qsearch_pruning);
     MovePicker qpicker(position, hist_, ply_scratch_[static_cast<std::size_t>(ply)].picker,
                        tt_move, ply, (ss - 1)->current_move, (ss - 2)->current_move,
@@ -1084,7 +1106,10 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
     bool qcheck_info_ready = false;
     CompactMove best_move{};
     int tried_evasions = 0;
+    int searched_moves = 0;
     bool any_move = false;
+    const int recapture_square =
+        (ss - 1)->current_move.is_valid() ? (ss - 1)->current_move.to() : -1;
 
     while (const auto cand = qpicker.next()) {
         any_move = true;
@@ -1096,16 +1121,18 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
         }
         const bool check = position.gives_check(move, qcheck_info);
         if (options_.use_qsearch_pruning && !in_check && (captured != 0 || move.is_promote())) {
-            if (!check) {
+            if (!check && !is_decisive_score(alpha)) {
                 const int gain = capture_promo_gain(captured, move.piece(), move.is_promote());
-                if (static_eval + gain + eval_.params().qsearch_futility_margin < alpha &&
-                    !is_decisive_score(alpha)) {
+                const int futility_value = static_eval + gain + params.qsearch_futility_margin;
+                if (futility_value < alpha) {
+                    best_score = std::max(best_score, futility_value);
                     continue;
                 }
-                if (!see_ge(position, move, 0)) continue;
-            } else if (qply >= 2 && !see_ge(position, move, 0)) {
-                continue;
+                // 最も有望な手を読んで足りなければ、残りは直前に動いた駒を取り返す手だけを読む。
+                if (searched_moves >= kMaxQuiescenceMoves && move.to() != recapture_square) continue;
             }
+            // 王手になる手も含め、駒損になる取り合いは読まない。
+            if (!see_ge(position, move, 0)) continue;
         }
         if (options_.use_qsearch_pruning && in_check && qply >= 1 && tried_evasions > 0 &&
             alpha > -kDecisiveThreshold && move.piece() != PieceType::King && !check &&
@@ -1123,7 +1150,9 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
         const int score = -quiescence(position, ss + 1, -beta, -alpha, qply + 1);
         position.undo_move(move);
         if (aborted_) return 0;
+        ++searched_moves;
 
+        best_score = std::max(best_score, score);
         if (score > alpha) {
             alpha = score;
             best_move = move;
@@ -1131,10 +1160,10 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
         if (alpha >= beta) break;
     }
 
-    if (!any_move) return in_check ? -kMateScore + ply : alpha;
-    store_tt(key, tt_depth, ply, alpha, original_alpha, beta, best_move, raw_qeval,
+    if (in_check && !any_move) return -kMateScore + ply;
+    store_tt(key, tt_depth, ply, best_score, original_alpha, beta, best_move, raw_qeval,
              pv_node && !options_.restrict_searchmoves);
-    return alpha;
+    return best_score;
 }
 
 MateProbeHooks SearchWorker::make_mate_hooks(bool report_root) {

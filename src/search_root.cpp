@@ -669,7 +669,7 @@ RootPass RootSearchController::search_root_pvs(SearchWorker& w,
                 !work_pos.gives_check(move)) {
                 const int r = lmr[static_cast<std::size_t>(std::min(depth, 63))]
                                  [std::min<std::size_t>(rel, 255)] -
-                              1024;
+                              1700;
                 reduction = std::clamp(r / 1024, 0, std::max(0, depth - 2));
             }
             score = w.search_root_move(work_pos, move, depth - reduction, alpha, alpha + 1);

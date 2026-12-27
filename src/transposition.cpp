@@ -10,6 +10,9 @@ namespace shogi {
 
 namespace {
 
+// 同じ局面の結果は、記録済みの方がこの手数より深くなければ新しい結果で置き換える。
+constexpr int kSameKeySlack = 4;
+
 std::size_t highest_power_of_two(std::size_t value) {
     std::size_t power = 1;
     while ((power << 1) != 0 && (power << 1) <= value) {
@@ -211,7 +214,7 @@ void TranspositionTable::store(const CompactTTEntry& entry) {
                 }
                 return;
             }
-        } else if (same_current.generation == gen && same_current.depth > entry.depth &&
+        } else if (same_current.generation == gen && same_current.depth > entry.depth + kSameKeySlack &&
                    entry.bound != BoundType::Exact) {
             return;
         }

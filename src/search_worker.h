@@ -172,7 +172,6 @@ private:
     struct NodePolicy {
         bool apply_eval_correction = true;
         bool learn_eval_correction = true;
-        bool probe_mate3 = true;
     };
 
     struct TTProbeResult {
@@ -215,8 +214,6 @@ private:
                            bool pv_node, bool has_excluded) const;
     bool try_rfp(int depth, int beta, int eval, bool pv_node, bool improving, bool tt_pv,
                  int& out_score) const;
-    bool try_mate_in_three(Position& position, SearchStack* ss, int depth, int raw_static_eval,
-                           std::uint64_t key, bool tt_pv, int& out_score);
     bool try_razoring(Position& position, SearchStack* ss, int depth, int alpha, int eval,
                       bool pv_node, int& out_score);
     bool try_null_move(Position& position, SearchStack* ss, int depth, int beta, int eval,
@@ -234,6 +231,8 @@ private:
                              const std::array<std::pair<CompactMove, int>, MoveList::kCapacity>& tried_captures,
                              std::size_t tried_cap_count);
 
+    void learn_from_tt_cutoff(const Position& position, const SearchStack* ss, int depth,
+                              CompactMove tt_move);
     int quiescence(Position& position, SearchStack* ss, int alpha, int beta, int qply = 0);
 
     void record_killer(SearchStack* ss, CompactMove move);

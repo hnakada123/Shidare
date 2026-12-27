@@ -1,6 +1,6 @@
 #pragma once
 
-// 通常探索用の短手数詰み確認モジュール（1 手詰・3 手詰・有界 N 手詰）。
+// 通常探索用の短手数詰み確認モジュール（1 手詰・有界 N 手詰）。
 // スタック MoveList + StateInfo のみで動作し、ノードごとのヒープ確保を行わない。
 
 #include <cstddef>
@@ -37,12 +37,6 @@ bool mate_in_one(Position& position,
                  const MateProbeHooks& hooks,
                  CompactMove* mating_move = nullptr,
                  MoveList* checks_out = nullptr);
-
-// 探索木内の深さ 1 向け高速有界 1/3 手詰判定。詰みありなら 1 または 3、なければ 0。
-int mate_in_three(Position& position,
-                  int ply,
-                  const MateProbeHooks& hooks,
-                  CompactMove* mating_move = nullptr);
 
 // 有界 max_ply 手以内の強制詰み探索（攻方手番）。
 bool find_forced_mate(const Position& position,

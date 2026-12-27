@@ -266,7 +266,7 @@ void SearchHistories::update_correction(const Position& position, CompactMove pr
     const int max_entry = max_corr * 16;
     const int weight = std::min(depth + 1, 16);
     const auto update_entry = [&](std::int16_t& entry) {
-        const int next = (entry * (256 - weight) + target * weight) / 256;
+        const int next = (entry * (128 - weight) + target * weight) / 128;
         entry = static_cast<std::int16_t>(std::clamp(next, -max_entry, max_entry));
     };
 
