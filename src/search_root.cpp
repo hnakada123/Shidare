@@ -109,6 +109,8 @@ void record_root_nodes(std::vector<std::uint64_t>& previous_nodes,
 
 struct RootPass {
     bool found = false;
+    bool partial = false;  // 反復の途中で中断したが、証明済みの最善手が得られている
+    ScoreBound bound = ScoreBound::Exact;  // best_score が下限しか示していなければ Lower
     int best_score = -kInfinity;
     std::size_t best_index = 0;
     CompactMove best_move{};
@@ -225,6 +227,7 @@ private:
                            const RootPass& pass,
                            int depth,
                            bool split);
+    void adopt_partial_iteration(SearchWorker& main_w, const RootPass& pass, int depth);
     bool observe_iteration_time(int depth,
                                 int best_score,
                                 int stable_iterations,
@@ -256,6 +259,7 @@ private:
     std::size_t worker_count_ = 1;
     bool lazy_smp_ = false;
     CompactMove fallback_{};
+    int partial_depth_ = 0;  // 中断した反復の結果を採用したときの、その反復の深さ
     int last_hashfull_ = 0;
     SearchResult result_;
 };
@@ -654,6 +658,7 @@ RootPass RootSearchController::search_root_pvs(SearchWorker& w,
         w.begin_root_move(work_pos, move, index);
         const std::uint64_t nodes_before = w.local_nodes();
         int score = 0;
+        int scout_score = -kInfinity;  // 最後まで終えた null window 探索が示した下限
         if (index == start_index) {
             score = w.search_root_move(work_pos, move, depth, alpha, beta);
         } else {
@@ -671,12 +676,23 @@ RootPass RootSearchController::search_root_pvs(SearchWorker& w,
             if (!w.aborted() && reduction > 0 && score > alpha) {
                 score = w.search_root_move(work_pos, move, depth, alpha, alpha + 1);
             }
+            if (!w.aborted() && score > alpha) scout_score = score;
             if (!w.aborted() && score > alpha && score < beta) {
                 score = w.search_root_move(work_pos, move, depth, alpha, beta);
             }
         }
         rm.nodes += w.local_nodes() - nodes_before;
-        if (w.aborted()) break;
+        if (w.aborted()) {
+            // 正確な値を求め直す途中で止まっても、これまでの最善手を上回ることは確かめてある。
+            if (scout_score > alpha) {
+                pass.found = true;
+                pass.bound = ScoreBound::Lower;
+                pass.best_score = scout_score;
+                pass.best_move = move;
+                pass.best_index = index;
+            }
+            break;
+        }
         rm.score = score;
         rm.bound = score <= alpha ? ScoreBound::Upper
                                   : (score >= beta ? ScoreBound::Lower : ScoreBound::Exact);
@@ -878,6 +894,8 @@ RootPass RootSearchController::run_aspiration_iteration(SearchWorker& main_w,
     AspirationWindow window = make_aspiration_window(
         options_, default_asp, depth, multi_pv_ == 1 ? result_.completed_depth : 0,
         result_.score_cp, 0);
+    RootPass proven;  // この反復で alpha を超えた最新の結果（中断時に採用する）
+    int fail_highs = 0;
     for (;;) {
         for (auto& rm : root_moves) {
             rm.score = -kInfinity;
@@ -886,10 +904,16 @@ RootPass RootSearchController::run_aspiration_iteration(SearchWorker& main_w,
         if (split) {
             pass = search_root_split(root_moves, depth, window.alpha, window.beta);
         } else {
-            pass = search_root_pvs(main_w, work_pos, root_moves, 0, depth, window.alpha,
+            // 窓の上端を超え続ける間は少し浅く読み、広げた窓で値を確かめるのを急ぐ。
+            const int search_depth = std::max(1, depth - std::min(fail_highs, 4));
+            pass = search_root_pvs(main_w, work_pos, root_moves, 0, search_depth, window.alpha,
                                    window.beta, options_.show_refutations);
             main_w.flush_nodes();
             last_hashfull_ = main_w.hashfull_permille();
+        }
+        if (pass.found && pass.best_score > window.alpha) {
+            proven = pass;
+            if (pass.best_score >= window.beta) proven.bound = ScoreBound::Lower;
         }
         if (main_w.aborted() || !pass.found || window.contains(pass.best_score)) break;
 
@@ -904,9 +928,20 @@ RootPass RootSearchController::run_aspiration_iteration(SearchWorker& main_w,
         info.hashfull_permille = last_hashfull_;
         info.pv = main_w.build_pv(root_, pass.best_move, pv_length(depth, pass.best_score));
         reporter_.emit(std::move(info));
+        // fail-high した手を先頭へ移し、広げた窓で最初に読み直す。
+        if (!split && pass.best_score >= window.beta && pass.best_index > 0) {
+            std::rotate(root_moves.begin(),
+                        root_moves.begin() + static_cast<std::ptrdiff_t>(pass.best_index),
+                        root_moves.begin() + static_cast<std::ptrdiff_t>(pass.best_index) + 1);
+            proven.best_index = 0;
+        }
+        fail_highs = pass.best_score >= window.beta ? fail_highs + 1 : 0;
         window.widen(pass.best_score);
     }
-    if (main_w.aborted()) pass.found = false;
+    if (main_w.aborted()) {
+        pass = proven;
+        pass.partial = true;
+    }
     return pass;
 }
 
@@ -975,6 +1010,28 @@ void RootSearchController::publish_iteration(SearchWorker& main_w,
     result_.pv = root_moves.front().pv;
 }
 
+// 中断した反復でも、窓の下限を超えると確かめた手があれば最善手として採用する。
+void RootSearchController::adopt_partial_iteration(SearchWorker& main_w, const RootPass& pass,
+                                                   int depth) {
+    if (!result_.has_best_move || result_.completed_depth <= 0) return;
+    partial_depth_ = depth;
+    result_.nodes = reported_nodes();
+    result_.elapsed_ms = shared_.time.elapsed_ms();
+    result_.best_move = pass.best_move.to_move();
+    result_.score_cp = pass.best_score;
+    result_.pv = main_w.build_pv(root_, pass.best_move, pv_length(depth, pass.best_score));
+    SearchInfo info;
+    info.depth = depth;
+    info.seldepth = main_w.seldepth();
+    info.hashfull_permille = last_hashfull_;
+    info.score_cp = pass.best_score;
+    info.score_bound = pass.bound;
+    info.nodes = result_.nodes;
+    info.elapsed_ms = result_.elapsed_ms;
+    info.pv = result_.pv;
+    reporter_.emit(std::move(info));
+}
+
 bool RootSearchController::observe_iteration_time(int depth,
                                                   int best_score,
                                                   int stable_iterations,
@@ -1038,6 +1095,10 @@ void RootSearchController::run_main_iterative(bool split) {
             pass = run_aspiration_iteration(main_w, work_pos, root_moves, depth, split);
         }
         if (!pass.found) break;
+        if (pass.partial) {
+            adopt_partial_iteration(main_w, pass, depth);
+            break;
+        }
 
         stable_iterations = (previous_best == pass.best_move) ? (stable_iterations + 1) : 0;
         const int score_drop = result_.completed_depth > 0 ? (previous_score - pass.best_score) : 0;
@@ -1091,11 +1152,16 @@ void RootSearchController::run_lazy_helper(std::size_t worker_index) {
             options_, default_asp, depth, completed, last_score,
             static_cast<int>((worker_index % 3) * 15));
         RootPass pass;
+        RootPass proven;  // この反復で alpha を超えた最新の結果（中断時に投票へ使う）
         for (;;) {
             pass = search_root_pvs(helper, work_pos, root_moves, 0, depth, window.alpha, window.beta,
                                    false);
+            if (pass.found && pass.best_score > window.alpha) proven = pass;
             if (helper.aborted() || !pass.found || window.contains(pass.best_score)) break;
             window.widen(pass.best_score);
+        }
+        if (helper.aborted() && proven.found) {
+            helper.set_lazy_result({depth, proven.best_move, proven.best_score});
         }
         if (helper.aborted() || !pass.found) break;
 
@@ -1136,11 +1202,12 @@ void RootSearchController::run_lazy_smp() {
 }
 
 void RootSearchController::vote_lazy_results() {
+    const int main_depth = std::max(result_.completed_depth, partial_depth_);
     std::vector<LazyVote> votes;
     votes.reserve(worker_count_);
     if (result_.has_best_move && result_.completed_depth > 0) {
         votes.push_back({CompactMove::from_move(result_.best_move), result_.score_cp,
-                         result_.completed_depth});
+                         main_depth});
     }
     for (std::size_t i = 1; i < worker_count_; ++i) {
         const auto& c = worker(i).lazy_result();
@@ -1154,7 +1221,7 @@ void RootSearchController::vote_lazy_results() {
         select_lazy_vote(votes, main_worker().eval().params().smp_vote_offset);
     const LazyVote& chosen = votes[chosen_index];
     if (result_.has_best_move && chosen.move == CompactMove::from_move(result_.best_move) &&
-        chosen.depth <= result_.completed_depth) {
+        chosen.depth <= main_depth) {
         return;
     }
     result_.best_move = chosen.move.to_move();

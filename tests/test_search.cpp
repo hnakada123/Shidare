@@ -293,6 +293,46 @@ TEST_CASE(search_root_options_and_callbacks) {
     CHECK(opt_default.aspiration_window_cp.has_value() && *opt_default.aspiration_window_cp == 30);
 }
 
+TEST_CASE(search_interrupted_iteration_result) {
+    // 反復の途中で止まったときは、その反復で最善手を上回ると確かめた手だけを採用する。
+    // どこで止まっても、最後に通知した読み筋と返す手・評価値が一致していなければならない。
+    int adopted = 0;
+    Search search(4);
+    for (const char* sfen : {"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+                             "lnsg2snl/1r3k1p1/p1ppppg1p/9/9/2P3R2/P2PPPP1P/1SG1K1S2/LN3G1NL b B3Pbp 25",
+                             "ln1gk2nl/1rs3gs1/2pppp1pp/p4bp2/9/PP7/1GPPPPP1P/1B2G1SR1/LNS1K2NL b 2P 23",
+                             "ln1g2snl/2s2k3/p1ppppg1p/9/9/6P2/PP1PPP2P/2G1K4/LNS2GSNL b RB2Prb3p 27"}) {
+        Position root;
+        CHECK(root.set_sfen(sfen));
+        for (std::uint64_t nodes = 600; nodes <= 4000; nodes += 170) {
+            SearchOptions options;
+            options.node_limit = nodes;
+            CHECK(search.clear_hash());
+            search.clear_learning();
+            std::atomic_bool stop{false};
+            std::vector<SearchInfo> lines;
+            const auto result = search.find_best_move(root, options, stop, [&](const SearchInfo& info) {
+                if (info.has_score && !info.pv.empty()) lines.push_back(info);
+            });
+            CHECK(result.has_best_move && root.is_legal_move(result.best_move));
+            CHECK(!lines.empty());
+            if (lines.empty()) continue;
+            const std::string best = root.move_to_usi(result.best_move);
+            CHECK_EQ(result.pv.substr(0, result.pv.find(' ')), best);
+            if (lines.back().pv == result.pv) CHECK_EQ(lines.back().score_cp, result.score_cp);
+            const auto complete = std::find_if(lines.rbegin(), lines.rend(), [&](const SearchInfo& info) {
+                return info.depth == result.completed_depth && info.score_bound == ScoreBound::Exact;
+            });
+            if (complete == lines.rend() || complete->pv.substr(0, complete->pv.find(' ')) == best) continue;
+            // 最後まで読み終えた反復と違う手を返すのは、次の反復で上回った手だけ。
+            ++adopted;
+            CHECK_EQ(lines.back().depth, result.completed_depth + 1);
+            CHECK_EQ(lines.back().pv, result.pv);
+        }
+    }
+    CHECK(adopted > 0);
+}
+
 TEST_CASE(search_evaluation_revision_isolation) {
     // Evaluation revisions and strength-limit nonces have distinct namespaces.
     // A first limited search after a model change must not read deep normal TT.
