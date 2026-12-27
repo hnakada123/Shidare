@@ -29,7 +29,7 @@ flowchart LR
   - `work/training/`: 自己対局データ（`.sdata`）、各世代・各実験のモデル（`shidare_v3_*.nnue`）、ゲート対局の記録（`gate_*`・`confirm_*`・`final_*`）
   - `work/models/`: 採用したモデル（現在は蒸留モデル `shidare_v3_distill_512.nnue`。以前の `shidare_v3_gen2b_td35_512.nnue` と `shidare_v3_gen2a_final_512.nnue` も併存）。1 ファイル 100 MB を超えて Git に入らないので、GitHub のモデル用リリース（プレリリース。現在はタグ `nnue-distill`、旧版 `nnue-gen2b-td35`・`nnue-gen2a-final`）にも置き、名前と SHA-256 を `tools/nnue_models.json` に記録している。clone しただけの PC では `tools/fetch_model.py` で取得する（§8 ステップ 4）
   - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`・`midgame-verify/`・`gen2b-today/`）
-  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。`v1.0.0`・`v1.0.1` は Gen 2A 最終モデルを同梱（`v1.0.1` から Windows / macOS 対応）、`v1.0.2` は Gen 2B-TD35 モデルを同梱（2026-12-07 に Linux 版を先行公開、Windows / macOS 版は後日追加予定）。`v1.0.0` 差し替え前の ZIP は `work/release/superseded-v1.0.0/` に残している
+  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。`v1.0.0`・`v1.0.1` は Gen 2A 最終モデルを同梱（`v1.0.1` から Windows / macOS 対応）、`v1.0.2` は Gen 2B-TD35 モデルを同梱（2026-12-07 に Linux 版を先行公開、Windows / macOS 版は後日追加予定）、`v1.0.7` からは蒸留モデル `shidare_v3_distill_512` を同梱。`v1.0.0` 差し替え前の ZIP は `work/release/superseded-v1.0.0/` に残している
   - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
   - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON が指す学習ファイルは、現在の `work/training/` で同名のファイルを参照する
 

@@ -180,7 +180,7 @@ python3 tools/fetch_model.py      # Windows では py tools\fetch_model.py
 setoption name EvalFile value /path/to/Shidare/work/models/shidare_v3_distill_512.nnue
 ```
 
-形式は Gen 2B と同じなので、v1.0.6 でも読み込める。v1.0.6 の配布 ZIP に入っている評価関数は Gen 2B-TD35 である。
+形式は Gen 2B と同じなので、v1.0.6 でも読み込める。配布 ZIP に入っている評価関数は、v1.0.2 から v1.0.6 までが Gen 2B-TD35、v1.0.7 からがこのモデルである。
 
 ## ローカルの実験記録
 
