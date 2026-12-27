@@ -2,7 +2,7 @@
   "adopted": "shidare_v3_distill_512",
   "models": {
     "shidare_v3_distill_512": {
-      "description": "蒸留モデル（これまでに学習した 7 モデルの平均と浅い探索の値を目標に、Gen 2B-TD35 から追加学習。自己対局と自作の評価関数・探索だけを使用）",
+      "description": "蒸留モデル（これまでに学習した 7 モデルの平均と浅い探索の値を目標に、Gen 2B-TD35 から追加学習。過去の学習データには、外部エンジンの対局と評価値から作った Gen 0 の約 1,535 万局面を含む）",
       "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-distill/",
       "files": {
         "shidare_v3_distill_512.nnue": "2c216882b3b373ef683def677918268667d3e522477f75792b716c5cd20562c3",
@@ -10,7 +10,7 @@
       }
     },
     "shidare_v3_gen2b_td35_512": {
-      "description": "Gen 2B-TD35 モデル（全7世代 3,835 万局面 × Retrace TD(λ) td_blend=0.35・5エポック+SWA-4、100% 権利クリーン自己対局）",
+      "description": "Gen 2B-TD35 モデル（全7世代 3,835 万局面 × Retrace TD(λ) td_blend=0.35・5エポック+SWA-4。うち Gen 0 の約 1,535 万局面は外部エンジンの対局と評価値から作成、Gen 1A 以降は自己対局）",
       "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-gen2b-td35/",
       "files": {
         "shidare_v3_gen2b_td35_512.nnue": "fdb036730cf801c29de3afa78e40f43195a73f20db4e9cd08892c176f0b07f65",

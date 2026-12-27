@@ -8,5 +8,7 @@ Shidare 自己生成定跡の出典と配布条件
 定跡ファイル: shidare_book.db
 定跡 SHA-256: a3e8993a6c9fd2bd84f4afeef0a0eed015127503ac353801fc47f60363511f9f
 
-この定跡は外部棋譜および第三者評価関数を使用しておらず、Shidare プロジェクト自身の成果物として
-リポジトリの LICENSE（GNU General Public License v3.0）の下で再配布されます。
+この定跡は Shidare プロジェクトの成果物として、リポジトリの LICENSE
+（GNU General Public License v3.0）の下で再配布されます。生成に外部棋譜は使用していません。
+探索に使った NNUE の学習データには、外部エンジンの対局と評価値から作った初期データ
+（Gen 0、約 1,535 万局面）が含まれます。

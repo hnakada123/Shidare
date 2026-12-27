@@ -11,6 +11,13 @@ def build_rights_documents(report, output_db):
     eval_sha = report.get('eval_sha256') or 'builtin-hce'
     today = date.today().isoformat()
 
+    # 公開している NNUE はどれも、外部エンジンで作った Gen 0 のデータを学習に使っている。
+    nnue_origin, scope_eval = [], 'searched with the handcrafted evaluation'
+    if report.get('eval_file'):
+        nnue_origin = ['探索に使った NNUE の学習データには、外部エンジンの対局と評価値から作った初期データ',
+                       '（Gen 0、約 1,535 万局面）が含まれます。']
+        scope_eval = 'searched with a Shidare NNUE whose Gen 0 training data came from an external engine'
+
     if is_shidare_only:
         notice = '\n'.join([
             'Shidare 自己生成定跡の出典と配布条件',
@@ -23,8 +30,9 @@ def build_rights_documents(report, output_db):
             f'定跡ファイル: {output_db.name}',
             f'定跡 SHA-256: {report["book_sha256"]}',
             '',
-            'この定跡は外部棋譜および第三者評価関数を使用しておらず、Shidare プロジェクト自身の成果物として',
-            'リポジトリの LICENSE（GNU General Public License v3.0）の下で再配布されます。',
+            'この定跡は Shidare プロジェクトの成果物として、リポジトリの LICENSE',
+            '（GNU General Public License v3.0）の下で再配布されます。生成に外部棋譜は使用していません。',
+            *nnue_origin,
             '',
         ])
         redistribution = {
@@ -35,7 +43,7 @@ def build_rights_documents(report, output_db):
             'book_sha256': report['book_sha256'],
             'engine_sha256': report['engine_sha256'],
             'eval_sha256': report.get('eval_sha256'),
-            'scope': 'Shidare self-generated opening book (zero external corpus, zero external eval)',
+            'scope': f'Shidare self-generated opening book (no external game records; {scope_eval})',
             'permission_evidence_url': 'LICENSE',
             'permission_text': ('Generated exclusively by Shidare using its own evaluation function '
                                 'without external game records; distributed under Shidare GPL-3.0 LICENSE.'),

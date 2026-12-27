@@ -240,7 +240,7 @@ go mate 5000</code></pre>
         <p class="eyebrow">自己対局と検証</p>
         <h2 id="training-title">NNUE 強化学習</h2>
         <p>NNUE は、玉の位置やほかの駒の配置、持駒から、手番側がどれくらい有利かを見積もる<a href="neural-network.html">ニューラルネットワーク</a>です。一手ごとに変化した部分だけを更新できるので、探索中に多くの局面を評価できます。</p>
-        <p>Shidare 同士の対局では、今の NNUE を使って先を読み、指し手を選びます。次の NNUE が同じ深さまで読まずに形勢を見積もれるよう、探索で得た評価値と実際の勝敗を教材にします。比較対局で採用したモデルを次の自己対局に使い、これを世代ごとに繰り返します。</p>
+        <p>Shidare 同士の対局では、今の NNUE を使って先を読み、指し手を選びます。次の NNUE が同じ深さまで読まずに形勢を見積もれるよう、探索で得た評価値と実際の勝敗を教材にします。比較対局で採用したモデルを次の自己対局に使い、これを世代ごとに繰り返します。ただし、最初の世代（Gen 0）の約 1,535 万局面は、自己対局ではなく外部エンジンの対局と評価値から作りました。</p>
         <p>学習は開発時に行います。配布版で対局しても、手元の評価関数は書き換わりません。</p>
         <a href="nnue.html">NNUE とは？　初手を比べて仕組みを知る →</a>
       </div>
@@ -293,7 +293,7 @@ go mate 5000</code></pre>
       <li>棋力や段級位は、外部の対局基準に対して校正していません。棋力設定の段級位も目安です。</li>
       <li>リポジトリからビルドした <code>build/shidare</code> の横には <code>eval/</code> がないため、そのままでは HCE で動きます。</li>
       <li>NNUE のファイル形式は Shidare 独自の <code>SHIDNN01</code> です。他のエンジン向けの評価関数をそのまま <code>EvalFile</code> に指定することはできません。</li>
-      <li>同梱の定跡（<code>book/shidare_book.db</code>）は外部棋譜を使わず Shidare 自身の NNUE 探索と Minimax 後退解析のみで生成した先後非対称のナロー定跡です（出典と配布条件は <code>book/NOTICE.txt</code> を参照）。</li>
+      <li>同梱の定跡（<code>book/shidare_book.db</code>）は外部棋譜を使わず Shidare 自身の NNUE 探索と Minimax 後退解析のみで生成した先後非対称のナロー定跡です（NNUE の学習データには、外部エンジンの対局と評価値から作った Gen 0 を含みます。出典と配布条件は <code>book/NOTICE.txt</code> を参照）。</li>
       <li>USI には引き分けを返す <code>bestmove</code> がないため、千日手や持将棋で終局と判定した局面では <code>bestmove resign</code> を返します。</li>
     </ul>
     <ul class="link-grid">
