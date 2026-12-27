@@ -835,7 +835,7 @@ class EngineTests(unittest.TestCase):
     def test_debug_and_movestogo_time_allocation(self):
         self.assertFalse(any('debug ' in line for line in self.engine.ready()))
         self.engine.send('debug on\nposition startpos')
-        for moves, expected in ((1, 60000), (10, 6000), (30, 2000), (0, 2000), (-2, 2000)):
+        for moves, expected in ((1, 60000), (10, 6000), (30, 2000), (0, 1500), (-2, 1500)):
             self.engine.send(f'go btime 60000 wtime 60000 movestogo {moves} nodes 1')
             lines = self.engine.until('bestmove ')
             self.assertTrue(any(f'debug search time_limit_ms {expected} ' in line for line in lines), lines)

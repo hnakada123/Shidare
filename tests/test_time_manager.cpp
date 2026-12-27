@@ -26,16 +26,28 @@ SearchOptions with_allocation(const TimeAllocation& allocation) {
 }  // namespace
 
 TEST_CASE(time_manager_allocation) {
-    // 持ち時間 + 加算: 残り 60 秒を 20 手で割り、加算 1 秒を足す。上限は目標の 3 倍。
+    // 持ち時間 + 加算: 残り 60 秒を 40 手で割り、加算 1 秒を足す。上限は目標の 3 倍。
     {
         ClockInput clock;
         clock.remaining_ms = 60000;
         clock.increment_ms = 1000;
         const auto allocation = allocate_time(clock, TimeSettings{});
-        CHECK_EQ(allocation.soft_ms, 3000);
-        CHECK_EQ(allocation.hard_ms, 9000);
+        CHECK_EQ(allocation.soft_ms, 2500);
+        CHECK_EQ(allocation.hard_ms, 7500);
         CHECK(allocation.adaptive);
         CHECK(!allocation.byoyomi_only);
+    }
+    // 持ち時間 + 秒読み: 残り 60 秒を 40 手で割り、秒読み 10 秒を足して通信の余裕を引く。
+    {
+        ClockInput clock;
+        clock.remaining_ms = 60000;
+        clock.byoyomi_ms = 10000;
+        TimeSettings settings;
+        settings.network_delay_ms = 100;
+        const auto allocation = allocate_time(clock, settings);
+        CHECK_EQ(allocation.soft_ms, 11400);
+        CHECK_EQ(allocation.hard_ms, 34200);
+        CHECK(allocation.adaptive);
     }
     // 秒読みだけ: 通信の余裕 40ms を引いた値を目標と上限の両方に使う。
     {

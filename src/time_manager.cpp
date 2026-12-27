@@ -13,8 +13,8 @@ TimeAllocation allocate_time(const ClockInput& clock, const TimeSettings& settin
     const std::int64_t remaining = std::max(0, clock.remaining_ms);
     const std::int64_t increment = std::max(0, clock.increment_ms);
     const std::int64_t byoyomi = std::max(0, clock.byoyomi_ms);
-    const int min_horizon = (increment > 0 || byoyomi > 0) ? 20 : 24;
-    const int default_horizon = std::clamp(30 - std::max(0, clock.ply - 16) / 6, min_horizon, 30);
+    const int min_horizon = (increment > 0 || byoyomi > 0) ? 28 : 32;
+    const int default_horizon = std::clamp(40 - std::max(0, clock.ply - 16) / 6, min_horizon, 40);
     const auto slice = remaining > 0 ? std::max<std::int64_t>(
         remaining / (clock.moves_to_go > 0 ? clock.moves_to_go : default_horizon), 50) : 0;
     const auto soft_target = std::max<std::int64_t>(
