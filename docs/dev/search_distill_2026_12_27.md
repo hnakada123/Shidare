@@ -4,7 +4,9 @@
 
 強さの大部分は探索の改良（約 +260）で、評価関数を作り直した分が約 +80。
 
-比較の相手は、変更前の `e5f6f6f`（v1.0.6）と採用中の `shidare_v3_gen2b_td35_512.nnue`。新しい評価関数の学習には外部エンジンの評価値も指し手も使わず、自己対局の棋譜と自作の評価関数・探索だけを使った。
+新しい評価関数 `shidare_v3_distill_512.nnue` は 2026-12-28 に採用した。
+
+比較の相手は、変更前の `e5f6f6f`（v1.0.6）と、それまで採用していた `shidare_v3_gen2b_td35_512.nnue`。新しい評価関数の学習には外部エンジンの評価値も指し手も使わず、自己対局の棋譜と自作の評価関数・探索だけを使った。
 
 ## 結果
 
@@ -166,13 +168,19 @@
 
 ## 使い方
 
-新しい評価関数は Git 管理外の `work/experiments/search-20261227/shidare_v3_distill_512.nnue` にある。
+採用した評価関数は、GitHub のモデル用リリース [`nnue-distill`](https://github.com/hnakada123/Shidare/releases/tag/nnue-distill) に置いた。リポジトリ直下で次を実行すると、`work/models/` に入る。
 
-```text
-setoption name EvalFile value /path/to/Shidare/work/experiments/search-20261227/shidare_v3_distill_512.nnue
+```bash
+python3 tools/fetch_model.py      # Windows では py tools\fetch_model.py
 ```
 
-形式は Gen 2B と同じなので、変更前の実行ファイルでも読み込める。`tools/nnue_models.json` の採用モデルは Gen 2B のままで、配布するにはモデルのリリースとハッシュの登録が別に必要。
+使うときは、`EvalFile` にそのファイルを指定する。
+
+```text
+setoption name EvalFile value /path/to/Shidare/work/models/shidare_v3_distill_512.nnue
+```
+
+形式は Gen 2B と同じなので、v1.0.6 でも読み込める。v1.0.6 の配布 ZIP に入っている評価関数は Gen 2B-TD35 である。
 
 ## ローカルの実験記録
 
