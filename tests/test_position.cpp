@@ -632,6 +632,57 @@ TEST_CASE(position_search_history) {
           std::equal(buffer.begin(), buffer.end(), tactical.begin()));
 }
 
+TEST_CASE(position_repetition_filter) {
+    // 過去の局面キーの要約で走査を省いても、毎回すべて遡る判定と結果が変わらないことを確かめる。
+    const auto appeared_before = [](const Position& position) {
+        const StateInfo* const now = position.state();
+        if (!now->has_history_entry || now->plies_from_null < 4) return false;
+        const StateInfo* p = now;
+        while (!p->null_boundary) {
+            const StateInfo* const reply = p->previous;
+            if (reply == nullptr || !reply->has_history_entry || reply->null_boundary) break;
+            p = reply->previous;
+            if (p == nullptr || !p->has_history_entry) break;
+            if (p->position_key == now->position_key) return true;
+        }
+        return false;
+    };
+    std::mt19937 rng(20261227);
+    int repeated_count = 0;
+    std::vector<StateInfo> states(160);
+    for (int game = 0; game < 60; ++game) {
+        Position position;
+        CHECK(position.set_sfen(game % 2 == 0 ? "4k4/9/9/9/9/9/9/9/4K4 b - 1"
+                                              : "4k4/4r4/9/9/9/9/9/4R4/4K4 b - 1"));
+        const int game_plies = static_cast<int>(rng() % 120);
+        std::size_t depth = 0;
+        for (int ply = 0; ply < 240 && depth < states.size(); ++ply) {
+            const auto moves = position.generate_legal_moves();
+            if (moves.empty()) break;
+            // 前半は対局の手順、後半は探索の手順として積み、ときどき null move をはさむ。
+            if (ply < game_plies) {
+                CHECK(position.do_move(moves[rng() % moves.size()]));
+            } else if (rng() % 16 == 0 && !position.side_to_move_in_check()) {
+                position.do_null_move(states[depth++]);
+            } else {
+                position.do_move(CompactMove::from_move(moves[rng() % moves.size()]), states[depth++]);
+            }
+            bool repeated = false;
+            position.search_terminal_status(static_cast<int>(depth), repeated);
+            const bool expected = appeared_before(position);
+            CHECK_EQ(repeated, expected);
+            repeated_count += expected ? 1 : 0;
+            if (rng() % 32 == 0) {
+                const Position copy = position;
+                bool copy_repeated = false;
+                copy.search_terminal_status(static_cast<int>(depth), copy_repeated);
+                CHECK_EQ(copy_repeated, expected);
+            }
+        }
+    }
+    CHECK(repeated_count > 100);
+}
+
 TEST_CASE(position_perpetual_search_history) {
     struct Case {
         const char* sfen;

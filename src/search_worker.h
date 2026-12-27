@@ -273,6 +273,7 @@ private:
     SearchEvaluator eval_{};
     std::vector<PlyScratch> ply_scratch_;
     std::vector<PlyScratch> singular_scratch_;
+    MateProbeHooks mate_hooks_;  // ノードごとに std::function を作り直さない
     CompletedIteration lazy_result_{};
 };
 

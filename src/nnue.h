@@ -113,12 +113,18 @@ struct alignas(64) NnueAccumulator {
     DirtyPiece dirty{};
 };
 
-struct NnueFinnyEntry {
+// 玉の位置ごとに直近の盤面を覚えておき、差分だけでアキュムレーターを作り直す（Finny table）。
+struct NnueRefreshBoard {
+    std::array<std::int8_t, kSquareCount> board{};      // 視点・左右反転で正規化した駒種
+    std::array<std::int8_t, kSquareCount> raw_board{};  // 同じ局面の盤面そのまま（変化した升を探す）
+    std::array<std::array<std::uint8_t, 8>, 2> hands{};
+    std::int8_t raw_mirror = -1;  // raw_board を記録したときの左右反転。-1 は未記録
+    bool initialized = false;
+};
+
+struct NnueFinnyEntry : NnueRefreshBoard {
     alignas(32) std::array<std::int16_t, kNnueV3MaxL1> ft{};
     alignas(32) std::array<std::int32_t, kNnueV3Buckets> psqt{};
-    std::array<std::int8_t, kSquareCount> board{};
-    std::array<std::array<std::uint8_t, 8>, 2> hands{};
-    bool initialized = false;
 };
 
 struct NnueFinnyCache {
@@ -200,9 +206,7 @@ private:
     void refresh_side_finny(const Position& position, Color perspective,
                             std::int16_t* dst_ft, std::int32_t* dst_psqt,
                             std::int16_t* entry_ft, std::int32_t* entry_psqt,
-                            std::array<std::int8_t, kSquareCount>& entry_board,
-                            std::array<std::array<std::uint8_t, 8>, 2>& entry_hands,
-                            bool& entry_initialized) const;
+                            NnueRefreshBoard& entry) const;
     void apply_delta_raw(const std::int16_t* src_ft, const std::int32_t* src_psqt,
                          std::int16_t* dst_ft, std::int32_t* dst_psqt,
                          const int* added, int n_add, const int* removed, int n_sub) const;
@@ -216,6 +220,8 @@ private:
     std::unique_ptr<NnueV3Parameters> v3_;
     std::uint32_t content_crc32_ = 0;
     std::array<AlignedBuffer<std::int8_t>, kNnueV3Buckets> v3_fc1_packed_;
+    // fc1 の積和を 16 bit のまま何かたまりまで足しても桁あふれしないか（6・4・1、読み込み時に確かめる）。
+    std::array<int, kNnueV3Buckets> v3_fc1_group_{};
     std::array<AlignedBuffer<std::int8_t>, kNnueV3Buckets> v3_fc2_packed_;
 };
 
@@ -247,12 +253,6 @@ private:
         DirtyPiece dirty{};
     };
 
-    struct FinnyMeta {
-        std::array<std::int8_t, kSquareCount> board{};
-        std::array<std::array<std::uint8_t, 8>, 2> hands{};
-        bool initialized = false;
-    };
-
     void allocate_for_l1(int l1_half);
     void invalidate_all();
     int resolve_alias_ply(int ply) const;
@@ -280,7 +280,7 @@ private:
         return finny_psqt_.data() +
                (static_cast<std::size_t>(side) * kNnueV3KingBuckets + static_cast<std::size_t>(bucket)) * kNnueV3Buckets;
     }
-    FinnyMeta& finny_meta(int side, int bucket) noexcept {
+    NnueRefreshBoard& finny_meta(int side, int bucket) noexcept {
         return finny_meta_[static_cast<std::size_t>(side) * kNnueV3KingBuckets + static_cast<std::size_t>(bucket)];
     }
 
@@ -290,7 +290,7 @@ private:
     std::vector<SlotMeta> slots_;
     AlignedBuffer<std::int16_t> stack_ft_;
     AlignedBuffer<std::int32_t> stack_psqt_;
-    std::vector<FinnyMeta> finny_meta_;
+    std::vector<NnueRefreshBoard> finny_meta_;
     AlignedBuffer<std::int16_t> finny_ft_;
     AlignedBuffer<std::int32_t> finny_psqt_;
 };

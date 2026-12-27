@@ -34,6 +34,10 @@ public:
 
     void emit(SearchInfo info, bool include_details = false);
 
+    // 次の定期通知の時刻を過ぎたか（置換表の使用率など、通知用の集計を省くための事前確認）。
+    bool heartbeat_due(int elapsed_ms) const {
+        return elapsed_ms >= next_heartbeat_ms_.load(std::memory_order_relaxed);
+    }
     void maybe_emit_heartbeat(int elapsed_ms,
                               int depth,
                               int seldepth,

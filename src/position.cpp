@@ -589,6 +589,13 @@ void Position::do_move(CompactMove move, StateInfo& next_st, DirtyPiece* dirty) 
     next_st.null_depth = prev->null_depth;
     next_st.null_boundary = false;
     next_st.has_history_entry = true;
+    const StateInfo* same_side = (prev->has_history_entry && !prev->null_boundary) ? prev->previous : nullptr;
+    if (same_side != nullptr && same_side->has_history_entry) {
+        next_st.earlier_keys = same_side->earlier_keys;
+        next_st.earlier_keys.insert(same_side->position_key);
+    } else {
+        next_st.earlier_keys.clear();
+    }
     const int opp_king = find_king(side_to_move_);
     next_st.checkers =
         (opp_king >= 0) ? attackers_to(opp_king, opposite(side_to_move_)) : Bitboard{};
@@ -619,6 +626,7 @@ void Position::do_null_move(StateInfo& next_st) {
     next_st.checkers_valid = true;
     next_st.null_boundary = true;
     next_st.has_history_entry = true;
+    next_st.earlier_keys.clear();
     next_st.previous = prev;
     st_ = &next_st;
 }
@@ -757,6 +765,7 @@ TerminalStatus Position::repetition_status(int search_ply, bool* repeated_in_his
     if (!st_->has_history_entry || st_->plies_from_null < 4) return {};
 
     const std::uint64_t cur_key = st_->position_key;
+    if (!st_->earlier_keys.may_contain(cur_key)) return {};
     int occurrences = 1;
     bool search_loop = false;
     const StateInfo* match_node = nullptr;
@@ -1119,6 +1128,34 @@ Bitboard Position::attackers_to(int square, Color by, const Bitboard& occupied) 
         ((bb[type_index(PieceType::Dragon)] | king) &
          attacks::step_attackers_mask(square, PieceType::Dragon, by));
     return steps | slider_attackers_to(square, by, occupied);
+}
+
+Bitboard Position::attackers_to(int square, const Bitboard& occupied) const {
+    const auto& black = piece_bb_[0];
+    const auto& white = piece_bb_[1];
+    const auto both = [&](PieceType type) { return black[type_index(type)] | white[type_index(type)]; };
+    Bitboard steps =
+        ((both(PieceType::Horse) | both(PieceType::King)) &
+         attacks::step_attackers_mask(square, PieceType::Horse, Color::Black)) |
+        ((both(PieceType::Dragon) | both(PieceType::King)) &
+         attacks::step_attackers_mask(square, PieceType::Dragon, Color::Black));
+    for (const Color by : {Color::Black, Color::White}) {
+        const auto& bb = piece_bb_[color_index(by)];
+        const Bitboard golds =
+            bb[type_index(PieceType::Gold)] | bb[type_index(PieceType::ProPawn)] |
+            bb[type_index(PieceType::ProLance)] | bb[type_index(PieceType::ProKnight)] |
+            bb[type_index(PieceType::ProSilver)];
+        steps |= (bb[type_index(PieceType::Pawn)] & attacks::step_attackers_mask(square, PieceType::Pawn, by)) |
+                 (bb[type_index(PieceType::Knight)] & attacks::step_attackers_mask(square, PieceType::Knight, by)) |
+                 (bb[type_index(PieceType::Silver)] & attacks::step_attackers_mask(square, PieceType::Silver, by)) |
+                 (golds & attacks::step_attackers_mask(square, PieceType::Gold, by));
+    }
+    Bitboard candidates = aligned_sliders(square, Color::Black) | aligned_sliders(square, Color::White);
+    while (candidates.any()) {
+        const int from = candidates.pop_lsb();
+        if ((attacks::between_bb(square, from) & occupied).none()) steps.set(from);
+    }
+    return steps;
 }
 
 Bitboard Position::attackers_to(int square, Color by) const {

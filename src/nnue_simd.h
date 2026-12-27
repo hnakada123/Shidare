@@ -46,7 +46,8 @@ inline int tzcnt_u32(unsigned x) {
 
 inline void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt, int l1, int buckets,
                               const std::int16_t* ft_w, const std::int32_t* psqt_w,
-                              const int* added, int n_add, const int* removed, int n_sub) {
+                              const int* added, int n_add, const int* removed, int n_sub,
+                              std::int16_t* ft_copy = nullptr) {
 #if defined(__AVX2__)
     for (int j = 0; j < l1; j += 64) {
         __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ft + j));
@@ -71,6 +72,12 @@ inline void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt, int l1, int 
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j + 16), r1);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j + 32), r2);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j + 48), r3);
+        if (ft_copy != nullptr) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j), r0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j + 16), r1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j + 32), r2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j + 48), r3);
+        }
     }
     __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(psqt));
     for (int i = 0; i < n_add; ++i) {
@@ -95,6 +102,7 @@ inline void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt, int l1, int 
         const std::int32_t* pw = psqt_w + static_cast<std::size_t>(removed[i]) * buckets;
         for (int b = 0; b < buckets; ++b) psqt[b] -= pw[b];
     }
+    if (ft_copy != nullptr) std::copy_n(ft, l1, ft_copy);
 #endif
 }
 
@@ -269,7 +277,43 @@ inline void maddubs_accumulate(__m256i (&acc)[OutDim / 8], __m256i in, const std
     }
 }
 
-template <int OutDim>
+// 入力 4 バイトのかたまり 1 個ぶんの積和が、16 bit レーンで取りうる絶対値の上限（入力は 0..127）。
+inline int max_abs_i16_chunk_sum(const std::int8_t* packed_w, int chunks, int out_dim) {
+    int bound = 0;
+    for (int i = 0; i < chunks * out_dim * 2; ++i) {
+        const int w0 = packed_w[i * 2];
+        const int w1 = packed_w[i * 2 + 1];
+        bound = std::max({bound, std::max(w0, 0) + std::max(w1, 0), std::max(-w0, 0) + std::max(-w1, 0)});
+    }
+    return bound * 127;
+}
+
+// Count 個のかたまりを 16 bit のまま足し合わせてから 32 bit へ広げる。乗算命令の数を減らせる。
+// Count 個ぶんの上限が 32767 以下のときだけ使えば、1 個ずつ広げる計算と結果は完全に一致する。
+template <int OutDim, int Count>
+inline void maddubs_accumulate_group(__m256i (&acc)[OutDim / 8], const std::uint32_t* in_u32,
+                                     const std::uint16_t* idx, const std::int8_t* packed_w,
+                                     __m256i ones16) {
+    constexpr int kRegs = OutDim / 8;
+    constexpr std::size_t kChunkStride = static_cast<std::size_t>(OutDim) * 4;
+    __m256i sum[kRegs];
+    for (int g = 0; g < Count; ++g) {
+        const std::size_t k = idx[g];
+        const __m256i in = _mm256_set1_epi32(static_cast<int>(in_u32[k]));
+        const std::int8_t* w = packed_w + k * kChunkStride;
+        for (int r = 0; r < kRegs; ++r) {
+            const __m256i prod =
+                _mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + r * 32)));
+            sum[r] = (g == 0) ? prod : _mm256_add_epi16(sum[r], prod);
+        }
+    }
+    for (int r = 0; r < kRegs; ++r) {
+        acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(sum[r], ones16));
+    }
+}
+
+// Group: 16 bit のまま足し合わせてよいかたまりの数（1 なら常に安全）。
+template <int OutDim, int Group = 1>
 inline unsigned sparse_affine_crelu_idx(const std::uint32_t* in_u32, const std::uint16_t* nnz_idx,
                                         int nnz_count, const std::int32_t* bias,
                                         const std::int8_t* packed_w, std::uint32_t* out_u32) {
@@ -286,7 +330,11 @@ inline unsigned sparse_affine_crelu_idx(const std::uint32_t* in_u32, const std::
     }
 
     int i = 0;
-    if constexpr (OutDim == 32) {
+    if constexpr (Group > 1) {
+        for (; i + Group <= nnz_count; i += Group) {
+            maddubs_accumulate_group<OutDim, Group>(acc, in_u32, nnz_idx + i, packed_w, ones16);
+        }
+    } else if constexpr (OutDim == 32) {
         for (; i + 1 < nnz_count; i += 2) {
             const int k0 = nnz_idx[i];
             const int k1 = nnz_idx[i + 1];
@@ -317,6 +365,20 @@ inline unsigned sparse_affine_crelu_idx(const std::uint32_t* in_u32, const std::
         mask |= (m << (g * 8));
     }
     return mask;
+}
+
+// 重みから求めた group（6・4・1）に合う計算を選ぶ。どれを選んでも結果は同じ。
+template <int OutDim>
+inline unsigned sparse_affine_crelu(const std::uint32_t* in_u32, const std::uint16_t* nnz_idx,
+                                    int nnz_count, const std::int32_t* bias,
+                                    const std::int8_t* packed_w, std::uint32_t* out_u32, int group) {
+    if (group >= 6) {
+        return sparse_affine_crelu_idx<OutDim, 6>(in_u32, nnz_idx, nnz_count, bias, packed_w, out_u32);
+    }
+    if (group >= 4) {
+        return sparse_affine_crelu_idx<OutDim, 4>(in_u32, nnz_idx, nnz_count, bias, packed_w, out_u32);
+    }
+    return sparse_affine_crelu_idx<OutDim, 1>(in_u32, nnz_idx, nnz_count, bias, packed_w, out_u32);
 }
 
 inline std::int32_t dot_i16_32_hsum(__m256i x0, __m256i x1, const std::int16_t* weights) {

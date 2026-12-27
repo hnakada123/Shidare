@@ -66,6 +66,10 @@ NnueModel::NnueModel(std::unique_ptr<NnueV3Parameters> v3, std::uint32_t content
                 }
             }
         }
+#if defined(__AVX2__)
+        const int chunk_bound = nnue_simd::max_abs_i16_chunk_sum(fc1_dst, fc1_chunks, l2);
+        v3_fc1_group_[b] = chunk_bound * 6 <= 32767 ? 6 : (chunk_bound * 4 <= 32767 ? 4 : 1);
+#endif
         const std::size_t fc2_bytes = static_cast<std::size_t>(kNnueV3L3) * l2;
         v3_fc2_packed_[b].allocate(fc2_bytes);
         std::int8_t* fc2_dst = v3_fc2_packed_[b].data();
@@ -185,22 +189,21 @@ void NnueModel::refresh_side_raw(const Position& position, Color perspective,
 void NnueModel::refresh_side_finny(const Position& position, Color perspective,
                                    std::int16_t* dst_ft, std::int32_t* dst_psqt,
                                    std::int16_t* entry_ft, std::int32_t* entry_psqt,
-                                   std::array<std::int8_t, kSquareCount>& entry_board,
-                                   std::array<std::array<std::uint8_t, 8>, 2>& entry_hands,
-                                   bool& entry_initialized) const {
+                                   NnueRefreshBoard& entry) const {
     const int l1 = v3_->l1_half;
     const int king = position.find_king(perspective);
     bool mirror = false;
     const int bucket = v3_king_bucket(king, perspective, mirror);
     const int base = bucket * kNnueV3FeaturesPerKing;
 
-    if (!entry_initialized) {
+    if (!entry.initialized) {
         std::copy_n(v3_->ft_bias.data(), l1, entry_ft);
         std::fill_n(entry_psqt, kNnueV3Buckets, 0);
-        entry_board.fill(0);
-        entry_hands[0].fill(0);
-        entry_hands[1].fill(0);
-        entry_initialized = true;
+        entry.board.fill(0);
+        entry.hands[0].fill(0);
+        entry.hands[1].fill(0);
+        entry.raw_mirror = -1;
+        entry.initialized = true;
     }
 
     int added[256];
@@ -209,20 +212,34 @@ void NnueModel::refresh_side_finny(const Position& position, Color perspective,
     int n_sub = 0;
 
     // 変換後マス（oriented + mirrored）で正規化するため、左右対称の玉位置でも 46 バケットを共有できる。
-    for (int sq = 0; sq < kSquareCount; ++sq) {
+    const std::array<std::int8_t, kSquareCount>& board = position.board();
+    const auto update_square = [&](int sq) {
         const int tsq = transform_square(sq, perspective, mirror);
-        const std::int8_t old_tag = entry_board[tsq];
-        const std::int8_t new_tag = finny_board_tag(position.piece_at(sq), perspective);
-        if (old_tag != new_tag) {
-            if (old_tag != 0) {
-                removed[n_sub++] = base + (int(old_tag) - 1) * kSquareCount + tsq;
-            }
-            if (new_tag != 0) {
-                added[n_add++] = base + (int(new_tag) - 1) * kSquareCount + tsq;
-            }
-            entry_board[tsq] = new_tag;
+        const std::int8_t old_tag = entry.board[static_cast<std::size_t>(tsq)];
+        const std::int8_t new_tag = finny_board_tag(board[static_cast<std::size_t>(sq)], perspective);
+        if (old_tag == new_tag) return;
+        if (old_tag != 0) removed[n_sub++] = base + (int(old_tag) - 1) * kSquareCount + tsq;
+        if (new_tag != 0) added[n_add++] = base + (int(new_tag) - 1) * kSquareCount + tsq;
+        entry.board[static_cast<std::size_t>(tsq)] = new_tag;
+    };
+    if (entry.raw_mirror == static_cast<std::int8_t>(mirror)) {
+        // 向きが前回と同じなら、盤面を 8 升ずつ比べて変化のあった所だけ処理する。
+        constexpr int kWord = static_cast<int>(sizeof(std::uint64_t));
+        int start = 0;
+        for (; start + kWord <= kSquareCount; start += kWord) {
+            std::uint64_t now = 0;
+            std::uint64_t before = 0;
+            std::memcpy(&now, board.data() + start, sizeof(now));
+            std::memcpy(&before, entry.raw_board.data() + start, sizeof(before));
+            if (now == before) continue;
+            for (int sq = start; sq < start + kWord; ++sq) update_square(sq);
         }
+        for (; start < kSquareCount; ++start) update_square(start);
+    } else {
+        for (int sq = 0; sq < kSquareCount; ++sq) update_square(sq);
     }
+    entry.raw_board = board;
+    entry.raw_mirror = static_cast<std::int8_t>(mirror);
 
     const int hand_base = base + 27 * kSquareCount;
     for (int rel = 0; rel < 2; ++rel) {
@@ -230,23 +247,21 @@ void NnueModel::refresh_side_finny(const Position& position, Color perspective,
         const int owner_off = (rel == 0) ? 0 : 38;
         for (int t = 1; t <= 7; ++t) {
             const auto pt = static_cast<PieceType>(t);
-            const int old_cnt = entry_hands[rel][t];
+            const int old_cnt = entry.hands[rel][t];
             const int new_cnt = std::min(position.hand_count(owner, pt), kHandLimits[t]);
             if (old_cnt != new_cnt) {
                 const int slot_base = hand_base + owner_off + kHandOffsets[t];
                 for (int s = old_cnt; s < new_cnt; ++s) added[n_add++] = slot_base + s;
                 for (int s = new_cnt; s < old_cnt; ++s) removed[n_sub++] = slot_base + s;
-                entry_hands[rel][t] = static_cast<std::uint8_t>(new_cnt);
+                entry.hands[rel][t] = static_cast<std::uint8_t>(new_cnt);
             }
         }
     }
 
-    if (n_add > 0 || n_sub > 0) {
-        nnue_simd::ft_update_inplace(entry_ft, entry_psqt, l1, kNnueV3Buckets,
-                                     v3_->ft_weights.data(), v3_->psqt_weights.data(),
-                                     added, n_add, removed, n_sub);
-    }
-    std::copy_n(entry_ft, l1, dst_ft);
+    // キャッシュの更新と書き出しを 1 回の走査で済ませる。
+    nnue_simd::ft_update_inplace(entry_ft, entry_psqt, l1, kNnueV3Buckets,
+                                 v3_->ft_weights.data(), v3_->psqt_weights.data(),
+                                 added, n_add, removed, n_sub, dst_ft);
     std::copy_n(entry_psqt, kNnueV3Buckets, dst_psqt);
 }
 
@@ -306,7 +321,7 @@ void NnueModel::refresh(const Position& position, NnueAccumulator& accumulator, 
             refresh_side_finny(position, perspective,
                                accumulator.v3_ft[side].data(), accumulator.v3_psqt[side].data(),
                                entry.ft.data(), entry.psqt.data(),
-                               entry.board, entry.hands, entry.initialized);
+                               entry);
         } else {
             refresh_side_raw(position, perspective,
                              accumulator.v3_ft[side].data(), accumulator.v3_psqt[side].data());
@@ -344,7 +359,7 @@ void NnueModel::update(const Position& after, const Move& move, int captured_pie
                 refresh_side_finny(after, perspective,
                                    child.v3_ft[side].data(), child.v3_psqt[side].data(),
                                    entry.ft.data(), entry.psqt.data(),
-                                   entry.board, entry.hands, entry.initialized);
+                                   entry);
             } else {
                 refresh_side_raw(after, perspective,
                                  child.v3_ft[side].data(), child.v3_psqt[side].data());
@@ -468,11 +483,12 @@ int NnueModel::evaluate_raw(const Position& position,
         : nnue_simd::activate_and_extract_nnz<false>(stm_ft, nstm_ft, l1, l1_u32, nnz_idx);
 
     alignas(32) std::uint32_t fc1_u32[kNnueV3MaxL2 / 4];
-    const unsigned fc1_mask = (l2 == 32)
-        ? nnue_simd::sparse_affine_crelu_idx<32>(l1_u32, nnz_idx, nnz_count,
-                                                 bk.fc1_bias.data(), v3_fc1_packed_[bucket].data(), fc1_u32)
-        : nnue_simd::sparse_affine_crelu_idx<64>(l1_u32, nnz_idx, nnz_count,
-                                                 bk.fc1_bias.data(), v3_fc1_packed_[bucket].data(), fc1_u32);
+    const int fc1_group = v3_fc1_group_[bucket];
+    const unsigned fc1_mask =
+        (l2 == 32) ? nnue_simd::sparse_affine_crelu<32>(l1_u32, nnz_idx, nnz_count, bk.fc1_bias.data(),
+                                                        v3_fc1_packed_[bucket].data(), fc1_u32, fc1_group)
+                   : nnue_simd::sparse_affine_crelu<64>(l1_u32, nnz_idx, nnz_count, bk.fc1_bias.data(),
+                                                        v3_fc1_packed_[bucket].data(), fc1_u32, fc1_group);
 
     const std::int32_t nn_sum = nnue_simd::sparse_fc2_and_fc3(
         fc1_u32, fc1_mask, bk.fc2_bias.data(), v3_fc2_packed_[bucket].data(),

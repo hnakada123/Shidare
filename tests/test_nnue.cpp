@@ -347,6 +347,35 @@ TEST_CASE(nnue_v3_max_width_scalar_parity) {
     CHECK_EQ(model->evaluate(game, accumulator), model->evaluate_v3_scalar(game, accumulator));
 }
 
+TEST_CASE(nnue_v3_fc1_grouping_never_saturates) {
+    // fc1 の重みの大きさに応じて 16 bit のまま足し合わせる個数が変わる。
+    // 入力も重みも最大の組み合わせで、境目の前後の値がスカラー計算と一致するかを確かめる。
+    const Position game = random_game(777, 80);
+    for (const int magnitude : {20, 21, 22, 31, 32, 33, 127}) {
+        NnueV3Parameters params = random_v3_parameters(kNnueV3DefaultL1);
+        std::fill(params.ft_weights.begin(), params.ft_weights.end(), std::int16_t{0});
+        std::fill(params.ft_bias.begin(), params.ft_bias.end(), std::int16_t{2047});
+        std::mt19937 rng(static_cast<unsigned>(magnitude));
+        for (auto& bucket : params.buckets) {
+            const std::size_t inputs = bucket.fc1_weights.size() / static_cast<std::size_t>(params.l2);
+            for (std::size_t i = 0; i < bucket.fc1_weights.size(); ++i) {
+                // 出力 0 は全部正、出力 1 は全部負、残りは符号を混ぜる。
+                const std::size_t output = i / inputs;
+                const bool positive = output == 0 || (output != 1 && (rng() & 1U) != 0);
+                bucket.fc1_weights[i] = static_cast<std::int8_t>(positive ? magnitude : -magnitude);
+            }
+        }
+        std::string error;
+        const auto model = NnueModel::create_v3(std::move(params), error);
+        CHECK_MSG(model != nullptr, error);
+        if (!model) continue;
+        NnueAccumulator accumulator;
+        model->refresh(game, accumulator, nullptr);
+        CHECK_MSG(model->evaluate(game, accumulator) == model->evaluate_v3_scalar(game, accumulator),
+                  "magnitude=" + std::to_string(magnitude));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // v4（SCReLU 2*l1_half -> l2 -> 32 -> 1）
 

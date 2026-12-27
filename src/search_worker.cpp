@@ -44,7 +44,8 @@ inline int score_from_tt(int score, int ply) {
 
 SearchWorker::SearchWorker()
     : ply_scratch_(static_cast<std::size_t>(kMaxDepth) + 2),
-      singular_scratch_(static_cast<std::size_t>(kMaxDepth) + 2) {}
+      singular_scratch_(static_cast<std::size_t>(kMaxDepth) + 2),
+      mate_hooks_(make_mate_hooks()) {}
 
 void SearchWorker::start(const StartParams& params) {
     options_ = *params.options;
@@ -202,7 +203,7 @@ void SearchWorker::maybe_report_progress(int elapsed_ms) {
     }
 
     // 定期 USI 進捗通知は worker 0 のみに限定する（補助ワーカーからの誤出力を根絶）。
-    if (worker_index_ == 0 && shared_->reporter != nullptr) {
+    if (worker_index_ == 0 && shared_->reporter != nullptr && shared_->reporter->heartbeat_due(elapsed_ms)) {
         shared_->reporter->maybe_emit_heartbeat(
             elapsed_ms, iteration_depth_, seldepth_, current_nodes(), hashfull_permille(),
             current_move_, current_move_number_);
@@ -602,6 +603,10 @@ void SearchWorker::update_cutoff_stats(
 
 int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int alpha, int beta,
                           bool allow_null, bool cut_node) {
+    const bool has_excluded = ss->excluded_move.is_valid();
+    if (!has_excluded) ss->saw_repetition = false;
+    if (depth <= 0) return quiescence(position, ss, alpha, beta);
+
     const int ply = ss->ply;
     current_ply_ = ply;
     seldepth_ = std::max(seldepth_, ply);
@@ -609,9 +614,6 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
         aborted_ = true;
         return 0;
     }
-
-    const bool has_excluded = ss->excluded_move.is_valid();
-    if (!has_excluded) ss->saw_repetition = false;
 
     bool repeated_in_history = false;
     const TerminalStatus terminal = position.search_terminal_status(ply, repeated_in_history);
@@ -623,7 +625,6 @@ int SearchWorker::negamax(Position& position, SearchStack* ss, int depth, int al
         return terminal_score(terminal, ply);
     }
     if (ply >= kMaxDepth) return eval_.evaluate(position, ply);
-    if (depth <= 0) return quiescence(position, ss, alpha, beta);
 
     count_node();
     const bool in_check = position.side_to_move_in_check();
@@ -1038,7 +1039,7 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
 
     if (qply == 0 && (in_check || stand_pat < beta || beta >= kDecisiveThreshold)) {
         CompactMove mate{};
-        if (mate_prober::mate_in_one(position, make_mate_hooks(), &mate)) {
+        if (mate_prober::mate_in_one(position, mate_hooks_, &mate)) {
             const int score = kMateScore - ply - 1;
             store_tt(key, 0, ply, score, -kInfinity, kInfinity, mate);
             return score;

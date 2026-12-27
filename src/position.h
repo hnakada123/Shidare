@@ -22,6 +22,26 @@ namespace notation {
 bool parse_sfen(std::string_view sfen, Position& out, bool tsume);
 }  // namespace notation
 
+// 局面キーの集合の要約（Bloom filter）。「含まれない」という答えだけが確実。
+class PositionKeyFilter {
+public:
+    void insert(std::uint64_t key) {
+        word(key) |= bit(key);
+        word(key >> 9) |= bit(key >> 9);
+    }
+    bool may_contain(std::uint64_t key) const {
+        return (words_[(key >> 6) & 7U] & bit(key)) != 0 &&
+               (words_[(key >> 15) & 7U] & bit(key >> 9)) != 0;
+    }
+    void clear() { words_.fill(0); }
+
+private:
+    static std::uint64_t bit(std::uint64_t key) { return 1ULL << (key & 63U); }
+    std::uint64_t& word(std::uint64_t key) { return words_[(key >> 6) & 7U]; }
+
+    std::array<std::uint64_t, 8> words_{};
+};
+
 // 探索・着手 1 手分の状態チェーンノード（スタック上に確保しヒープ確保ゼロで do_move / undo_move できる）。
 struct StateInfo {
     std::uint64_t position_key = 0;
@@ -38,6 +58,8 @@ struct StateInfo {
     bool null_boundary = false;
     bool has_history_entry = false;
     const StateInfo* previous = nullptr;
+    // 2 手前・4 手前…と遡って到達できる局面のキー。千日手の走査を省けるかの判定に使う。
+    PositionKeyFilter earlier_keys{};
 };
 
 // make_move / unmake_move・make_search_move / unmake_search_move の公開互換 Undo 情報。
@@ -137,6 +159,7 @@ public:
     Color side_to_move() const { return side_to_move_; }
     int ply_count() const { return ply_count_; }
     int piece_at(int square) const { return static_cast<int>(board_[static_cast<std::size_t>(square)]); }
+    const std::array<std::int8_t, kSquareCount>& board() const { return board_; }
     std::uint64_t position_key() const { return st_->position_key; }
     std::uint64_t board_key() const { return st_->board_key; }
     std::uint64_t pawn_key() const { return st_->pawn_key; }
@@ -167,6 +190,8 @@ public:
     Bitboard attacks_from(int from, PieceType type, Color color, const Bitboard& occupied) const;
     Bitboard attackers_to(int square, Color by) const;
     Bitboard attackers_to(int square, Color by, const Bitboard& occupied) const;
+    // 両者の駒をまとめて調べる。
+    Bitboard attackers_to(int square, const Bitboard& occupied) const;
     Bitboard slider_attackers_to(int square, Color by, const Bitboard& occupied) const;
     Bitboard aligned_sliders(int square, Color by) const;
     Bitboard check_targets(PieceType landing_type,

@@ -24,7 +24,7 @@ void NnueEvalState::allocate_for_l1(int l1_half) {
     slots_.assign(max_slots, SlotMeta{});
     stack_ft_.allocate(max_slots * 2 * static_cast<std::size_t>(l1_half));
     stack_psqt_.allocate(max_slots * 2 * static_cast<std::size_t>(kNnueV3Buckets));
-    finny_meta_.assign(2 * static_cast<std::size_t>(kNnueV3KingBuckets), FinnyMeta{});
+    finny_meta_.assign(2 * static_cast<std::size_t>(kNnueV3KingBuckets), NnueRefreshBoard{});
     finny_ft_.allocate(2 * static_cast<std::size_t>(kNnueV3KingBuckets) * static_cast<std::size_t>(l1_half));
     finny_psqt_.allocate(2 * static_cast<std::size_t>(kNnueV3KingBuckets) * static_cast<std::size_t>(kNnueV3Buckets));
 }
@@ -65,11 +65,11 @@ void NnueEvalState::refresh(const Position& position, int ply) {
         const int king = position.find_king(perspective);
         bool mirror = false;
         const int bucket = NnueModel::v3_king_bucket(king, perspective, mirror);
-        FinnyMeta& fm = finny_meta(side, bucket);
+        NnueRefreshBoard& fm = finny_meta(side, bucket);
         model_->refresh_side_finny(position, perspective,
                                    slot_ft(ply, side), slot_psqt(ply, side),
                                    finny_ft(side, bucket), finny_psqt(side, bucket),
-                                   fm.board, fm.hands, fm.initialized);
+                                   fm);
         slot.king_square[side] = king;
         slot.computed[side] = true;
     }
@@ -145,11 +145,11 @@ void NnueEvalState::ensure_computed(const Position& position, int ply) {
             const int king = position.find_king(perspective);
             bool mirror = false;
             const int bucket = NnueModel::v3_king_bucket(king, perspective, mirror);
-            FinnyMeta& fm = finny_meta(side, bucket);
+            NnueRefreshBoard& fm = finny_meta(side, bucket);
             model_->refresh_side_finny(position, perspective,
                                        slot_ft(target, side), slot_psqt(target, side),
                                        finny_ft(side, bucket), finny_psqt(side, bucket),
-                                       fm.board, fm.hands, fm.initialized);
+                                       fm);
             slots_[static_cast<std::size_t>(target)].king_square[side] = king;
             slots_[static_cast<std::size_t>(target)].computed[side] = true;
             continue;

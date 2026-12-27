@@ -329,6 +329,9 @@ class MoveList {
 public:
     static constexpr std::size_t kCapacity = 600;
 
+    // 探索ノードごとに作るため、使わない要素は初期化しない。
+    MoveList() noexcept {}
+
     void clear() noexcept { size_ = 0; }
     void push_back(CompactMove move) noexcept {
         if (size_ < kCapacity) moves_[size_++] = move;
@@ -343,7 +346,9 @@ public:
     const CompactMove& operator[](std::size_t i) const noexcept { return moves_[i]; }
 
 private:
-    std::array<CompactMove, kCapacity> moves_{};
+    union {
+        std::array<CompactMove, kCapacity> moves_;
+    };
     std::size_t size_ = 0;
 };
 
