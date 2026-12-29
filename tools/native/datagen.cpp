@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <fstream>
@@ -29,6 +30,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -62,6 +64,11 @@ struct DatagenConfig {
     int draw_adjudicate_cp = 15;
     int draw_adjudicate_count = 12;
     double random_move_prob = 0.0;
+    double softmax_prob = 0.0;
+    int softmax_max_ply = 60;
+    int softmax_multipv = 4;
+    double softmax_temp = 35.0;
+    int softmax_margin = 90;
     double record_prob = 1.0;
     std::optional<double> endgame_record_prob;
     int max_qsearch_gap = 0;
@@ -163,6 +170,33 @@ const std::vector<OptionSpec>& option_table() {
          set_int_at_least(&DatagenConfig::draw_adjudicate_count, 1)},
         {"--random-move-prob", "P", "Exploration move probability before --min-record-ply (default 0.0)",
          set_value(&DatagenConfig::random_move_prob, [](const std::string& t) { return std::stod(t); })},
+        {"--softmax-prob", "P", "Native teacher: temperature-softmax MultiPV branch probability (default 0.0)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             std::size_t end = 0;
+             const double p = std::stod(text, &end);
+             if (end != text.size() || !(p >= 0.0 && p <= 1.0)) return false;
+             cfg.softmax_prob = p;
+             return true;
+         }},
+        {"--softmax-max-ply", "N", "Max ply for --softmax-prob branching (default 60)",
+         set_int_at_least(&DatagenConfig::softmax_max_ply, 0)},
+        {"--softmax-multipv", "K", "MultiPV width for --softmax-prob branching (2..16, default 4)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             const int k = std::stoi(text);
+             if (k < 2 || k > 16) return false;
+             cfg.softmax_multipv = k;
+             return true;
+         }},
+        {"--softmax-temp", "T", "Softmax temperature in cp for branching (>= 1.0, default 35.0)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             std::size_t end = 0;
+             const double temp = std::stod(text, &end);
+             if (end != text.size() || !(temp >= 1.0)) return false;
+             cfg.softmax_temp = temp;
+             return true;
+         }},
+        {"--softmax-margin", "CP", "Max cp drop from best move allowed in softmax branching (default 90)",
+         set_int_at_least(&DatagenConfig::softmax_margin, 0)},
         {"--seed", "S", "RNG seed (default 20260101)",
          set_value(&DatagenConfig::seed, [](const std::string& t) { return std::stoull(t); })},
         {"--append", nullptr, "Append to an existing output .sdata file",
@@ -217,7 +251,7 @@ int parse_args(int argc, char** argv, DatagenConfig& cfg) {
         }
     }
     if (cfg.output_path.empty()) return 2;
-    if ((cfg.max_qsearch_gap > 0 || !cfg.opponent_eval_file.empty()) &&
+    if ((cfg.max_qsearch_gap > 0 || !cfg.opponent_eval_file.empty() || cfg.softmax_prob > 0.0) &&
         !cfg.usi_teacher_path.empty()) {
         std::cerr << "Native-only options cannot be combined with --usi-teacher\n";
         return 2;
@@ -228,12 +262,18 @@ int parse_args(int argc, char** argv, DatagenConfig& cfg) {
 
 using TeacherResult = shogi::native_tools::UsiAnalysisResult;
 
+struct SoftmaxCandidate {
+    shogi::Move move{};
+    int score_cp = 0;
+};
+
 class Teacher {
 public:
     virtual ~Teacher() = default;
     virtual void new_game() = 0;
     virtual TeacherResult analyze(const shogi::Position& position, const std::string& position_command,
                                   bool quick) = 0;
+    virtual std::vector<SoftmaxCandidate> analyze_multipv(const shogi::Position&, int) { return {}; }
     virtual bool failed() const { return false; }
 };
 
@@ -263,6 +303,53 @@ public:
         result.exact = result.has_move && !result.decisive && (!verify_scores_ || found.completed_depth > 0);
         result.terminal = found.terminal;
         return result;
+    }
+
+    std::vector<SoftmaxCandidate> analyze_multipv(const shogi::Position& position, int multipv) override {
+        const auto legal = position.generate_legal_moves();
+        const int target_k = std::min(multipv, static_cast<int>(legal.size()));
+        if (target_k < 2) return {};
+
+        shogi::SearchOptions opts = play_;
+        opts.multi_pv = target_k;
+        opts.node_limit = std::max<std::uint64_t>(1000, (play_.node_limit * 2) / 3);
+        stop_.store(false, std::memory_order_relaxed);
+
+        int current_depth = 0;
+        std::vector<std::optional<SoftmaxCandidate>> stage(static_cast<std::size_t>(target_k));
+        std::vector<SoftmaxCandidate> settled;
+
+        search_.find_best_move(position, opts, stop_, [&](const shogi::SearchInfo& info) {
+            if (!info.has_score || info.depth <= 0 || info.multipv < 1 || info.multipv > target_k) return;
+            if (info.depth != current_depth) {
+                current_depth = info.depth;
+                std::fill(stage.begin(), stage.end(), std::nullopt);
+            }
+            if (info.score_bound != shogi::ScoreBound::Exact ||
+                shogi::Search::is_decisive_score(info.score_cp) || info.pv.empty()) {
+                return;
+            }
+            const std::size_t sp = info.pv.find(' ');
+            const std::string_view first_tok =
+                sp == std::string::npos ? std::string_view(info.pv) : std::string_view(info.pv).substr(0, sp);
+            const auto parsed = position.parse_usi_move(first_tok);
+            if (!parsed.has_value()) return;
+            stage[static_cast<std::size_t>(info.multipv - 1)] = SoftmaxCandidate{*parsed, info.score_cp};
+
+            bool all_ready = true;
+            for (const auto& item : stage) {
+                if (!item.has_value()) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (all_ready) {
+                settled.clear();
+                settled.reserve(static_cast<std::size_t>(target_k));
+                for (const auto& item : stage) settled.push_back(*item);
+            }
+        });
+        return settled;
     }
 
 private:
@@ -379,6 +466,7 @@ struct Totals {
     std::atomic<std::uint64_t> black_wins{0};
     std::atomic<std::uint64_t> draws{0};
     std::atomic<std::uint64_t> white_wins{0};
+    std::atomic<std::uint64_t> softmax_branches{0};
     std::atomic<std::uint64_t> next_game_id{0};
     std::array<std::uint64_t, shogi::kNnueV3Buckets> recorded_buckets{};
     std::chrono::steady_clock::time_point start;
@@ -479,6 +567,7 @@ private:
 
             shogi::Move played = result.move;
             bool random_move = false;
+            bool softmax_branched = false;
             if (cfg_.random_move_prob > 0.0 && pos.ply_count() < cfg_.min_record_ply &&
                 !pos.is_in_check(pos.side_to_move()) && uniform_(rng_) < cfg_.random_move_prob) {
                 const auto legal = pos.generate_legal_moves();
@@ -486,8 +575,43 @@ private:
                     played = legal[rng_() % legal.size()];
                     random_move = true;
                 }
+            } else if (cfg_.softmax_prob > 0.0 && pos.ply_count() < cfg_.softmax_max_ply &&
+                       result.exact && !result.decisive && !pos.is_in_check(pos.side_to_move()) &&
+                       uniform_(rng_) < cfg_.softmax_prob) {
+                const auto cands = active_teacher.analyze_multipv(pos, cfg_.softmax_multipv);
+                if (cands.size() >= 2) {
+                    int best_sc = cands.front().score_cp;
+                    for (const auto& c : cands) best_sc = std::max(best_sc, c.score_cp);
+                    std::vector<const SoftmaxCandidate*> eligible;
+                    std::vector<double> weights;
+                    double sum_w = 0.0;
+                    for (const auto& c : cands) {
+                        if (c.score_cp + cfg_.softmax_margin < best_sc) continue;
+                        const double w =
+                            std::exp(static_cast<double>(c.score_cp - best_sc) / cfg_.softmax_temp);
+                        eligible.push_back(&c);
+                        weights.push_back(w);
+                        sum_w += w;
+                    }
+                    if (eligible.size() >= 2 && sum_w > 0.0) {
+                        double pick = uniform_(rng_) * sum_w;
+                        const SoftmaxCandidate* chosen = eligible.back();
+                        for (std::size_t i = 0; i < eligible.size(); ++i) {
+                            pick -= weights[i];
+                            if (pick <= 0.0) {
+                                chosen = eligible[i];
+                                break;
+                            }
+                        }
+                        if (chosen->move != result.move) {
+                            played = chosen->move;
+                            softmax_branched = true;
+                            totals_.softmax_branches.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
             }
-            if (!random_move) record(pos, result, game_id);
+            if (!random_move && !softmax_branched) record(pos, result, game_id);
 
             if (result.exact || result.decisive) {
                 const int black_score =
@@ -691,7 +815,8 @@ int main(int argc, char** argv) {
         std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals.start).count());
     std::cerr << "[datagen] DONE: " << totals.positions.load() << " positions from " << totals.games.load()
               << " games in " << std::fixed << std::setprecision(2) << elapsed << "s ("
-              << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s)\n";
+              << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s)"
+              << " softmax_branches=" << totals.softmax_branches.load() << "\n";
     std::cerr << "[datagen] recorded positions by NNUE bucket (0..7):";
     for (const auto count : totals.recorded_buckets) std::cerr << " " << count;
     std::cerr << "\n";

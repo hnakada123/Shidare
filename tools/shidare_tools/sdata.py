@@ -82,6 +82,18 @@ def load_library(path=None):
             _i32p, _i64p, _i32p, _i64p, ctypes.c_int32, _i32p, _i32p,
             _i64p, _f32p, _f32p, _u64p]
         lib.sdata_next_batch_with_refs.restype = ctypes.c_int
+    if hasattr(lib, 'sdata_stream_open'):
+        lib.sdata_stream_open.argtypes = [
+            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int]
+        lib.sdata_stream_open.restype = ctypes.c_void_p
+        lib.sdata_stream_close.argtypes = [ctypes.c_void_p]
+        lib.sdata_stream_close.restype = None
+        lib.sdata_stream_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            _i32p, _i64p, _i32p, _i64p, ctypes.c_int32, _i32p, _i32p,
+            _i64p, _f32p, _f32p, _i64p]
+        lib.sdata_stream_batch.restype = ctypes.c_int
     return lib
 
 
@@ -237,3 +249,155 @@ class SdataReader:
                 except queue.Empty:
                     pass
             thread.join()
+
+
+class _StreamBuffers:
+    """SdataStream ワーカースレッド用の事前確保リングバッファ 1 スロット。"""
+    __slots__ = ('stm_idx', 'nstm_idx', 'stm_off', 'nstm_off', 'buckets', 'scores', 'wdls', 'sources')
+
+    def __init__(self, batch_size, max_indices, with_sources):
+        self.stm_idx = np.empty(max_indices, dtype=np.int32)
+        self.nstm_idx = np.empty(max_indices, dtype=np.int32)
+        self.stm_off = np.empty(batch_size, dtype=np.int64)
+        self.nstm_off = np.empty(batch_size, dtype=np.int64)
+        self.buckets = np.empty(batch_size, dtype=np.int64)
+        self.scores = np.empty(batch_size, dtype=np.float32)
+        self.wdls = np.empty(batch_size, dtype=np.float32)
+        self.sources = np.empty(batch_size, dtype=np.int64) if with_sources else None
+
+
+class SdataStream:
+    """1 億局面規模の事前シャッフル済み .sdata 群を一定メモリ（MADV_SEQUENTIAL）で並列先読みする無限ストリーム。"""
+
+    def __init__(self, lib, paths, batch_size, *, weights=None, mirror_prob_pct=50, seed=1,
+                 threads=3, ring=4, return_sources=False):
+        if not hasattr(lib, 'sdata_stream_open'):
+            raise SdataError('Rebuild the shidare_sdata target for streaming (sdata_stream_open missing)')
+        if not paths:
+            raise ValueError('paths must not be empty')
+        if batch_size <= 0:
+            raise ValueError(f'batch_size must be positive: {batch_size}')
+        if threads <= 0 or ring <= 0:
+            raise ValueError('threads and ring must be positive')
+        max_indices = batch_size * MAX_FEATURES_PER_POSITION
+        if max_indices > 0x7FFFFFFF:
+            raise ValueError(f'batch_size={batch_size} exceeds int32 feature buffer limit')
+        if weights is not None:
+            if len(weights) != len(paths) or not all(np.isfinite(w) and w >= 0 for w in weights):
+                raise ValueError('Expected one finite, nonnegative weight per stream file')
+            if sum(weights) <= 0:
+                raise ValueError('Sum of stream weights must be positive')
+
+        self.lib = lib
+        self.batch_size = batch_size
+        self.max_indices = max_indices
+        self.return_sources = return_sources
+        self.file_counts = [Path(p).stat().st_size // SDATA_DTYPE.itemsize for p in paths]
+        self.total_records = sum(self.file_counts)
+
+        encoded = [str(p).encode('utf-8') for p in paths]
+        c_files = (ctypes.c_char_p * len(encoded))(*encoded)
+        c_weights = (ctypes.c_double * len(weights))(*weights) if weights is not None else None
+
+        self._handles = []
+        self._threads = []
+        self._stop = threading.Event()
+        self._ready = queue.Queue(maxsize=threads * ring)
+        self._error_tag = object()
+
+        try:
+            for part in range(threads):
+                handle = lib.sdata_stream_open(
+                    c_files, c_weights, len(encoded), part, threads, int(seed), int(mirror_prob_pct))
+                if not handle:
+                    reason = lib.sdata_last_error().decode('utf-8', 'replace')
+                    raise SdataError(reason or 'sdata_stream_open failed')
+                self._handles.append(handle)
+        except BaseException:
+            for handle in self._handles:
+                lib.sdata_stream_close(handle)
+            self._handles.clear()
+            raise
+
+        for handle in self._handles:
+            free_q = queue.Queue()
+            for _ in range(ring):
+                free_q.put(_StreamBuffers(batch_size, max_indices, return_sources))
+            worker = threading.Thread(target=self._produce, args=(handle, free_q), daemon=True)
+            worker.start()
+            self._threads.append(worker)
+
+    def _produce(self, handle, free_q):
+        while not self._stop.is_set():
+            try:
+                buf = free_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if self._stop.is_set():
+                break
+            stm_len, nstm_len = ctypes.c_int32(0), ctypes.c_int32(0)
+            src_ptr = buf.sources.ctypes.data_as(_i64p) if self.return_sources else ctypes.cast(0, _i64p)
+            n = self.lib.sdata_stream_batch(
+                handle, self.batch_size,
+                buf.stm_idx.ctypes.data_as(_i32p), buf.stm_off.ctypes.data_as(_i64p),
+                buf.nstm_idx.ctypes.data_as(_i32p), buf.nstm_off.ctypes.data_as(_i64p),
+                self.max_indices, ctypes.byref(stm_len), ctypes.byref(nstm_len),
+                buf.buckets.ctypes.data_as(_i64p), buf.scores.ctypes.data_as(_f32p),
+                buf.wdls.ctypes.data_as(_f32p), src_ptr)
+            if n <= 0:
+                reason = self.lib.sdata_last_error().decode('utf-8', 'replace')
+                item = (self._error_tag, SdataError(reason or 'sdata_stream_batch failed'))
+            else:
+                item = (n, stm_len.value, nstm_len.value, buf, free_q)
+            while not self._stop.is_set():
+                try:
+                    self._ready.put(item, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is self._error_tag:
+                break
+
+    def close(self):
+        self._stop.set()
+        for worker in self._threads:
+            while worker.is_alive():
+                try:
+                    self._ready.get_nowait()
+                except queue.Empty:
+                    pass
+                worker.join(timeout=0.05)
+        self._threads.clear()
+        for handle in self._handles:
+            self.lib.sdata_stream_close(handle)
+        self._handles.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __iter__(self):
+        while not self._stop.is_set():
+            try:
+                item = self._ready.get(timeout=0.1)
+            except queue.Empty:
+                if not any(w.is_alive() for w in self._threads):
+                    break
+                continue
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is self._error_tag:
+                raise item[1]
+            n, stm_len, nstm_len, buf, free_q = item
+            try:
+                if self.return_sources:
+                    yield (buf.stm_idx[:stm_len], buf.stm_off[:n],
+                           buf.nstm_idx[:nstm_len], buf.nstm_off[:n],
+                           buf.buckets[:n], buf.scores[:n], buf.wdls[:n], buf.sources[:n])
+                else:
+                    yield (buf.stm_idx[:stm_len], buf.stm_off[:n],
+                           buf.nstm_idx[:nstm_len], buf.nstm_off[:n],
+                           buf.buckets[:n], buf.scores[:n], buf.wdls[:n])
+            finally:
+                if not self._stop.is_set():
+                    free_q.put(buf)

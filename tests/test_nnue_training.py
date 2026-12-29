@@ -62,6 +62,22 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(sum(counts), 64)
             self.assertEqual(counts[6:], [0, 0])
             self.assertEqual(early.stat().st_size, 64 * 112)
+
+            # Softmax MultiPV 中盤分岐モードの決定性と出力整合性を検証する。
+            sm1 = Path(temp) / 'softmax1.sdata'
+            sm2 = Path(temp) / 'softmax2.sdata'
+            for dst in (sm1, sm2):
+                sm_res = subprocess.run([
+                    str(datagen), '--output', str(dst), '--positions', '48',
+                    '--threads', '1', '--nodes', '500', '--depth', '5', '--seed', '777',
+                    '--min-random-plies', '0', '--max-random-plies', '0', '--min-record-ply', '2',
+                    '--softmax-prob', '0.8', '--softmax-max-ply', '30', '--softmax-multipv', '3',
+                    '--softmax-temp', '50', '--softmax-margin', '200',
+                ], check=True, capture_output=True, **TEXT, timeout=60)
+                self.assertIn('softmax_branches=', sm_res.stderr)
+                branches = int(sm_res.stderr.split('softmax_branches=')[1].split()[0])
+                self.assertGreater(branches, 0)
+            self.assertEqual(sm1.read_bytes(), sm2.read_bytes())
             lib = sdata.load_library(sdata_so)
             with sdata.SdataReader(lib, [out], 16, False, 20, 50, 1) as train, \
                     sdata.SdataReader(lib, [out], 16, True, 20, 0, 1) as validation:
@@ -390,6 +406,61 @@ class NnueV3ExportTests(unittest.TestCase):
             for batch in reader.batches(prefetch=2):
                 seen.append(batch)
         self.assertEqual(seen, [('ok',)])
+
+    def test_sdata_stream_weights_partitioning_and_cleanup(self):
+        library = ENGINE.resolve().parent / 'libshidare_sdata.so'
+        if not library.exists():
+            self.skipTest('libshidare_sdata.so not built')
+        lib = sdata.load_library(library)
+        with tempfile.TemporaryDirectory() as temp:
+            paths = [Path(temp) / 's0.sdata', Path(temp) / 's1.sdata', Path(temp) / 's2.sdata']
+            for source, path in enumerate(paths):
+                with path.open('wb') as out:
+                    for idx in range(40):
+                        record = bytearray(112)
+                        struct.pack_into('<HH', record, 0, (4 << 5) | 22, (76 << 5) | 8)
+                        record[94:97] = bytes((76, 4, 2))
+                        struct.pack_into('<hHQ', record, 100, 1000 * source + idx, 1, idx)
+                        out.write(record)
+
+            # Single-thread deterministic weighted streaming with zero-weight file skipped
+            with sdata.SdataStream(lib, paths, 20, weights=[0.25, 0.75, 0.0],
+                                   mirror_prob_pct=0, seed=42, threads=1, ring=2,
+                                   return_sources=True) as stream1, \
+                    sdata.SdataStream(lib, paths, 20, weights=[0.25, 0.75, 0.0],
+                                      mirror_prob_pct=0, seed=42, threads=1, ring=2,
+                                      return_sources=True) as stream2:
+                it1, it2 = iter(stream1), iter(stream2)
+                for _ in range(5):
+                    b1, b2 = next(it1), next(it2)
+                    for a1, a2 in zip(b1, b2):
+                        self.assertTrue(np.array_equal(a1, a2))
+                    stm_idx, stm_off, nstm_idx, nstm_off, buckets, scores, wdls, sources = b1
+                    self.assertEqual(len(buckets), 20)
+                    self.assertEqual(int(np.sum(sources == 0)), 5)
+                    self.assertEqual(int(np.sum(sources == 1)), 15)
+                    self.assertEqual(int(np.sum(sources == 2)), 0)
+                    self.assertTrue(np.all((scores[sources == 0] >= 0) & (scores[sources == 0] < 40)))
+                    self.assertTrue(np.all((scores[sources == 1] >= 1000) & (scores[sources == 1] < 1040)))
+                    self.assertTrue(np.all((stm_idx >= 0) & (stm_idx < nnue_v3.FEATURES)))
+                    self.assertTrue(np.all((nstm_idx >= 0) & (nstm_idx < nnue_v3.FEATURES)))
+
+            # Multi-thread early exit and clean shutdown
+            with sdata.SdataStream(lib, paths[:2], 16, threads=3, ring=2) as mt_stream:
+                it = iter(mt_stream)
+                batch = next(it)
+                self.assertEqual(len(batch), 7)
+                self.assertEqual(len(batch[4]), 16)
+
+            # Corrupt and truncated files must be rejected immediately on open
+            bad = Path(temp) / 'bad.sdata'
+            bad.write_bytes(b'\xff' * 112)
+            with self.assertRaisesRegex(sdata.SdataError, 'out-of-range'):
+                sdata.SdataStream(lib, [paths[0], bad], 16, threads=1)
+            trunc = Path(temp) / 'trunc.sdata'
+            trunc.write_bytes(paths[0].read_bytes()[:-3])
+            with self.assertRaisesRegex(sdata.SdataError, 'multiple of 112'):
+                sdata.SdataStream(lib, [trunc], 16, threads=1)
 
 
 if __name__ == '__main__':

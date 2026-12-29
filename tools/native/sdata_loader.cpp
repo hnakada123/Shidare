@@ -76,6 +76,30 @@ struct SdataReader {
     }
 };
 
+struct StreamFile {
+    const shogi::SdataRecord* data = nullptr;
+    std::size_t byte_size = 0;
+    std::size_t count = 0;
+    std::size_t cursor = 0;
+    double weight = 0.0;
+    double credit = 0.0;
+};
+
+struct SdataStreamReader {
+    std::vector<StreamFile> files;
+    std::mt19937_64 rng;
+    int mirror_prob_pct = 50;
+    std::size_t last_active_file = 0;
+
+    ~SdataStreamReader() {
+        for (auto& f : files) {
+            if (f.data && f.byte_size > 0) {
+                munmap(const_cast<shogi::SdataRecord*>(f.data), f.byte_size);
+            }
+        }
+    }
+};
+
 }  // namespace
 
 extern "C" {
@@ -381,6 +405,245 @@ int sdata_next_batch_with_refs(void* handle,
         std::memcpy(out_refs, order.data() + start_cursor, static_cast<std::size_t>(n) * sizeof(std::uint64_t));
     }
     return n;
+}
+
+// 事前シャッフル済みの大規模 .sdata 群を一定メモリ（O(1) RAM, MADV_SEQUENTIAL）で巡回ストリーム読み込みする。
+// part / parts により複数ワーカースレッドの初期カーソルをファイル内で等間隔に分散する。
+void* sdata_stream_open(const char** paths,
+                        const double* weights,
+                        int num_paths,
+                        int part,
+                        int parts,
+                        std::uint64_t seed,
+                        int mirror_prob_pct) noexcept {
+    SdataStreamReader* stream = nullptr;
+    const auto fail = [&](const char* path, const std::string& reason) -> void* {
+        set_last_error(std::string(path ? path : "(null)") + ": " + reason);
+        delete stream;
+        stream = nullptr;
+        return nullptr;
+    };
+    try {
+        last_error.clear();
+        if (!paths || num_paths <= 0) {
+            return fail(nullptr, "no input files specified");
+        }
+        if (num_paths >= (1 << 24)) {
+            return fail(nullptr, "too many input files");
+        }
+        if (parts <= 0 || part < 0 || part >= parts) {
+            return fail(nullptr, "invalid stream partition (part/parts)");
+        }
+        if (mirror_prob_pct < 0 || mirror_prob_pct > 100) {
+            return fail(nullptr, "mirror_prob_pct must be in [0, 100]");
+        }
+
+        stream = new SdataStreamReader();
+        stream->rng.seed(seed * 1000003ULL + static_cast<std::uint64_t>(part));
+        stream->mirror_prob_pct = mirror_prob_pct;
+        stream->files.reserve(static_cast<std::size_t>(num_paths));
+
+        double total_weight = 0.0;
+        std::size_t last_active = 0;
+        bool has_active = false;
+
+        for (int i = 0; i < num_paths; ++i) {
+            if (!paths[i]) return fail(paths[i], "path is null");
+            const int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return fail(paths[i], std::string("cannot open: ") + std::strerror(errno));
+            struct stat st{};
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+                close(fd);
+                return fail(paths[i], "cannot stat regular file");
+            }
+            const std::uint64_t raw_size = static_cast<std::uint64_t>(st.st_size);
+            if (raw_size == 0 || raw_size % sizeof(shogi::SdataRecord) != 0) {
+                close(fd);
+                return fail(paths[i], "size " + std::to_string(raw_size) + " is not a positive multiple of " +
+                                          std::to_string(sizeof(shogi::SdataRecord)) + " bytes");
+            }
+            if (raw_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                close(fd);
+                return fail(paths[i], "file size exceeds addressable size_t range");
+            }
+            const std::size_t byte_size = static_cast<std::size_t>(raw_size);
+            const std::size_t count = byte_size / sizeof(shogi::SdataRecord);
+            const double w = weights ? weights[i] : static_cast<double>(count);
+            if (!std::isfinite(w) || w < 0.0) {
+                close(fd);
+                return fail(paths[i], "invalid stream weight");
+            }
+
+            void* ptr = mmap(nullptr, byte_size, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            if (ptr == MAP_FAILED) {
+                return fail(paths[i], "mmap failed");
+            }
+            madvise(ptr, byte_size, MADV_SEQUENTIAL);
+
+            StreamFile sf;
+            sf.data = reinterpret_cast<const shogi::SdataRecord*>(ptr);
+            sf.byte_size = byte_size;
+            sf.count = count;
+            sf.weight = w;
+
+            std::mt19937_64 start_rng(seed + 77ULL * static_cast<std::uint64_t>(i));
+            const std::size_t base = static_cast<std::size_t>(start_rng() % count);
+            const std::uint64_t u_parts = static_cast<std::uint64_t>(parts);
+            const std::uint64_t u_part = static_cast<std::uint64_t>(part);
+            const std::size_t shift = static_cast<std::size_t>(
+                (count / u_parts) * u_part + ((count % u_parts) * u_part) / u_parts);
+            sf.cursor = (base + shift) % count;
+            stream->files.push_back(sf);
+
+            // 起動時の全ページ走査を避けつつ壊れたファイルや別形式を即検出するため、先頭・末尾・開始位置と等間隔標本を検査する。
+            constexpr std::size_t kProbeCount = 64;
+            const std::size_t step = std::max<std::size_t>(1, count / kProbeCount);
+            for (std::size_t p = 0; p < count; p += step) {
+                if (!shogi::sdata_record_valid(sf.data[p])) {
+                    return fail(paths[i], "record " + std::to_string(p) + " has out-of-range fields (not .sdata?)");
+                }
+            }
+            for (const std::size_t idx : {std::size_t{0}, count - 1, sf.cursor}) {
+                if (!shogi::sdata_record_valid(sf.data[idx])) {
+                    return fail(paths[i], "record " + std::to_string(idx) + " has out-of-range fields (not .sdata?)");
+                }
+            }
+
+            if (w > 0.0) {
+                total_weight += w;
+                last_active = static_cast<std::size_t>(i);
+                has_active = true;
+            }
+        }
+
+        if (!has_active || !(total_weight > 0.0) || !std::isfinite(total_weight)) {
+            return fail(nullptr, "total stream weight must be positive");
+        }
+        for (auto& f : stream->files) {
+            f.weight /= total_weight;
+        }
+        stream->last_active_file = last_active;
+        return stream;
+    } catch (const std::bad_alloc&) {
+        return fail(nullptr, "insufficient memory");
+    } catch (const std::exception& e) {
+        return fail(nullptr, e.what());
+    } catch (...) {
+        return fail(nullptr, "unexpected internal error");
+    }
+}
+
+void sdata_stream_close(void* handle) noexcept {
+    delete static_cast<SdataStreamReader*>(handle);
+}
+
+int sdata_stream_batch(void* handle,
+                       int batch_size,
+                       std::int32_t* stm_indices,
+                       std::int64_t* stm_offsets,
+                       std::int32_t* nstm_indices,
+                       std::int64_t* nstm_offsets,
+                       std::int32_t max_indices,
+                       std::int32_t* out_stm_len,
+                       std::int32_t* out_nstm_len,
+                       std::int64_t* buckets,
+                       float* scores,
+                       float* wdls,
+                       std::int64_t* sources) noexcept {
+    try {
+        auto* stream = static_cast<SdataStreamReader*>(handle);
+        if (!stream || batch_size <= 0 || max_indices <= 0 || !stm_indices || !stm_offsets ||
+            !nstm_indices || !nstm_offsets || !buckets || !scores || !wdls) {
+            set_last_error("sdata_stream_batch received invalid arguments");
+            if (out_stm_len) *out_stm_len = 0;
+            if (out_nstm_len) *out_nstm_len = 0;
+            return -1;
+        }
+
+        std::int32_t stm_pos = 0;
+        std::int32_t nstm_pos = 0;
+        constexpr int kTmpCap = 256;
+        std::int32_t stm_tmp[kTmpCap];
+        std::int32_t nstm_tmp[kTmpCap];
+        int emitted = 0;
+
+        for (auto& f : stream->files) {
+            f.credit += f.weight * static_cast<double>(batch_size);
+        }
+
+        for (std::size_t fi = 0; fi < stream->files.size() && emitted < batch_size; ++fi) {
+            auto& f = stream->files[fi];
+            if (f.weight <= 0.0) continue;
+            int take = (fi == stream->last_active_file)
+                           ? (batch_size - emitted)
+                           : static_cast<int>(f.credit);
+            if (take < 0) take = 0;
+            if (take > batch_size - emitted) take = batch_size - emitted;
+            f.credit -= static_cast<double>(take);
+
+            for (int k = 0; k < take; ++k) {
+                const std::size_t rec_idx = f.cursor;
+                const shogi::SdataRecord& rec = f.data[rec_idx];
+                if (!shogi::sdata_record_valid(rec)) {
+                    set_last_error("sdata_stream_batch encountered invalid record " + std::to_string(rec_idx) +
+                                   " in file " + std::to_string(fi));
+                    if (out_stm_len) *out_stm_len = 0;
+                    if (out_nstm_len) *out_nstm_len = 0;
+                    return -1;
+                }
+                f.cursor = (rec_idx + 1 == f.count) ? 0 : (rec_idx + 1);
+
+                const bool mirror = (stream->mirror_prob_pct > 0) &&
+                                    (static_cast<int>(stream->rng() % 100ULL) < stream->mirror_prob_pct);
+                const shogi::Color stm = rec.stm == 0 ? shogi::Color::Black : shogi::Color::White;
+                const shogi::Color nstm = shogi::opposite(stm);
+
+                int stm_cnt = 0;
+                shogi::decode_sdata_perspective(rec, stm, mirror, stm_tmp, kTmpCap, stm_cnt);
+                int nstm_cnt = 0;
+                shogi::decode_sdata_perspective(rec, nstm, mirror, nstm_tmp, kTmpCap, nstm_cnt);
+
+                if (stm_cnt < 0 || nstm_cnt < 0 ||
+                    stm_cnt > max_indices - stm_pos || nstm_cnt > max_indices - nstm_pos) {
+                    set_last_error("sdata_stream_batch feature buffer max_indices is too small");
+                    if (out_stm_len) *out_stm_len = 0;
+                    if (out_nstm_len) *out_nstm_len = 0;
+                    return -1;
+                }
+
+                stm_offsets[emitted] = stm_pos;
+                std::memcpy(stm_indices + stm_pos, stm_tmp, static_cast<std::size_t>(stm_cnt) * sizeof(std::int32_t));
+                stm_pos += stm_cnt;
+
+                nstm_offsets[emitted] = nstm_pos;
+                std::memcpy(nstm_indices + nstm_pos, nstm_tmp, static_cast<std::size_t>(nstm_cnt) * sizeof(std::int32_t));
+                nstm_pos += nstm_cnt;
+
+                buckets[emitted] = static_cast<std::int64_t>(shogi::sdata_v3_bucket(rec));
+                scores[emitted] = static_cast<float>(rec.score_cp);
+                wdls[emitted] = rec.wdl == 2 ? 1.0f : (rec.wdl == 1 ? 0.5f : 0.0f);
+                if (sources) {
+                    sources[emitted] = static_cast<std::int64_t>(fi);
+                }
+                ++emitted;
+            }
+        }
+
+        if (out_stm_len) *out_stm_len = stm_pos;
+        if (out_nstm_len) *out_nstm_len = nstm_pos;
+        return emitted;
+    } catch (const std::exception& e) {
+        set_last_error(std::string("sdata_stream_batch failed: ") + e.what());
+        if (out_stm_len) *out_stm_len = 0;
+        if (out_nstm_len) *out_nstm_len = 0;
+        return -1;
+    } catch (...) {
+        set_last_error("sdata_stream_batch failed: unexpected internal error");
+        if (out_stm_len) *out_stm_len = 0;
+        if (out_nstm_len) *out_nstm_len = 0;
+        return -1;
+    }
 }
 
 }  // extern "C"
