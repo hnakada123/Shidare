@@ -192,6 +192,8 @@ private:
     void choose_fallback();
     bool probe_mate();
     bool find_mate_parallel(std::vector<Move>& pv);
+    bool find_mate_parallel_within(const std::vector<MateOrderedMove>& moves, int max_ply,
+                                   std::vector<Move>& pv);
 
     std::vector<RootMove> order_root_moves(const SearchWorker& w,
                                            CompactMove previous_best,
@@ -565,6 +567,22 @@ bool RootSearchController::find_mate_parallel(std::vector<Move>& pv) {
         return main_worker().find_forced_mate(root_, kMateSearchMaxPly, pv);
     }
 
+    // 1 スレッドのとき（find_forced_mate）と同じく、短い手数から順に確かめて最短の詰みを選ぶ。
+    Position work = root_;
+    CompactMove mate{};
+    if (main_worker().mate_in_one(work, &mate)) {
+        pv.push_back(mate.to_move());
+        return true;
+    }
+    for (int limit = 3; limit <= kMateSearchMaxPly; limit += 2) {
+        if (main_worker().should_stop()) return false;
+        if (find_mate_parallel_within(moves, limit, pv)) return true;
+    }
+    return false;
+}
+
+bool RootSearchController::find_mate_parallel_within(const std::vector<MateOrderedMove>& moves,
+                                                     int max_ply, std::vector<Move>& pv) {
     main_worker().count_node();
     std::vector<std::vector<Move>> lines(moves.size());
     std::atomic_size_t cutoff{moves.size()};
@@ -577,7 +595,7 @@ bool RootSearchController::find_mate_parallel(std::vector<Move>& pv) {
         Position child = root_;
         StateInfo next_st;
         child.do_move(moves[index].move, next_st);
-        if (w.mate_search_defense(child, kMateSearchMaxPly - 1, 1, moves[index].move, &lines[index]) &&
+        if (w.mate_search_defense(child, max_ply - 1, 1, moves[index].move, &lines[index]) &&
             !w.aborted()) {
             lines[index].insert(lines[index].begin(), moves[index].move.to_move());
             std::size_t previous = cutoff.load(std::memory_order_relaxed);

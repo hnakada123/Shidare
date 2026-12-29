@@ -1,8 +1,11 @@
 // 探索窓の境界値、再探索、初手制限による置換表への影響を検証する。
 #include "search.h"
 #include "search_diagnostics.h"
+#include "search_worker.h"
 #include "evaluation.h"
+#include "movegen.h"
 #include "test_support.h"
+#include "transposition.h"
 
 #include <algorithm>
 #include <atomic>
@@ -446,6 +449,69 @@ TEST_CASE(search_qsearch_drop_mate_in_one) {
         const auto res = s.find_best_move(drop_mate, opts, stop_flag, [](const SearchInfo&) {});
         CHECK(res.has_best_move && drop_mate.move_to_usi(res.best_move) == "8i8h");
         CHECK_EQ(Search::mate_distance(res.score_cp), -2);
+    }
+}
+
+TEST_CASE(search_root_mate_prefers_shortest) {
+    // 根の詰み確認は、王手の並び順によらず最短の詰みを選ぶ。5 手で読んで最初に見つけた詰みを
+    // 指すと、次の局面でまた別の 5 手詰を選び、いつまでも詰まし終わらないことがある。
+    struct Case { const char* sfen; int plies; };
+    for (const Case& c : {Case{"lr6l/3g2s2/5gnpp/2kp1p3/9/pPsPP3P/4S1N2/1K3P3/LNG5L w 2BSN5Prg3p 1", 1},
+                          Case{"l1k4nl/4g1G2/p1sp1p1pp/6p2/9/9/P1PP1PPPP/6r2/LK1G3+bL w BG4Pr3s3np 1", 3}}) {
+        Position root;
+        CHECK(root.set_sfen(c.sfen));
+        for (const int threads : {1, 4}) {
+            Evaluator evaluator;
+            evaluator.set_nnue_model(nullptr);
+            Search search(evaluator, 1);
+            SearchOptions options;
+            options.threads = threads;
+            options.max_depth = 4;
+            std::atomic_bool stop{false};
+            const auto result = search.find_best_move(root, options, stop, [](const SearchInfo&) {});
+            CHECK_EQ(Search::mate_distance(result.score_cp), c.plies);
+            Position play = root;
+            std::istringstream line(result.pv);
+            int plies = 0;
+            for (std::string move; line >> move; ++plies) CHECK(play.apply_usi_move(move));
+            CHECK_EQ(plies, c.plies);
+            CHECK(play.side_to_move_in_check() && !play.has_legal_move());
+        }
+    }
+}
+
+TEST_CASE(search_qsearch_pruned_evasions_are_not_mate) {
+    // 静止探索は、王手への応手のうち駒損になるものを省く。読んだ応手がすべて詰まされても、
+    // 省いた応手が残っていれば詰みとは限らないので、詰みの点数を親へ返してはならない。
+    struct Case { const char* sfen; const char* move; };
+    for (const Case& c : {Case{"l2B3nl/k2G2S2/p1+P5p/3gp4/N3s4/2p6/P1P3P1P/4KS3/L+r4GN+r w 2Pbgsnl7p 1", "B*6e"},
+                          Case{"l+R7/3gk1s2/p2s3ln/2pp2p2/1P2pN3/1BP3S2/PS1P5/1K1+n1r3/LN7 b BGL7P2g2p 1", "L*7g"}}) {
+        Position root;
+        CHECK(root.set_sfen(c.sfen));
+        Position child = root;
+        CHECK(child.apply_usi_move(c.move));
+        Evaluator evaluator;
+        evaluator.set_nnue_model(nullptr);
+        SearchOptions options;
+        options.max_depth = 1;
+        std::atomic_bool stop{false};
+        TranspositionTable table(1);
+        SearchShared shared(stop);
+        SearchWorker worker;
+        worker.start({&options, &evaluator, &table, &shared});
+        std::vector<Move> mate;
+        CHECK(!worker.find_forced_mate(child, 5, mate));
+        worker.prepare_root(root);
+        MoveList legal;
+        movegen::generate_moves<GenType::All>(root, legal);
+        const auto move = std::find_if(legal.begin(), legal.end(), [&](CompactMove m) {
+            return root.move_to_usi(m.to_move()) == c.move;
+        });
+        CHECK(move != legal.end());
+        if (move == legal.end()) continue;
+        const int score = worker.search_root_move(root, *move, 1, -5000, -4999);
+        CHECK_MSG(score > -kDecisiveThreshold, std::string(c.move) + " score=" + std::to_string(score));
+        worker.finish();
     }
 }
 

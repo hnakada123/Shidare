@@ -342,7 +342,13 @@ bool find_forced_mate(const Position& position,
     pv.clear();
     const int normalized_ply = std::max(1, max_ply | 1);
     Position work = position;
-    return mate_search_attack(work, normalized_ply, 0, CompactMove::none(), hooks, &pv);
+    // 短い手数から順に確かめる。最初から max_ply 手で読むと、1 手で詰む局面でも王手の
+    // 並び順によっては長い詰みを返し、指すたびに別の詰みへ乗り換えて玉を詰ませ終わらない。
+    for (int limit = 1; limit <= normalized_ply; limit += 2) {
+        if (mate_search_attack(work, limit, 0, CompactMove::none(), hooks, &pv)) return true;
+        if (is_aborted(hooks)) return false;
+    }
+    return false;
 }
 
 }  // namespace shogi::mate_prober

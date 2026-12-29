@@ -1106,6 +1106,7 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
     bool qcheck_info_ready = false;
     CompactMove best_move{};
     int tried_evasions = 0;
+    bool pruned_evasion = false;
     int searched_moves = 0;
     bool any_move = false;
     const int recapture_square =
@@ -1137,6 +1138,7 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
         if (options_.use_qsearch_pruning && in_check && qply >= 1 && tried_evasions > 0 &&
             alpha > -kDecisiveThreshold && move.piece() != PieceType::King && !check &&
             cand->see < -100) {
+            pruned_evasion = true;
             continue;
         }
         ++tried_evasions;
@@ -1161,6 +1163,9 @@ int SearchWorker::quiescence(Position& position, SearchStack* ss, int alpha, int
     }
 
     if (in_check && !any_move) return -kMateScore + ply;
+    // 読まずに省いた応手があるときは、読んだ応手がすべて負けでも、負けとは断定しない。
+    // 「alpha に届かなかった」とだけ返し、存在しない詰みを親と置換表へ伝えない。
+    if (pruned_evasion && best_score <= -kDecisiveThreshold) best_score = original_alpha;
     store_tt(key, tt_depth, ply, best_score, original_alpha, beta, best_move, raw_qeval,
              pv_node && !options_.restrict_searchmoves);
     return best_score;

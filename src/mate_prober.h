@@ -38,7 +38,7 @@ bool mate_in_one(Position& position,
                  CompactMove* mating_move = nullptr,
                  MoveList* checks_out = nullptr);
 
-// 有界 max_ply 手以内の強制詰み探索（攻方手番）。
+// 有界 max_ply 手以内の強制詰み探索（攻方手番）。1、3、5…手の順に確かめ、最短の詰みを返す。
 bool find_forced_mate(const Position& position,
                       int max_ply,
                       const MateProbeHooks& hooks,
