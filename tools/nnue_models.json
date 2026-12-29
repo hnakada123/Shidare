@@ -1,6 +1,14 @@
 {
-  "adopted": "shidare_v3_distill_512",
+  "adopted": "shidare_v3_attack_512",
   "models": {
+    "shidare_v3_attack_512": {
+      "description": "攻めの蒸留モデル（優勢な局面で、自分の玉を前へ出さず相手玉を早く詰ませるように、shidare_v3_distill_512 から追加学習。新しく作ったデータは自己対局だけ。もとのモデルの学習データには、外部エンジンの対局と評価値から作った Gen 0 の約 1,535 万局面を含む）",
+      "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-attack/",
+      "files": {
+        "shidare_v3_attack_512.nnue": "17e71afbab0d5ce51509016e3ca97be042fc5e06e5adba25e37ec4f0dfaa37b0",
+        "shidare_v3_attack_512.json": "2ed6edf95308a5a2141effddc1f0a5b17c9f18770eb32b5a2200aef95e640ed0"
+      }
+    },
     "shidare_v3_distill_512": {
       "description": "蒸留モデル（これまでに学習した 7 モデルの平均と浅い探索の値を目標に、Gen 2B-TD35 から追加学習。過去の学習データには、外部エンジンの対局と評価値から作った Gen 0 の約 1,535 万局面を含む）",
       "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-distill/",

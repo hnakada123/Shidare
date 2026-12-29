@@ -4,7 +4,7 @@
 
 強さの大部分は探索の改良（約 +260）で、評価関数を作り直した分が約 +80。
 
-新しい評価関数 `shidare_v3_distill_512.nnue` は 2026-12-28 に採用した。
+新しい評価関数 `shidare_v3_distill_512.nnue` は 2026-12-28 に採用した（2026-12-29 からは、これをもとにした [`shidare_v3_attack_512.nnue`](attack_finish_2026_12_29.md) を採用している）。
 
 比較の相手は、変更前の `e5f6f6f`（v1.0.6）と、それまで採用していた `shidare_v3_gen2b_td35_512.nnue`。今回の学習のために外部エンジンで新しく作ったデータはない。ただし、過去の学習データのうち Gen 0 の約 1,535 万局面は、外部エンジンどうしの対局とその評価値から作ったもので（[データの一覧](nnue_reinforcement_learning.md#51-構築した学習コーパス累計-35348826-局面)）、もとにした Gen 2B にも今回の蒸留にも使っている。
 
@@ -173,7 +173,7 @@
 採用した評価関数は、GitHub のモデル用リリース [`nnue-distill`](https://github.com/hnakada123/Shidare/releases/tag/nnue-distill) に置いた。リポジトリ直下で次を実行すると、`work/models/` に入る。
 
 ```bash
-python3 tools/fetch_model.py      # Windows では py tools\fetch_model.py
+python3 tools/fetch_model.py --name shidare_v3_distill_512      # Windows では py tools\fetch_model.py --name shidare_v3_distill_512
 ```
 
 使うときは、`EvalFile` にそのファイルを指定する。
