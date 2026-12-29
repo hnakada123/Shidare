@@ -388,7 +388,7 @@
 <section class="home-section" id="rules" aria-labelledby="rules-title">
   <div class="home-section-inner">
     <h2 id="rules-title">対局ルール</h2>
-    <p class="section-lead">入玉宣言・持将棋・最大手数引き分けなど、対局規定に関わる設定です。GUI や対局サイトのルールに合わせて設定してください。</p>
+    <p class="section-lead">入玉宣言・最大手数引き分けなど、対局規定に関わる設定です。GUI や対局サイトのルールに合わせて設定してください。</p>
     <div class="table-wrap">
       <table class="option-ref-table">
         <thead>
@@ -398,15 +398,16 @@
           <tr id="opt-EnteringKingRule">
             <td><code class="opt-name">EnteringKingRule</code></td>
             <td><div class="opt-meta"><span class="opt-type">combo</span><span>既定: <code>CSARule24</code></span><span class="opt-range">6 種類から選択</span></div></td>
-            <td>入玉宣言勝ち（<code>bestmove win</code>）および双方入玉時の持将棋判定に使うルールを選びます。宣言勝ちには共通で「自玉が敵陣 3 段目以内」「敵陣内の自駒（玉除く）が 10 枚以上」「王手されていない」「相手玉に 1 手詰めがない」条件を満たす必要があります（大駒 5 点・小駒 1 点）。
+            <td>入玉宣言勝ち（<code>bestmove win</code>）に使うルールを選びます。宣言勝ちには共通で「自玉が敵陣 3 段目以内」「敵陣内の自駒（玉除く）が 10 枚以上」「王手されていない」「相手玉に 1 手詰めがない」条件を満たす必要があります（大駒 5 点・小駒 1 点）。
               <ul class="rule-sublist">
-                <li><code>NoEnteringKing</code>：入玉宣言勝ち・持将棋判定を行わない</li>
-                <li><code>CSARule24</code>（既定）：CSA 24 点法。宣言勝ちは 31 点以上、双方入玉の持将棋は 24 点基準</li>
+                <li><code>NoEnteringKing</code>：入玉宣言勝ちの判定を行わない</li>
+                <li><code>CSARule24</code>（既定）：CSA 24 点法。宣言勝ちは 31 点以上</li>
                 <li><code>CSARule24H</code>：駒落ち対応の 24 点法（上手＝後手側に落ち駒分の点数を加算）</li>
-                <li><code>CSARule27</code>：CSA 27 点法。宣言勝ち・持将棋とも先手 28 点以上・後手 27 点以上</li>
+                <li><code>CSARule27</code>：CSA 27 点法。宣言勝ちは先手 28 点以上・後手 27 点以上</li>
                 <li><code>CSARule27H</code>：駒落ち対応の 27 点法（上手＝後手側に落ち駒分の点数を加算）</li>
                 <li><code>TryRule</code>：トライルール。相手玉の初期位置（先手は 5 一、後手は 5 九）に自玉が到達すれば勝ち（宣言勝ち判定は行わない）</li>
               </ul>
+              <span class="opt-note">両玉が入玉しただけでは終局とみなしません。点数にかかわらず、詰みか入玉宣言まで指し続けます。</span>
             </td>
           </tr>
           <tr id="opt-MaxMovesToDraw">

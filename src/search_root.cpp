@@ -32,6 +32,7 @@ constexpr std::array<int, 20> kHelperSkipPhase = {
 std::uint64_t rules_salt(const PositionRules& rules) {
     const std::uint64_t rules_bits =
         (static_cast<std::uint64_t>(rules.max_moves_to_draw) << 8) ^
+        (static_cast<std::uint64_t>(!rules.impasse_ends_game) << 7) ^
         (static_cast<std::uint64_t>(rules.entering_king_rule) << 1) ^
         static_cast<std::uint64_t>(rules.generate_all_legal_moves);
     return mix_search_salt(rules_bits + 0x517cc1b727220a95ULL);

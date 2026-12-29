@@ -666,6 +666,15 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(any('score cp 28999 ' in line for line in lines), lines)
         self.assertFalse(any('score mate ' in line for line in lines), lines)
 
+    def test_impasse_does_not_resign_while_the_gui_continues(self):
+        # 両玉が入玉して点数が決まっていても、宣言があるまで終局させない GUI では対局が続く。
+        for sfen in ('l3pK1nS/9/p8/2PB2ppp/1p2np3/P3l1GBP/1P1P1kNS1/9/L5g2 b 2R2SN2P2gl4p 155',
+                     'l3+S4/9/5K+P2/p1gp1S2G/9/PP1PS1+B2/1+p1SPP1+p+l/6pk1/LNb+n1r3 w 2GN4Prnl3p 156'):
+            self.engine.send(f'position sfen {sfen}\ngo depth 3')
+            lines = self.engine.until('bestmove ')
+            self.assertNotIn(lines[-1], ('bestmove resign', 'bestmove win'))
+            self.assertFalse(any('terminal' in line for line in lines), lines)
+
     def test_zero_remaining_time_and_large_clock_values(self):
         self.engine.send('position startpos\ngo btime 0 wtime 0 byoyomi 0')
         self.engine.until('bestmove ', timeout=3)

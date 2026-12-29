@@ -50,7 +50,7 @@ struct EngineConfig {
     } tsume;
 
     TimeSettings time{};
-    PositionRules rules{};
+    PositionRules rules = playing_rules();
 
     struct BookConfig {
         bool own_book = usi::kDefaultOwnBook;
@@ -61,6 +61,14 @@ struct EngineConfig {
 
     bool eval_file_configured = false;
     bool debug = false;
+
+    // GUI は、両玉が入玉しても詰みか入玉宣言まで対局を続ける。点数だけで終局とみなすと、
+    // 攻めるのをやめて入玉を目指し、点数で勝っている局面でも投了を返してしまう。
+    static PositionRules playing_rules() {
+        PositionRules rules;
+        rules.impasse_ends_game = false;
+        return rules;
+    }
 
     SearchOptions base_search_options() const;
     SearchOptions parse_go_tokens(const std::vector<std::string>& tokens, std::size_t start_index,

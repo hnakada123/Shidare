@@ -24,6 +24,9 @@ struct PositionRules {
     int max_moves_to_draw = 500;
     EnteringKingRule entering_king_rule = EnteringKingRule::CSARule24;
     bool generate_all_legal_moves = true;
+    // 両玉が入玉した局面を、点数で終局とみなすか。対局ツールの審判は true、詰みか入玉宣言まで
+    // 対局を続ける GUI を相手にする USI エンジンは false（usi_controller.h）。
+    bool impasse_ends_game = true;
 };
 
 namespace rules {

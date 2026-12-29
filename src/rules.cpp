@@ -189,7 +189,7 @@ TerminalStatus rule_terminal_status(const Position& position, bool cached_check)
         if (can_declare_win(position)) {
             return TerminalStatus{TerminalOutcome::Win, TerminalReason::DeclarationWin};
         }
-        if (is_impasse_position(position)) {
+        if (r.impasse_ends_game && is_impasse_position(position)) {
             const Color opp = opposite(stm);
             const int own_points =
                 impasse_points(position, stm) + handicap_entering_king_bonus(position, stm);

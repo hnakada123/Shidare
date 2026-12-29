@@ -515,6 +515,41 @@ TEST_CASE(search_qsearch_pruned_evasions_are_not_mate) {
     }
 }
 
+TEST_CASE(search_plays_on_after_impasse) {
+    // 両玉が入玉して点数が決まった局面でも、宣言があるまで終局させない GUI は指し手を求めてくる。
+    // 点数による終局を外した規則では、終局とみなさずに読む。
+    struct Case { const char* sfen; TerminalOutcome outcome; };
+    for (const Case& c : {Case{"l3pK1nS/9/p8/2PB2ppp/1p2np3/P3l1GBP/1P1P1kNS1/9/L5g2 b 2R2SN2P2gl4p 155",
+                               TerminalOutcome::Win},
+                          Case{"l3+S4/9/5K+P2/p1gp1S2G/9/PP1PS1+B2/1+p1SPP1+p+l/6pk1/LNb+n1r3 w 2GN4Prnl3p 156",
+                               TerminalOutcome::Draw},
+                          Case{"l1+L6/6G+P1/4K4/p4p3/6p2/1p1P1n1pp/PPpG5/2+n2+B3/Lkg1+R4 w RBG4S2NL4P3p 148",
+                               TerminalOutcome::Loss}}) {
+        Position root;
+        CHECK(root.set_sfen(c.sfen));
+        const TerminalStatus status = root.terminal_status();
+        CHECK(status.outcome == c.outcome && status.reason == TerminalReason::Impasse);
+        PositionRules rules;
+        rules.impasse_ends_game = false;
+        root.set_rules(rules);
+        CHECK(!root.terminal_status().is_terminal());
+        for (const int threads : {1, 4}) {
+            Evaluator evaluator;
+            evaluator.set_nnue_model(nullptr);
+            Search search(evaluator, 1);
+            SearchOptions options;
+            options.threads = threads;
+            options.max_depth = 4;
+            std::atomic_bool stop{false};
+            const auto result = search.find_best_move(root, options, stop, [](const SearchInfo&) {});
+            CHECK(!result.terminal.is_terminal());
+            CHECK_EQ(result.completed_depth, options.max_depth);
+            CHECK(result.has_best_move && root.apply_usi_move(root.move_to_usi(result.best_move)));
+            CHECK(root.set_sfen(c.sfen));
+        }
+    }
+}
+
 TEST_CASE(search_position_threefold_in_history) {
     // 同一局面の履歴回数検出（2 回以下は false、3 回出現で true）。
     Position rep;
