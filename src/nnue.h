@@ -195,12 +195,17 @@ public:
 private:
     friend class NnueEvalState;
 
-    explicit NnueModel(std::unique_ptr<NnueV3Parameters> v3, std::uint32_t content_crc32);
+    explicit NnueModel(std::unique_ptr<NnueV3Parameters> v3,
+                       AlignedBuffer<std::int16_t> ft_bias,
+                       AlignedBuffer<std::int16_t> ft_weights,
+                       AlignedBuffer<std::int32_t> psqt_weights,
+                       std::uint32_t content_crc32);
     static std::shared_ptr<const NnueModel> create_v3_with_crc(NnueV3Parameters parameters,
                                                                std::uint32_t crc,
                                                                bool use_provided_crc,
                                                                std::string& error);
 
+    void prefetch_feature(int feature) const noexcept;
     void refresh_side_raw(const Position& position, Color perspective,
                           std::int16_t* dst_ft, std::int32_t* dst_psqt) const;
     void refresh_side_finny(const Position& position, Color perspective,
@@ -219,6 +224,9 @@ private:
 
     std::unique_ptr<NnueV3Parameters> v3_;
     std::uint32_t content_crc32_ = 0;
+    AlignedBuffer<std::int16_t> v3_ft_bias_;
+    AlignedBuffer<std::int16_t> v3_ft_weights_;
+    AlignedBuffer<std::int32_t> v3_psqt_weights_;
     std::array<AlignedBuffer<std::int8_t>, kNnueV3Buckets> v3_fc1_packed_;
     // fc1 の積和を 16 bit のまま何かたまりまで足しても桁あふれしないか（6・4・1、読み込み時に確かめる）。
     std::array<int, kNnueV3Buckets> v3_fc1_group_{};

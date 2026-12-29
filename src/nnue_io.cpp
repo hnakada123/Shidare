@@ -251,6 +251,52 @@ std::uint32_t compute_payload_crc32(const NnueV3Parameters& p) {
     return crc.finish();
 }
 
+bool validate_bucket_parameters(const NnueV3Parameters& parameters, std::size_t l2,
+                                std::size_t fc1_in, std::string& error) {
+    for (int b = 0; b < kNnueV3Buckets; ++b) {
+        const auto& bk = parameters.buckets[b];
+        if (bk.fc1_bias.size() != l2 ||
+            bk.fc1_weights.size() != l2 * fc1_in ||
+            bk.fc2_weights.size() != static_cast<std::size_t>(kNnueV3L3) * l2) {
+            error = "NNUE v3/v4 FC1/FC2 dimension mismatch";
+            return false;
+        }
+        if (std::any_of(bk.fc1_bias.begin(), bk.fc1_bias.end(),
+                        [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2000000; }) ||
+            std::any_of(bk.fc1_weights.begin(), bk.fc1_weights.end(),
+                        [](std::int8_t x) { return std::abs(int(x)) > 127; }) ||
+            std::any_of(bk.fc2_bias.begin(), bk.fc2_bias.end(),
+                        [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2000000; }) ||
+            std::any_of(bk.fc2_weights.begin(), bk.fc2_weights.end(),
+                        [](std::int8_t x) { return std::abs(int(x)) > 127; }) ||
+            std::abs(static_cast<long long>(bk.fc3_bias)) > 100000000 ||
+            std::any_of(bk.fc3_weights.begin(), bk.fc3_weights.end(),
+                        [](std::int16_t x) { return std::abs(int(x)) > 16384; })) {
+            error = "NNUE v3 bucket parameter outside supported range";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_ft_ranges(int tempo,
+                        const std::int16_t* ft_bias, std::size_t bias_len,
+                        const std::int16_t* ft_weights, std::size_t weights_len,
+                        const std::int32_t* psqt_weights, std::size_t psqt_len,
+                        std::string& error) {
+    if (std::abs(static_cast<long long>(tempo)) > 1000 ||
+        std::any_of(ft_bias, ft_bias + bias_len,
+                    [](std::int16_t x) { return std::abs(int(x)) > 2047; }) ||
+        std::any_of(ft_weights, ft_weights + weights_len,
+                    [](std::int16_t x) { return std::abs(int(x)) > 767; }) ||
+        std::any_of(psqt_weights, psqt_weights + psqt_len,
+                    [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2097152; })) {
+        error = "NNUE v3 parameter outside supported range";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 std::shared_ptr<const NnueModel> NnueModel::create_v3_with_crc(NnueV3Parameters parameters,
@@ -274,42 +320,32 @@ std::shared_ptr<const NnueModel> NnueModel::create_v3_with_crc(NnueV3Parameters 
         error = "NNUE v3 feature transformer dimension mismatch";
         return {};
     }
-    if (std::abs(static_cast<long long>(parameters.tempo)) > 1000 ||
-        std::any_of(parameters.ft_bias.begin(), parameters.ft_bias.end(),
-                    [](std::int16_t x) { return std::abs(int(x)) > 2047; }) ||
-        std::any_of(parameters.ft_weights.begin(), parameters.ft_weights.end(),
-                    [](std::int16_t x) { return std::abs(int(x)) > 767; }) ||
-        std::any_of(parameters.psqt_weights.begin(), parameters.psqt_weights.end(),
-                    [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2097152; })) {
-        error = "NNUE v3 parameter outside supported range";
+    if (!validate_ft_ranges(parameters.tempo,
+                            parameters.ft_bias.data(), parameters.ft_bias.size(),
+                            parameters.ft_weights.data(), parameters.ft_weights.size(),
+                            parameters.psqt_weights.data(), parameters.psqt_weights.size(),
+                            error)) {
         return {};
     }
-    for (int b = 0; b < kNnueV3Buckets; ++b) {
-        const auto& bk = parameters.buckets[b];
-        if (bk.fc1_bias.size() != l2 ||
-            bk.fc1_weights.size() != l2 * fc1_in ||
-            bk.fc2_weights.size() != static_cast<std::size_t>(kNnueV3L3) * l2) {
-            error = "NNUE v3/v4 FC1/FC2 dimension mismatch";
-            return {};
-        }
-        if (std::any_of(bk.fc1_bias.begin(), bk.fc1_bias.end(),
-                        [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2000000; }) ||
-            std::any_of(bk.fc1_weights.begin(), bk.fc1_weights.end(),
-                        [](std::int8_t x) { return std::abs(int(x)) > 127; }) ||
-            std::any_of(bk.fc2_bias.begin(), bk.fc2_bias.end(),
-                        [](std::int32_t x) { return std::abs(static_cast<long long>(x)) > 2000000; }) ||
-            std::any_of(bk.fc2_weights.begin(), bk.fc2_weights.end(),
-                        [](std::int8_t x) { return std::abs(int(x)) > 127; }) ||
-            std::abs(static_cast<long long>(bk.fc3_bias)) > 100000000 ||
-            std::any_of(bk.fc3_weights.begin(), bk.fc3_weights.end(),
-                        [](std::int16_t x) { return std::abs(int(x)) > 16384; })) {
-            error = "NNUE v3 bucket parameter outside supported range";
-            return {};
-        }
+    if (!validate_bucket_parameters(parameters, l2, fc1_in, error)) {
+        return {};
     }
     const std::uint32_t final_crc = use_provided_crc ? crc : compute_payload_crc32(parameters);
+    AlignedBuffer<std::int16_t> ft_bias;
+    AlignedBuffer<std::int16_t> ft_weights;
+    AlignedBuffer<std::int32_t> psqt_weights;
+    ft_bias.allocate(parameters.ft_bias.size());
+    ft_weights.allocate(parameters.ft_weights.size());
+    psqt_weights.allocate(parameters.psqt_weights.size());
+    std::copy(parameters.ft_bias.begin(), parameters.ft_bias.end(), ft_bias.data());
+    std::copy(parameters.ft_weights.begin(), parameters.ft_weights.end(), ft_weights.data());
+    std::copy(parameters.psqt_weights.begin(), parameters.psqt_weights.end(), psqt_weights.data());
+    std::vector<std::int16_t>().swap(parameters.ft_bias);
+    std::vector<std::int16_t>().swap(parameters.ft_weights);
+    std::vector<std::int32_t>().swap(parameters.psqt_weights);
     return std::shared_ptr<const NnueModel>(
-        new NnueModel(std::make_unique<NnueV3Parameters>(std::move(parameters)), final_crc));
+        new NnueModel(std::make_unique<NnueV3Parameters>(std::move(parameters)),
+                      std::move(ft_bias), std::move(ft_weights), std::move(psqt_weights), final_crc));
 }
 
 std::shared_ptr<const NnueModel> NnueModel::create_v3(NnueV3Parameters parameters, std::string& error) {
@@ -387,14 +423,17 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
         const std::size_t l2_sz = static_cast<std::size_t>(p.l2);
         const std::size_t fc1_in =
             static_cast<std::size_t>(nnue_detail::v3_fc1_input_dim(p.l1_half, p.activation));
-        p.ft_bias.resize(l1);
-        p.ft_weights.resize(static_cast<std::size_t>(kNnueV3FeatureCount) * l1);
-        p.psqt_weights.resize(static_cast<std::size_t>(kNnueV3FeatureCount) * kNnueV3Buckets);
+        AlignedBuffer<std::int16_t> ft_bias;
+        AlignedBuffer<std::int16_t> ft_weights;
+        AlignedBuffer<std::int32_t> psqt_weights;
+        ft_bias.allocate(l1);
+        ft_weights.allocate(static_cast<std::size_t>(kNnueV3FeatureCount) * l1);
+        psqt_weights.allocate(static_cast<std::size_t>(kNnueV3FeatureCount) * kNnueV3Buckets);
 
         CheckedBinaryReader reader(file, expected_size);
-        bool ok = reader.read_i16_array(p.ft_bias.data(), p.ft_bias.size()) &&
-                  reader.read_i16_array(p.ft_weights.data(), p.ft_weights.size()) &&
-                  reader.read_i32_array(p.psqt_weights.data(), p.psqt_weights.size());
+        bool ok = reader.read_i16_array(ft_bias.data(), ft_bias.size()) &&
+                  reader.read_i16_array(ft_weights.data(), ft_weights.size()) &&
+                  reader.read_i32_array(psqt_weights.data(), psqt_weights.size());
         for (int b = 0; ok && b < kNnueV3Buckets; ++b) {
             auto& bk = p.buckets[b];
             bk.fc1_bias.resize(l2_sz);
@@ -419,7 +458,18 @@ std::shared_ptr<const NnueModel> NnueModel::load(const std::filesystem::path& pa
             error = "NNUE checksum mismatch";
             return {};
         }
-        return create_v3_with_crc(std::move(p), actual_crc, true, error);
+        if (!validate_ft_ranges(p.tempo,
+                                ft_bias.data(), ft_bias.size(),
+                                ft_weights.data(), ft_weights.size(),
+                                psqt_weights.data(), psqt_weights.size(),
+                                error) ||
+            !validate_bucket_parameters(p, l2_sz, fc1_in, error)) {
+            return {};
+        }
+        return std::shared_ptr<const NnueModel>(
+            new NnueModel(std::make_unique<NnueV3Parameters>(std::move(p)),
+                          std::move(ft_bias), std::move(ft_weights), std::move(psqt_weights),
+                          actual_crc));
     } catch (const std::bad_alloc&) {
         error = "Out of memory loading NNUE: " + path_to_text(path);
         return {};
@@ -453,9 +503,11 @@ bool NnueModel::save(const std::filesystem::path& path, std::string& error) cons
                              dims, kV3HeaderScales, expected, content_crc32_}) {
         writer.write_u32(value);
     }
-    for (const auto v : v3_->ft_bias) writer.write_i16(v);
-    for (const auto v : v3_->ft_weights) writer.write_i16(v);
-    for (const auto v : v3_->psqt_weights) writer.write_u32(static_cast<std::uint32_t>(v));
+    for (std::size_t i = 0; i < v3_ft_bias_.size(); ++i) writer.write_i16(v3_ft_bias_.data()[i]);
+    for (std::size_t i = 0; i < v3_ft_weights_.size(); ++i) writer.write_i16(v3_ft_weights_.data()[i]);
+    for (std::size_t i = 0; i < v3_psqt_weights_.size(); ++i) {
+        writer.write_u32(static_cast<std::uint32_t>(v3_psqt_weights_.data()[i]));
+    }
     for (int b = 0; b < kNnueV3Buckets; ++b) {
         const auto& bk = v3_->buckets[b];
         for (const auto v : bk.fc1_bias) writer.write_u32(static_cast<std::uint32_t>(v));

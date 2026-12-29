@@ -44,51 +44,70 @@ inline int tzcnt_u32(unsigned x) {
 // ---------------------------------------------------------------------------
 // Feature Transformer (FT) + Direct PSQT 更新カーネル
 
+inline void prefetch_ft_row(const std::int16_t* ft_w, const std::int32_t* psqt_w,
+                            int l1, int buckets, int feature) noexcept {
+#if defined(__AVX2__)
+    const auto* w = reinterpret_cast<const char*>(ft_w + static_cast<std::size_t>(feature) * l1);
+    const std::size_t bytes = static_cast<std::size_t>(l1) * sizeof(std::int16_t);
+    for (std::size_t off = 0; off < bytes; off += 64) {
+        _mm_prefetch(w + off, _MM_HINT_T0);
+    }
+    _mm_prefetch(reinterpret_cast<const char*>(psqt_w + static_cast<std::size_t>(feature) * buckets),
+                 _MM_HINT_T0);
+#else
+    (void)ft_w;
+    (void)psqt_w;
+    (void)l1;
+    (void)buckets;
+    (void)feature;
+#endif
+}
+
 inline void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt, int l1, int buckets,
                               const std::int16_t* ft_w, const std::int32_t* psqt_w,
                               const int* added, int n_add, const int* removed, int n_sub,
                               std::int16_t* ft_copy = nullptr) {
 #if defined(__AVX2__)
     for (int j = 0; j < l1; j += 64) {
-        __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ft + j));
-        __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ft + j + 16));
-        __m256i r2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ft + j + 32));
-        __m256i r3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ft + j + 48));
+        __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j));
+        __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 16));
+        __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 32));
+        __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 48));
         for (int i = 0; i < n_add; ++i) {
             const std::int16_t* w = ft_w + static_cast<std::size_t>(added[i]) * l1 + j;
-            r0 = _mm256_add_epi16(r0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w)));
-            r1 = _mm256_add_epi16(r1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 16)));
-            r2 = _mm256_add_epi16(r2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32)));
-            r3 = _mm256_add_epi16(r3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 48)));
+            r0 = _mm256_add_epi16(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+            r1 = _mm256_add_epi16(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+            r2 = _mm256_add_epi16(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+            r3 = _mm256_add_epi16(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
         }
         for (int i = 0; i < n_sub; ++i) {
             const std::int16_t* w = ft_w + static_cast<std::size_t>(removed[i]) * l1 + j;
-            r0 = _mm256_sub_epi16(r0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w)));
-            r1 = _mm256_sub_epi16(r1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 16)));
-            r2 = _mm256_sub_epi16(r2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32)));
-            r3 = _mm256_sub_epi16(r3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 48)));
+            r0 = _mm256_sub_epi16(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+            r1 = _mm256_sub_epi16(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+            r2 = _mm256_sub_epi16(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+            r3 = _mm256_sub_epi16(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
         }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j), r0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j + 16), r1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j + 32), r2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft + j + 48), r3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j), r0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 16), r1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 32), r2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 48), r3);
         if (ft_copy != nullptr) {
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j), r0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j + 16), r1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j + 32), r2);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ft_copy + j + 48), r3);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j), r0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 16), r1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 32), r2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 48), r3);
         }
     }
-    __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(psqt));
+    __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i*>(psqt));
     for (int i = 0; i < n_add; ++i) {
         const std::int32_t* pw = psqt_w + static_cast<std::size_t>(added[i]) * buckets;
-        p = _mm256_add_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pw)));
+        p = _mm256_add_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(pw)));
     }
     for (int i = 0; i < n_sub; ++i) {
         const std::int32_t* pw = psqt_w + static_cast<std::size_t>(removed[i]) * buckets;
-        p = _mm256_sub_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pw)));
+        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(pw)));
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(psqt), p);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(psqt), p);
 #else
     for (int i = 0; i < n_add; ++i) {
         const std::int16_t* w = ft_w + static_cast<std::size_t>(added[i]) * l1;
@@ -127,35 +146,35 @@ inline void ft_update_copy(const std::int16_t* src_ft, std::int16_t* dst_ft,
 
 #if defined(__AVX2__)
     for (int j = 0; j < l1; j += 64) {
-        __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ft + j));
-        __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ft + j + 16));
-        __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ft + j + 32));
-        __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ft + j + 48));
+        __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j));
+        __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j + 16));
+        __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j + 32));
+        __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j + 48));
         for (int i = 0; i < NAdd; ++i) {
-            v0 = _mm256_add_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j)));
-            v1 = _mm256_add_epi16(v1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j + 16)));
-            v2 = _mm256_add_epi16(v2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j + 32)));
-            v3 = _mm256_add_epi16(v3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j + 48)));
+            v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j)));
+            v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(add_ft[i] + j + 48)));
         }
         for (int i = 0; i < NSub; ++i) {
-            v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j)));
-            v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j + 16)));
-            v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j + 32)));
-            v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j + 48)));
+            v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j)));
+            v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(sub_ft[i] + j + 48)));
         }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_ft + j), v0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_ft + j + 16), v1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_ft + j + 32), v2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_ft + j + 48), v3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ft + j), v0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ft + j + 16), v1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ft + j + 32), v2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ft + j + 48), v3);
     }
-    __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_psqt));
+    __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_psqt));
     for (int i = 0; i < NAdd; ++i) {
-        p = _mm256_add_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add_ps[i])));
+        p = _mm256_add_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(add_ps[i])));
     }
     for (int i = 0; i < NSub; ++i) {
-        p = _mm256_sub_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub_ps[i])));
+        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(sub_ps[i])));
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_psqt), p);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst_psqt), p);
 #else
     for (int j = 0; j < l1; ++j) {
         int acc = src_ft[j];

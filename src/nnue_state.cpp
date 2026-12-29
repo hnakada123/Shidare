@@ -122,26 +122,66 @@ int NnueEvalState::resolve_alias_ply(int ply) const {
 
 void NnueEvalState::ensure_computed(const Position& position, int ply) {
     const int target = resolve_alias_ply(ply);
-    for (int side = 0; side < 2; ++side) {
-        if (slots_[static_cast<std::size_t>(target)].computed[side]) continue;
-        const Color perspective = static_cast<Color>(side);
-
-        // 計算済みの最も近い祖先まで遡る（null move は alias_ply でスキップ）。
+    // スタックプローブ（-fstack-clash-protection）や大規模ゼロ初期化を避けるため配列は未初期化に保つ。
+    struct SidePlan {
         int chain[kMaxDepth + 1];
-        int chain_len = 0;
+        int first_added[4];
+        int first_removed[4];
+        int chain_len;
+        int cur;
+        int first_n_add;
+        int first_n_sub;
+        bool skip;
+        bool need_refresh;
+    };
+    SidePlan plans[2];
+
+    for (int side = 0; side < 2; ++side) {
+        SidePlan& plan = plans[side];
+        plan.chain_len = 0;
+        plan.cur = target;
+        plan.first_n_add = 0;
+        plan.first_n_sub = 0;
+        plan.need_refresh = false;
+        if (slots_[static_cast<std::size_t>(target)].computed[side]) {
+            plan.skip = true;
+            continue;
+        }
+        plan.skip = false;
+        const Color perspective = static_cast<Color>(side);
         int cur = target;
-        bool need_refresh = false;
         while (cur > 0 && !slots_[static_cast<std::size_t>(cur)].computed[side]) {
             const int prev = resolve_alias_ply(cur - 1);
             if (slots_[static_cast<std::size_t>(cur)].king_square[side] !=
                 slots_[static_cast<std::size_t>(prev)].king_square[side]) {
-                need_refresh = true;
+                plan.need_refresh = true;
                 break;
             }
-            chain[chain_len++] = cur;
+            plan.chain[plan.chain_len++] = cur;
             cur = prev;
         }
-        if (need_refresh || !slots_[static_cast<std::size_t>(cur)].computed[side]) {
+        plan.cur = cur;
+        if (!plan.need_refresh && slots_[static_cast<std::size_t>(cur)].computed[side] &&
+            plan.chain_len > 0) {
+            const int first_dst = plan.chain[plan.chain_len - 1];
+            NnueModel::collect_dirty_delta(slots_[static_cast<std::size_t>(first_dst)].dirty,
+                                           perspective, plan.first_added, plan.first_n_add,
+                                           plan.first_removed, plan.first_n_sub);
+        }
+    }
+
+    // side 0 の AVX2 演算を始める前に side 1 の先頭ステップ重み行を DRAM から先行プリフェッチする。
+    if (!plans[1].skip && !plans[1].need_refresh &&
+        slots_[static_cast<std::size_t>(plans[1].cur)].computed[1] && plans[1].chain_len > 0) {
+        for (int k = 0; k < plans[1].first_n_add; ++k) model_->prefetch_feature(plans[1].first_added[k]);
+        for (int k = 0; k < plans[1].first_n_sub; ++k) model_->prefetch_feature(plans[1].first_removed[k]);
+    }
+
+    for (int side = 0; side < 2; ++side) {
+        const SidePlan& plan = plans[side];
+        if (plan.skip) continue;
+        const Color perspective = static_cast<Color>(side);
+        if (plan.need_refresh || !slots_[static_cast<std::size_t>(plan.cur)].computed[side]) {
             const int king = position.find_king(perspective);
             bool mirror = false;
             const int bucket = NnueModel::v3_king_bucket(king, perspective, mirror);
@@ -155,20 +195,40 @@ void NnueEvalState::ensure_computed(const Position& position, int ply) {
             continue;
         }
 
-        int src_idx = cur;
-        for (int i = chain_len - 1; i >= 0; --i) {
-            const int dst_idx = chain[i];
-            int added[4];
-            int removed[4];
-            int n_add = 0;
-            int n_sub = 0;
-            NnueModel::collect_dirty_delta(slots_[static_cast<std::size_t>(dst_idx)].dirty,
-                                           perspective, added, n_add, removed, n_sub);
+        int src_idx = plan.cur;
+        const int top = plan.chain_len - 1;
+        int cur_added[4];
+        int cur_removed[4];
+        int cur_n_add = plan.first_n_add;
+        int cur_n_sub = plan.first_n_sub;
+        for (int k = 0; k < cur_n_add; ++k) cur_added[k] = plan.first_added[k];
+        for (int k = 0; k < cur_n_sub; ++k) cur_removed[k] = plan.first_removed[k];
+
+        for (int i = top; i >= 0; --i) {
+            int next_added[4];
+            int next_removed[4];
+            int next_n_add = 0;
+            int next_n_sub = 0;
+            if (i > 0) {
+                const int next_dst = plan.chain[i - 1];
+                NnueModel::collect_dirty_delta(slots_[static_cast<std::size_t>(next_dst)].dirty,
+                                               perspective, next_added, next_n_add,
+                                               next_removed, next_n_sub);
+                for (int k = 0; k < next_n_add; ++k) model_->prefetch_feature(next_added[k]);
+                for (int k = 0; k < next_n_sub; ++k) model_->prefetch_feature(next_removed[k]);
+            }
+            const int dst_idx = plan.chain[i];
             model_->apply_delta_raw(slot_ft(src_idx, side), slot_psqt(src_idx, side),
                                     slot_ft(dst_idx, side), slot_psqt(dst_idx, side),
-                                    added, n_add, removed, n_sub);
+                                    cur_added, cur_n_add, cur_removed, cur_n_sub);
             slots_[static_cast<std::size_t>(dst_idx)].computed[side] = true;
             src_idx = dst_idx;
+            if (i > 0) {
+                cur_n_add = next_n_add;
+                cur_n_sub = next_n_sub;
+                for (int k = 0; k < cur_n_add; ++k) cur_added[k] = next_added[k];
+                for (int k = 0; k < cur_n_sub; ++k) cur_removed[k] = next_removed[k];
+            }
         }
     }
 }

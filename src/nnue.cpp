@@ -46,8 +46,16 @@ inline std::int8_t finny_board_tag(int piece, Color perspective) {
 
 }  // namespace
 
-NnueModel::NnueModel(std::unique_ptr<NnueV3Parameters> v3, std::uint32_t content_crc32)
-    : v3_(std::move(v3)), content_crc32_(content_crc32) {
+NnueModel::NnueModel(std::unique_ptr<NnueV3Parameters> v3,
+                     AlignedBuffer<std::int16_t> ft_bias,
+                     AlignedBuffer<std::int16_t> ft_weights,
+                     AlignedBuffer<std::int32_t> psqt_weights,
+                     std::uint32_t content_crc32)
+    : v3_(std::move(v3)),
+      content_crc32_(content_crc32),
+      v3_ft_bias_(std::move(ft_bias)),
+      v3_ft_weights_(std::move(ft_weights)),
+      v3_psqt_weights_(std::move(psqt_weights)) {
     const int l1 = v3_->l1_half;
     const int l2 = v3_->l2;
     const int fc1_in = nnue_detail::v3_fc1_input_dim(l1, v3_->activation);
@@ -157,6 +165,12 @@ std::vector<int> NnueModel::active_features_v3(const Position& position, Color p
     return features;
 }
 
+void NnueModel::prefetch_feature(int feature) const noexcept {
+    if (feature < 0) return;
+    nnue_simd::prefetch_ft_row(v3_ft_weights_.data(), v3_psqt_weights_.data(),
+                               v3_->l1_half, kNnueV3Buckets, feature);
+}
+
 void NnueModel::refresh_side_raw(const Position& position, Color perspective,
                                  std::int16_t* dst_ft, std::int32_t* dst_psqt) const {
     const int l1 = v3_->l1_half;
@@ -179,10 +193,10 @@ void NnueModel::refresh_side_raw(const Position& position, Color perspective,
             }
         }
     }
-    std::copy_n(v3_->ft_bias.data(), l1, dst_ft);
+    std::copy_n(v3_ft_bias_.data(), l1, dst_ft);
     std::fill_n(dst_psqt, kNnueV3Buckets, 0);
     nnue_simd::ft_update_inplace(dst_ft, dst_psqt, l1, kNnueV3Buckets,
-                                 v3_->ft_weights.data(), v3_->psqt_weights.data(),
+                                 v3_ft_weights_.data(), v3_psqt_weights_.data(),
                                  added, n_add, nullptr, 0);
 }
 
@@ -197,7 +211,7 @@ void NnueModel::refresh_side_finny(const Position& position, Color perspective,
     const int base = bucket * kNnueV3FeaturesPerKing;
 
     if (!entry.initialized) {
-        std::copy_n(v3_->ft_bias.data(), l1, entry_ft);
+        std::copy_n(v3_ft_bias_.data(), l1, entry_ft);
         std::fill_n(entry_psqt, kNnueV3Buckets, 0);
         entry.board.fill(0);
         entry.hands[0].fill(0);
@@ -260,7 +274,7 @@ void NnueModel::refresh_side_finny(const Position& position, Color perspective,
 
     // キャッシュの更新と書き出しを 1 回の走査で済ませる。
     nnue_simd::ft_update_inplace(entry_ft, entry_psqt, l1, kNnueV3Buckets,
-                                 v3_->ft_weights.data(), v3_->psqt_weights.data(),
+                                 v3_ft_weights_.data(), v3_psqt_weights_.data(),
                                  added, n_add, removed, n_sub, dst_ft);
     std::copy_n(entry_psqt, kNnueV3Buckets, dst_psqt);
 }
@@ -270,7 +284,7 @@ void NnueModel::apply_delta_raw(const std::int16_t* src_ft, const std::int32_t* 
                                 const int* added, int n_add, const int* removed, int n_sub) const {
     nnue_simd::ft_update(src_ft, dst_ft, src_psqt, dst_psqt,
                          v3_->l1_half, kNnueV3Buckets,
-                         v3_->ft_weights.data(), v3_->psqt_weights.data(),
+                         v3_ft_weights_.data(), v3_psqt_weights_.data(),
                          added, n_add, removed, n_sub);
 }
 
