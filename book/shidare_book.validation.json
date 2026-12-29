@@ -1,11 +1,11 @@
 {
   "success": true,
   "source_type": "self-search",
-  "book_sha256": "0de944a235bf3b4b828688d1237bafc9f8b87fe0d74122f2afea18fcc6376080",
-  "provenance_sha256": "4af40a4982ca8fa3b72ce6699ae1cba47c77fb4fb45719007a9a4686963da307",
-  "referee_sha256": "58978b317d87491bec0f62f9024614d871b1457997c2e9e430d7a0b055893e70",
-  "checked_positions": 3711,
-  "checked_candidates_and_ponder": 3711,
+  "book_sha256": "bafc7232f845a4c710ea98f9800803d9186f0bc61af6476393bed484e3738f7f",
+  "provenance_sha256": "e57f85f98e9163a3494309520bb4972590a34313306fcaefce6f6f530b1a7017",
+  "referee_sha256": "4847a7df835c3252b0a7f90aa578e47c8619d242544f9f39e0f202781cb9661a",
+  "checked_positions": 4453,
+  "checked_candidates_and_ponder": 4453,
   "analysis_and_filter_consistent": true,
   "limitation": "Legal replay uses Shidare Position; this is not an independent strength evaluation"
 }
