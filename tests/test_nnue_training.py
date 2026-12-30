@@ -462,6 +462,78 @@ class NnueV3ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(sdata.SdataError, 'multiple of 112'):
                 sdata.SdataStream(lib, [trunc], 16, threads=1)
 
+    def test_multipv_sibling_group_datagen_reader_and_stream(self):
+        import subprocess
+        datagen = ENGINE.resolve().parent / 'shidare_datagen'
+        library = ENGINE.resolve().parent / 'libshidare_sdata.so'
+        if not datagen.exists() or not library.exists():
+            self.skipTest('shidare_datagen or libshidare_sdata.so not built')
+        lib = sdata.load_library(library)
+        with tempfile.TemporaryDirectory() as temp:
+            mpv1 = Path(temp) / 'groups1.mpv'
+            mpv2 = Path(temp) / 'groups2.mpv'
+            for dst in (mpv1, mpv2):
+                res = subprocess.run([
+                    str(datagen), '--mpv-output', str(dst), '--mpv-groups', '24',
+                    '--threads', '1', '--nodes', '300', '--mpv-nodes', '500', '--depth', '5',
+                    '--mpv-width', '4', '--mpv-prob', '1.0', '--mpv-min-ply', '4',
+                    '--min-random-plies', '2', '--max-random-plies', '2', '--seed', '4242',
+                ], check=True, capture_output=True, **TEXT, timeout=60)
+                self.assertIn('24 mpv_groups', res.stderr)
+            self.assertEqual(mpv1.stat().st_size, 24 * 584)
+            self.assertEqual(mpv1.read_bytes(), mpv2.read_bytes())
+
+            raw = np.fromfile(mpv1, dtype=sdata.SDATA_MPV_DTYPE)
+            self.assertEqual(len(raw), 24)
+            self.assertTrue(np.all((raw['num_children'] >= 2) & (raw['num_children'] <= 4)))
+            for row in raw:
+                k = int(row['num_children'])
+                scores = row['child_scores_cp'][:k]
+                self.assertTrue(np.all(np.diff(scores) <= 0), f'MultiPV scores not sorted descending: {scores}')
+                self.assertEqual(int(row['root']['score_cp']), int(scores[0]))
+
+            with sdata.MpvReader(lib, [mpv1], 8, validation=False, val_percent=25, mirror_prob_pct=0, seed=1) as tr, \
+                    sdata.MpvReader(lib, [mpv1], 8, validation=True, val_percent=25, mirror_prob_pct=0, seed=1) as va:
+                self.assertEqual(tr.count + va.count, 24)
+                batches = list(tr.batches())
+                self.assertEqual(sum(b['num_groups'] for b in batches), tr.count)
+                for b in batches:
+                    g = b['num_groups']
+                    num_pos = len(b['buckets'])
+                    self.assertGreaterEqual(num_pos, 3 * g)
+                    self.assertLessEqual(num_pos, 5 * g)
+                    self.assertEqual(b['stm_off'][0], 0)
+                    self.assertTrue(np.all(np.diff(np.append(b['stm_off'], len(b['stm_idx']))) > 0))
+                    self.assertTrue(np.all((b['stm_idx'] >= 0) & (b['stm_idx'] < nnue_v3.FEATURES)))
+                    self.assertTrue(np.all((b['best_to_sq'] >= 0) & (b['best_to_sq'] < 81)))
+                    self.assertTrue(np.all((b['best_from_drop'] >= 0) & (b['best_from_drop'] < 88)))
+                    self.assertTrue(np.all((b['best_action'] >= 0) & (b['best_action'] < 28)))
+                    for gi in range(g):
+                        cnt = int(b['child_counts'][gi])
+                        self.assertIn(cnt, (2, 3, 4))
+                        self.assertTrue(np.all((b['child_pos_idx'][gi, :cnt] >= g) &
+                                               (b['child_pos_idx'][gi, :cnt] < num_pos)))
+                        self.assertEqual(set(b['child_signs'][gi, :cnt].tolist()) <= {-1.0, 1.0}, True)
+                        self.assertTrue(np.all(b['child_signs'][gi, cnt:] == 0.0))
+
+            # Horizontal mirror=100% must mirror oriented squares consistently
+            with sdata.MpvReader(lib, [mpv1], 24, mirror_prob_pct=0, seed=1) as r0, \
+                    sdata.MpvReader(lib, [mpv1], 24, mirror_prob_pct=100, seed=1) as r100:
+                b0, b100 = r0.next_batch(), r100.next_batch()
+                mir = lambda sq: (sq // 9) * 9 + (8 - (sq % 9))
+                self.assertTrue(np.array_equal(mir(b0['best_to_sq']), b100['best_to_sq']))
+                board_mask = b0['best_from_drop'] < 81
+                self.assertTrue(np.array_equal(mir(b0['best_from_drop'][board_mask]),
+                                               b100['best_from_drop'][board_mask]))
+                self.assertTrue(np.array_equal(b0['best_from_drop'][~board_mask],
+                                               b100['best_from_drop'][~board_mask]))
+
+            with sdata.MpvStream(lib, [mpv1], 10, mirror_prob_pct=50, seed=7, threads=2, ring=2) as st:
+                it = iter(st)
+                sb = next(it)
+                self.assertEqual(sb['num_groups'], 10)
+                self.assertGreaterEqual(len(sb['buckets']), 30)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

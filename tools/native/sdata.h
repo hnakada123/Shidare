@@ -32,6 +32,25 @@ struct SdataRecord {
 
 static_assert(sizeof(SdataRecord) == 112, "SdataRecord must be exactly 112 bytes");
 
+// MultiPV 兄弟対照学習および補助 Policy 学習用の固定長グループ記録（584 バイト、ゼロパディング）。
+// root は探索起点の静かな非王手局面 x_0、leaves[0..num_children-1] は上位 MultiPV 候補手から
+// 静止探索で到達した互いに異なる静かな末端局面 z_k を格納する。
+struct SdataMpvGroup {
+    SdataRecord root{};                  // 112B: parent position x_0 (score_cp = s_0, wdl = root STM outcome)
+    SdataRecord leaves[4]{};             // 448B: up to 4 distinct qsearch-settled quiet leaf positions z_0..z_3
+    std::int16_t child_scores_cp[4]{};   //   8B: root-STM-perspective MultiPV search scores s_0 >= s_1 >= ...
+    std::int16_t root_static_cp = 0;     //   2B: static evaluation of x_0 before search (root STM perspective)
+    std::int16_t root_qsearch_cp = 0;    //   2B: qsearch evaluation of x_0 before deep search (root STM perspective)
+    std::uint8_t num_children = 0;       //   1B: valid children count K in 2..4
+    std::int8_t signs[4]{};              //   4B: +1 if leaves[k].stm == root.stm else -1 (0 for k >= K)
+    std::uint8_t best_to_sq = 0;         //   1B: root-STM-oriented destination square (0..80) of best move
+    std::uint8_t best_from_or_drop = 0;  //   1B: root-STM-oriented from_sq (0..80) or 81 + (drop_pt - 1) (81..87)
+    std::uint8_t best_piece_action = 0;  //   1B: 0..13=move(pt-1), 14..20=promote(pt-1), 21..27=drop(pt-1)
+    std::uint8_t child_to_sq[4]{};       //   4B: root-STM-oriented destination square (0..80) of moves 0..K-1
+};
+
+static_assert(sizeof(SdataMpvGroup) == 584, "SdataMpvGroup must be exactly 584 bytes");
+
 // ファイルにはヘッダーがない（--append や連結で記録を足せるようにするため）。
 // 代わりに読み込み側で各記録の欄が値域内かを確かめ、別形式や壊れたファイルを弾く。
 inline bool sdata_record_valid(const SdataRecord& rec) noexcept {
@@ -53,6 +72,26 @@ inline bool sdata_record_valid(const SdataRecord& rec) noexcept {
         }
     }
     return total <= 40;
+}
+
+inline bool sdata_mpv_group_valid(const SdataMpvGroup& grp) noexcept {
+    if (!sdata_record_valid(grp.root)) return false;
+    if (grp.num_children < 2 || grp.num_children > 4) return false;
+    if (grp.best_to_sq >= kSquareCount || grp.best_from_or_drop >= (kSquareCount + 7) ||
+        grp.best_piece_action >= 28) {
+        return false;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (k < grp.num_children) {
+            if (!sdata_record_valid(grp.leaves[k])) return false;
+            const std::int8_t expected_sign = (grp.leaves[k].stm == grp.root.stm) ? 1 : -1;
+            if (grp.signs[k] != expected_sign) return false;
+            if (grp.child_to_sq[k] >= kSquareCount) return false;
+        } else {
+            if (grp.signs[k] != 0) return false;
+        }
+    }
+    return true;
 }
 
 // 記録した駒から位相バケットを数え直す（v3_bucket_of と同じ定義。bucket 欄のない古い記録にも使える）。

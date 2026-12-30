@@ -39,6 +39,7 @@ namespace {
 
 struct DatagenConfig {
     std::string output_path;
+    std::string mpv_output_path;
     std::string eval_file;
     std::string opponent_eval_file;
     std::string opening_sfens_path;
@@ -47,8 +48,14 @@ struct DatagenConfig {
     std::vector<std::pair<std::string, std::string>> usi_options;
     bool append = false;
     std::uint64_t target_positions = 100000;
+    std::uint64_t target_mpv_groups = 0;
     int threads = 8;
     std::uint64_t nodes = 5000;
+    std::uint64_t mpv_nodes = 10000;
+    int mpv_width = 5;
+    double mpv_prob = 0.30;
+    int mpv_min_ply = 8;
+    int mpv_max_ply = 160;
     int max_depth = 12;
     int usi_depth = 0;
     std::size_t hash_mb = 4;
@@ -197,6 +204,32 @@ const std::vector<OptionSpec>& option_table() {
          }},
         {"--softmax-margin", "CP", "Max cp drop from best move allowed in softmax branching (default 90)",
          set_int_at_least(&DatagenConfig::softmax_margin, 0)},
+        {"--mpv-output", "PATH", "Output .mpv MultiPV sibling-group file (584B/group)",
+         set_string(&DatagenConfig::mpv_output_path)},
+        {"--mpv-groups", "N", "Target MultiPV sibling groups for --mpv-output (default: --positions)",
+         set_value(&DatagenConfig::target_mpv_groups, [](const std::string& t) { return std::stoull(t); })},
+        {"--mpv-nodes", "N", "Search nodes per MultiPV group root (default 10000)",
+         set_value(&DatagenConfig::mpv_nodes,
+                   [](const std::string& t) { return std::max<std::uint64_t>(200, std::stoull(t)); })},
+        {"--mpv-width", "K", "MultiPV width for sibling-group search (2..12, default 5)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             const int k = std::stoi(text);
+             if (k < 2 || k > 12) return false;
+             cfg.mpv_width = k;
+             return true;
+         }},
+        {"--mpv-prob", "P", "Probability of sampling an eligible ply for --mpv-output (default 0.30)",
+         [](DatagenConfig& cfg, const std::string& text) {
+             std::size_t end = 0;
+             const double p = std::stod(text, &end);
+             if (end != text.size() || !(p > 0.0 && p <= 1.0)) return false;
+             cfg.mpv_prob = p;
+             return true;
+         }},
+        {"--mpv-min-ply", "N", "Min ply for --mpv-output group sampling (default 8)",
+         set_int_at_least(&DatagenConfig::mpv_min_ply, 0)},
+        {"--mpv-max-ply", "N", "Max ply for --mpv-output group sampling (default 160)",
+         set_int_at_least(&DatagenConfig::mpv_max_ply, 1)},
         {"--seed", "S", "RNG seed (default 20260101)",
          set_value(&DatagenConfig::seed, [](const std::string& t) { return std::stoull(t); })},
         {"--append", nullptr, "Append to an existing output .sdata file",
@@ -250,8 +283,13 @@ int parse_args(int argc, char** argv, DatagenConfig& cfg) {
             return 2;
         }
     }
-    if (cfg.output_path.empty()) return 2;
-    if ((cfg.max_qsearch_gap > 0 || !cfg.opponent_eval_file.empty() || cfg.softmax_prob > 0.0) &&
+    if (cfg.output_path.empty() && cfg.mpv_output_path.empty()) return 2;
+    if (!cfg.convert_jsonl_path.empty() && cfg.output_path.empty()) return 2;
+    if (!cfg.mpv_output_path.empty() && cfg.target_mpv_groups == 0) {
+        cfg.target_mpv_groups = cfg.target_positions;
+    }
+    if ((cfg.max_qsearch_gap > 0 || !cfg.opponent_eval_file.empty() || cfg.softmax_prob > 0.0 ||
+         !cfg.mpv_output_path.empty()) &&
         !cfg.usi_teacher_path.empty()) {
         std::cerr << "Native-only options cannot be combined with --usi-teacher\n";
         return 2;
@@ -274,6 +312,9 @@ public:
     virtual TeacherResult analyze(const shogi::Position& position, const std::string& position_command,
                                   bool quick) = 0;
     virtual std::vector<SoftmaxCandidate> analyze_multipv(const shogi::Position&, int) { return {}; }
+    virtual std::vector<SoftmaxCandidate> analyze_multipv_budget(const shogi::Position&, int, std::uint64_t) {
+        return {};
+    }
     virtual bool failed() const { return false; }
 };
 
@@ -306,47 +347,73 @@ public:
     }
 
     std::vector<SoftmaxCandidate> analyze_multipv(const shogi::Position& position, int multipv) override {
+        return analyze_multipv_budget(position, multipv,
+                                      std::max<std::uint64_t>(1000, (play_.node_limit * 2) / 3));
+    }
+
+    std::vector<SoftmaxCandidate> analyze_multipv_budget(const shogi::Position& position,
+                                                         int multipv,
+                                                         std::uint64_t node_budget) override {
         const auto legal = position.generate_legal_moves();
         const int target_k = std::min(multipv, static_cast<int>(legal.size()));
         if (target_k < 2) return {};
 
         shogi::SearchOptions opts = play_;
         opts.multi_pv = target_k;
-        opts.node_limit = std::max<std::uint64_t>(1000, (play_.node_limit * 2) / 3);
+        opts.node_limit = std::max<std::uint64_t>(200, node_budget);
         stop_.store(false, std::memory_order_relaxed);
 
+        struct Slot {
+            bool seen = false;
+            bool valid_cp = false;
+            SoftmaxCandidate cand{};
+        };
+
         int current_depth = 0;
-        std::vector<std::optional<SoftmaxCandidate>> stage(static_cast<std::size_t>(target_k));
+        std::vector<Slot> stage(static_cast<std::size_t>(target_k));
         std::vector<SoftmaxCandidate> settled;
 
         search_.find_best_move(position, opts, stop_, [&](const shogi::SearchInfo& info) {
             if (!info.has_score || info.depth <= 0 || info.multipv < 1 || info.multipv > target_k) return;
             if (info.depth != current_depth) {
                 current_depth = info.depth;
-                std::fill(stage.begin(), stage.end(), std::nullopt);
+                std::fill(stage.begin(), stage.end(), Slot{});
             }
-            if (info.score_bound != shogi::ScoreBound::Exact ||
-                shogi::Search::is_decisive_score(info.score_cp) || info.pv.empty()) {
-                return;
+            Slot& slot = stage[static_cast<std::size_t>(info.multipv - 1)];
+            slot.seen = true;
+            slot.valid_cp = false;
+            if (info.score_bound == shogi::ScoreBound::Exact &&
+                !shogi::Search::is_decisive_score(info.score_cp) && !info.pv.empty()) {
+                const std::size_t sp = info.pv.find(' ');
+                const std::string_view first_tok =
+                    sp == std::string::npos ? std::string_view(info.pv) : std::string_view(info.pv).substr(0, sp);
+                const auto parsed = position.parse_usi_move(first_tok);
+                if (parsed.has_value()) {
+                    slot.valid_cp = true;
+                    slot.cand = SoftmaxCandidate{*parsed, info.score_cp};
+                }
             }
-            const std::size_t sp = info.pv.find(' ');
-            const std::string_view first_tok =
-                sp == std::string::npos ? std::string_view(info.pv) : std::string_view(info.pv).substr(0, sp);
-            const auto parsed = position.parse_usi_move(first_tok);
-            if (!parsed.has_value()) return;
-            stage[static_cast<std::size_t>(info.multipv - 1)] = SoftmaxCandidate{*parsed, info.score_cp};
 
-            bool all_ready = true;
+            bool all_seen = true;
             for (const auto& item : stage) {
-                if (!item.has_value()) {
-                    all_ready = false;
+                if (!item.seen) {
+                    all_seen = false;
                     break;
                 }
             }
-            if (all_ready) {
-                settled.clear();
-                settled.reserve(static_cast<std::size_t>(target_k));
-                for (const auto& item : stage) settled.push_back(*item);
+            if (all_seen) {
+                std::vector<SoftmaxCandidate> exact_cands;
+                exact_cands.reserve(static_cast<std::size_t>(target_k));
+                for (const auto& item : stage) {
+                    if (item.valid_cp) exact_cands.push_back(item.cand);
+                }
+                if (exact_cands.size() >= 2) {
+                    std::stable_sort(exact_cands.begin(), exact_cands.end(),
+                                     [](const SoftmaxCandidate& a, const SoftmaxCandidate& b) {
+                                         return a.score_cp > b.score_cp;
+                                     });
+                    settled = std::move(exact_cands);
+                }
             }
         });
         return settled;
@@ -459,9 +526,11 @@ private:
 struct Totals {
     std::mutex out_mutex;
     shogi::sdata_io::AlignedBinaryStream<shogi::SdataRecord>* out = nullptr;
+    shogi::sdata_io::AlignedBinaryStream<shogi::SdataMpvGroup>* mpv_out = nullptr;
     std::atomic_bool write_failed{false};
     std::atomic<int> teacher_failures{0};
     std::atomic<std::uint64_t> positions{0};
+    std::atomic<std::uint64_t> mpv_groups{0};
     std::atomic<std::uint64_t> games{0};
     std::atomic<std::uint64_t> black_wins{0};
     std::atomic<std::uint64_t> draws{0};
@@ -469,8 +538,32 @@ struct Totals {
     std::atomic<std::uint64_t> softmax_branches{0};
     std::atomic<std::uint64_t> next_game_id{0};
     std::array<std::uint64_t, shogi::kNnueV3Buckets> recorded_buckets{};
+    std::array<std::uint64_t, shogi::kNnueV3Buckets> recorded_mpv_buckets{};
     std::chrono::steady_clock::time_point start;
 };
+
+void encode_move_policy(const shogi::Move& mv,
+                        shogi::Color stm,
+                        std::uint8_t& out_to,
+                        std::uint8_t& out_from_or_drop,
+                        std::uint8_t& out_action) noexcept {
+    const bool white = (stm == shogi::Color::White);
+    out_to = static_cast<std::uint8_t>(white ? (80 - mv.to) : mv.to);
+    const int pt = std::clamp(static_cast<int>(mv.piece), 1, 14);
+    if (mv.drop) {
+        const int hand_pt = std::clamp(pt, 1, 7);
+        out_from_or_drop = static_cast<std::uint8_t>(81 + (hand_pt - 1));
+        out_action = static_cast<std::uint8_t>(21 + (hand_pt - 1));
+    } else {
+        out_from_or_drop = static_cast<std::uint8_t>(white ? (80 - mv.from) : mv.from);
+        if (mv.promote) {
+            const int base_pt = std::clamp(pt, 1, 7);
+            out_action = static_cast<std::uint8_t>(14 + (base_pt - 1));
+        } else {
+            out_action = static_cast<std::uint8_t>(pt - 1);
+        }
+    }
+}
 
 class GameWorker {
 public:
@@ -483,10 +576,20 @@ public:
         rules_.entering_king_rule = shogi::EnteringKingRule::CSARule24;
         rules_.generate_all_legal_moves = true;
         records_.reserve(256);
+        mpv_records_.reserve(64);
+    }
+
+    bool done() const noexcept {
+        const bool sdata_done =
+            cfg_.output_path.empty() || totals_.positions.load(std::memory_order_relaxed) >= cfg_.target_positions;
+        const bool mpv_done =
+            cfg_.mpv_output_path.empty() ||
+            totals_.mpv_groups.load(std::memory_order_relaxed) >= cfg_.target_mpv_groups;
+        return sdata_done && mpv_done;
     }
 
     void run() {
-        while (totals_.positions.load(std::memory_order_relaxed) < cfg_.target_positions &&
+        while (!done() &&
                !totals_.write_failed.load(std::memory_order_relaxed) && !teacher_.failed() &&
                (!opp_teacher_ || !opp_teacher_->failed())) {
             const std::uint64_t game_id = totals_.next_game_id.fetch_add(1, std::memory_order_relaxed);
@@ -547,6 +650,7 @@ private:
 
     int play(shogi::Position& pos, GameLine& line, std::uint64_t game_id) {
         records_.clear();
+        mpv_records_.clear();
         const bool swap_species = (opp_teacher_ != nullptr) && ((game_id & 1ULL) != 0ULL);
         Adjudicator adjudicator(cfg_);
         for (int ply = 0; ply < cfg_.max_plies; ++ply) {
@@ -556,7 +660,20 @@ private:
             const bool use_opp = (opp_teacher_ != nullptr) &&
                                  ((pos.side_to_move() == shogi::Color::White) != swap_species);
             Teacher& active_teacher = use_opp ? *opp_teacher_ : teacher_;
-            const auto result = active_teacher.analyze(pos, line.command(), false);
+
+            std::vector<SoftmaxCandidate> precomputed_mpv;
+            const bool sampled_mpv = maybe_record_mpv_group(pos, active_teacher, game_id, precomputed_mpv);
+
+            TeacherResult result;
+            if (sampled_mpv && !precomputed_mpv.empty()) {
+                result.has_move = true;
+                result.move = precomputed_mpv.front().move;
+                result.score_cp = precomputed_mpv.front().score_cp;
+                result.decisive = false;
+                result.exact = true;
+            } else {
+                result = active_teacher.analyze(pos, line.command(), false);
+            }
             if (active_teacher.failed()) return 1;
             if (!result.has_move) {
                 return result.terminal.is_terminal()
@@ -578,7 +695,9 @@ private:
             } else if (cfg_.softmax_prob > 0.0 && pos.ply_count() < cfg_.softmax_max_ply &&
                        result.exact && !result.decisive && !pos.is_in_check(pos.side_to_move()) &&
                        uniform_(rng_) < cfg_.softmax_prob) {
-                const auto cands = active_teacher.analyze_multipv(pos, cfg_.softmax_multipv);
+                const auto cands = !precomputed_mpv.empty()
+                                       ? precomputed_mpv
+                                       : active_teacher.analyze_multipv(pos, cfg_.softmax_multipv);
                 if (cands.size() >= 2) {
                     int best_sc = cands.front().score_cp;
                     for (const auto& c : cands) best_sc = std::max(best_sc, c.score_cp);
@@ -611,7 +730,7 @@ private:
                     }
                 }
             }
-            if (!random_move && !softmax_branched) record(pos, result, game_id);
+            if (!cfg_.output_path.empty() && !random_move && !softmax_branched) record(pos, result, game_id);
 
             if (result.exact || result.decisive) {
                 const int black_score =
@@ -655,34 +774,187 @@ private:
         }
     }
 
+    bool maybe_record_mpv_group(const shogi::Position& pos,
+                                Teacher& active_teacher,
+                                std::uint64_t game_id,
+                                std::vector<SoftmaxCandidate>& out_cands) {
+        if (cfg_.mpv_output_path.empty() ||
+            totals_.mpv_groups.load(std::memory_order_relaxed) >= cfg_.target_mpv_groups) {
+            return false;
+        }
+        const int ply = pos.ply_count();
+        if (ply < cfg_.mpv_min_ply || ply > cfg_.mpv_max_ply || pos.is_in_check(pos.side_to_move())) {
+            return false;
+        }
+        double prob = cfg_.mpv_prob;
+        if (cfg_.endgame_record_prob && shogi::nnue_features::v3_bucket_of(pos) >= 6) {
+            prob *= *cfg_.endgame_record_prob;
+        }
+        if (prob <= 0.0 || (prob < 1.0 && uniform_(rng_) >= prob)) {
+            return false;
+        }
+
+        const int root_static = std::clamp(evaluator_.evaluate(pos), -32000, 32000);
+        shogi::SearchOptions q_limits;
+        q_limits.node_limit = 512;
+        std::atomic_bool q_stop{false};
+        const auto root_q = shogi::diagnose_qsearch_leaf(evaluator_, pos, q_limits, q_stop, 12);
+        // 起点局面自身が駒取り合戦の最中（静止探索と静的評価が大きく乖離）であれば除外し、静かな意思決定点に絞る。
+        if (!root_q.complete || std::abs(root_q.score_cp) > cfg_.score_limit ||
+            std::abs(root_q.score_cp - root_static) > 220) {
+            return false;
+        }
+
+        out_cands = active_teacher.analyze_multipv_budget(pos, cfg_.mpv_width, cfg_.mpv_nodes);
+        if (out_cands.size() < 2 || std::abs(out_cands.front().score_cp) > cfg_.score_limit) {
+            return !out_cands.empty();
+        }
+
+        shogi::SdataMpvGroup grp{};
+        grp.root_static_cp = static_cast<std::int16_t>(root_static);
+        grp.root_qsearch_cp = static_cast<std::int16_t>(std::clamp(root_q.score_cp, -32000, 32000));
+
+        std::array<std::uint64_t, 4> seen_keys{};
+        int valid_k = 0;
+
+        for (std::size_t ci = 0; ci < out_cands.size() && valid_k < 4; ++ci) {
+            const auto& cand = out_cands[ci];
+            if (std::abs(cand.score_cp) > cfg_.score_limit) {
+                if (ci == 0) return true;
+                continue;
+            }
+            shogi::Position child = pos;
+            if (!child.do_move(cand.move) || child.terminal_status().is_terminal()) {
+                if (ci == 0) return true;
+                continue;
+            }
+            std::atomic_bool cq_stop{false};
+            const auto cq = shogi::diagnose_qsearch_leaf(evaluator_, child, q_limits, cq_stop, 12);
+            if (!cq.complete) {
+                if (ci == 0) return true;
+                continue;
+            }
+            shogi::Position leaf = child;
+            bool pv_ok = true;
+            for (const auto& u : cq.pv) {
+                if (!leaf.apply_usi_move(u)) {
+                    pv_ok = false;
+                    break;
+                }
+            }
+            if (!pv_ok || leaf.terminal_status().is_terminal() || leaf.is_in_check(leaf.side_to_move())) {
+                if (ci == 0) return true;
+                continue;
+            }
+
+            const std::uint64_t lkey = leaf.position_key();
+            bool dup = false;
+            for (int j = 0; j < valid_k; ++j) {
+                if (seen_keys[static_cast<std::size_t>(j)] == lkey) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                if (ci == 0) return true;
+                continue;
+            }
+
+            const std::int8_t sign = (leaf.side_to_move() == pos.side_to_move()) ? 1 : -1;
+            const int leaf_cp = static_cast<int>(sign) * cand.score_cp;
+            if (!shogi::encode_sdata(leaf, leaf_cp, 1, static_cast<std::uint16_t>(leaf.ply_count()), game_id,
+                                     grp.leaves[valid_k])) {
+                if (ci == 0) return true;
+                continue;
+            }
+
+            seen_keys[static_cast<std::size_t>(valid_k)] = lkey;
+            grp.child_scores_cp[valid_k] = static_cast<std::int16_t>(std::clamp(cand.score_cp, -32000, 32000));
+            grp.signs[valid_k] = sign;
+            std::uint8_t c_to = 0, c_fd = 0, c_act = 0;
+            encode_move_policy(cand.move, pos.side_to_move(), c_to, c_fd, c_act);
+            grp.child_to_sq[valid_k] = c_to;
+            if (valid_k == 0) {
+                grp.best_to_sq = c_to;
+                grp.best_from_or_drop = c_fd;
+                grp.best_piece_action = c_act;
+            }
+            ++valid_k;
+        }
+
+        if (valid_k < 2) return true;
+        grp.num_children = static_cast<std::uint8_t>(valid_k);
+        if (!shogi::encode_sdata(pos, grp.child_scores_cp[0], 1, static_cast<std::uint16_t>(ply), game_id, grp.root)) {
+            return true;
+        }
+        if (shogi::sdata_mpv_group_valid(grp)) {
+            mpv_records_.push_back(grp);
+        }
+        return true;
+    }
+
     void finish_game(int black_wdl) {
         for (auto& rec : records_) rec.wdl = static_cast<std::uint8_t>(rec.stm == 0 ? black_wdl : 2 - black_wdl);
+        for (auto& grp : mpv_records_) {
+            grp.root.wdl = static_cast<std::uint8_t>(grp.root.stm == 0 ? black_wdl : 2 - black_wdl);
+            for (int k = 0; k < grp.num_children; ++k) {
+                auto& lf = grp.leaves[k];
+                lf.wdl = static_cast<std::uint8_t>(lf.stm == 0 ? black_wdl : 2 - black_wdl);
+            }
+        }
         if (black_wdl == 2) totals_.black_wins.fetch_add(1, std::memory_order_relaxed);
         else if (black_wdl == 0) totals_.white_wins.fetch_add(1, std::memory_order_relaxed);
         else totals_.draws.fetch_add(1, std::memory_order_relaxed);
 
         const auto games = totals_.games.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (records_.empty()) return;
+        if (records_.empty() && mpv_records_.empty()) return;
         std::lock_guard<std::mutex> lock(totals_.out_mutex);
-        const std::uint64_t current = totals_.positions.load(std::memory_order_relaxed);
-        if (current >= cfg_.target_positions) return;
-        const std::uint64_t take = std::min<std::uint64_t>(records_.size(), cfg_.target_positions - current);
         if (totals_.write_failed.load(std::memory_order_relaxed)) return;
-        if (!totals_.out->write(records_.data(), static_cast<std::size_t>(take))) {
-            totals_.write_failed.store(true, std::memory_order_relaxed);
-            std::cerr << "[datagen] cannot write " << cfg_.output_path << "; stopping\n";
-            return;
+
+        std::uint64_t after_pos = totals_.positions.load(std::memory_order_relaxed);
+        if (totals_.out != nullptr && !records_.empty() && after_pos < cfg_.target_positions) {
+            const std::uint64_t take = std::min<std::uint64_t>(records_.size(), cfg_.target_positions - after_pos);
+            if (!totals_.out->write(records_.data(), static_cast<std::size_t>(take))) {
+                totals_.write_failed.store(true, std::memory_order_relaxed);
+                std::cerr << "[datagen] cannot write " << cfg_.output_path << "; stopping\n";
+                return;
+            }
+            for (std::size_t i = 0; i < take; ++i) ++totals_.recorded_buckets[records_[i].bucket];
+            after_pos += take;
+            totals_.positions.store(after_pos, std::memory_order_relaxed);
         }
-        for (std::size_t i = 0; i < take; ++i) ++totals_.recorded_buckets[records_[i].bucket];
-        const std::uint64_t after = current + take;
-        totals_.positions.store(after, std::memory_order_relaxed);
-        if (games % 50 == 0 || after >= cfg_.target_positions) {
+
+        std::uint64_t after_mpv = totals_.mpv_groups.load(std::memory_order_relaxed);
+        if (totals_.mpv_out != nullptr && !mpv_records_.empty() && after_mpv < cfg_.target_mpv_groups) {
+            const std::uint64_t take = std::min<std::uint64_t>(mpv_records_.size(), cfg_.target_mpv_groups - after_mpv);
+            if (!totals_.mpv_out->write(mpv_records_.data(), static_cast<std::size_t>(take))) {
+                totals_.write_failed.store(true, std::memory_order_relaxed);
+                std::cerr << "[datagen] cannot write " << cfg_.mpv_output_path << "; stopping\n";
+                return;
+            }
+            for (std::size_t i = 0; i < take; ++i) ++totals_.recorded_mpv_buckets[mpv_records_[i].root.bucket];
+            after_mpv += take;
+            totals_.mpv_groups.store(after_mpv, std::memory_order_relaxed);
+        }
+
+        const bool finished_targets =
+            (totals_.out == nullptr || after_pos >= cfg_.target_positions) &&
+            (totals_.mpv_out == nullptr || after_mpv >= cfg_.target_mpv_groups);
+        if (games % 50 == 0 || finished_targets) {
             const double elapsed = std::max(
                 1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals_.start).count());
-            std::cerr << "[datagen] games=" << games << " pos=" << after << "/" << cfg_.target_positions
-                      << " (" << std::fixed << std::setprecision(1) << (static_cast<double>(after) / elapsed)
-                      << " pos/s)"
-                      << " B/D/W=" << totals_.black_wins.load(std::memory_order_relaxed) << "/"
+            std::cerr << "[datagen] games=" << games;
+            if (totals_.out != nullptr) {
+                std::cerr << " pos=" << after_pos << "/" << cfg_.target_positions
+                          << " (" << std::fixed << std::setprecision(1) << (static_cast<double>(after_pos) / elapsed)
+                          << " pos/s)";
+            }
+            if (totals_.mpv_out != nullptr) {
+                std::cerr << " mpv=" << after_mpv << "/" << cfg_.target_mpv_groups
+                          << " (" << std::fixed << std::setprecision(1) << (static_cast<double>(after_mpv) / elapsed)
+                          << " grp/s)";
+            }
+            std::cerr << " B/D/W=" << totals_.black_wins.load(std::memory_order_relaxed) << "/"
                       << totals_.draws.load(std::memory_order_relaxed) << "/"
                       << totals_.white_wins.load(std::memory_order_relaxed) << "\n";
         }
@@ -699,6 +971,7 @@ private:
     std::uniform_real_distribution<double> uniform_{0.0, 1.0};
     shogi::PositionRules rules_;
     std::vector<shogi::SdataRecord> records_;
+    std::vector<shogi::SdataMpvGroup> mpv_records_;
 };
 
 bool load_openings(const std::string& path, std::vector<std::string>& openings) {
@@ -781,14 +1054,20 @@ int main(int argc, char** argv) {
     if (!load_openings(cfg.opening_sfens_path, openings)) return 1;
 
     shogi::sdata_io::AlignedBinaryStream<shogi::SdataRecord> out;
+    shogi::sdata_io::AlignedBinaryStream<shogi::SdataMpvGroup> mpv_out;
     std::string io_error;
-    if (!out.open(cfg.output_path, cfg.append, io_error)) {
+    if (!cfg.output_path.empty() && !out.open(cfg.output_path, cfg.append, io_error)) {
+        std::cerr << io_error << "\n";
+        return 1;
+    }
+    if (!cfg.mpv_output_path.empty() && !mpv_out.open(cfg.mpv_output_path, cfg.append, io_error)) {
         std::cerr << io_error << "\n";
         return 1;
     }
 
     Totals totals;
-    totals.out = &out;
+    totals.out = cfg.output_path.empty() ? nullptr : &out;
+    totals.mpv_out = cfg.mpv_output_path.empty() ? nullptr : &mpv_out;
     totals.next_game_id.store(cfg.seed * 1000003ULL + 1ULL);
     totals.start = std::chrono::steady_clock::now();
 
@@ -808,18 +1087,34 @@ int main(int argc, char** argv) {
         });
     }
     for (auto& thread : threads) thread.join();
-    const bool closed = out.close(io_error);
-    if (!closed) std::cerr << io_error << "\n";
+    bool closed = true;
+    if (!cfg.output_path.empty() && !out.close(io_error)) {
+        std::cerr << io_error << "\n";
+        closed = false;
+    }
+    if (!cfg.mpv_output_path.empty() && !mpv_out.close(io_error)) {
+        std::cerr << io_error << "\n";
+        closed = false;
+    }
 
     const double elapsed =
         std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - totals.start).count());
-    std::cerr << "[datagen] DONE: " << totals.positions.load() << " positions from " << totals.games.load()
+    std::cerr << "[datagen] DONE: " << totals.positions.load() << " positions, "
+              << totals.mpv_groups.load() << " mpv_groups from " << totals.games.load()
               << " games in " << std::fixed << std::setprecision(2) << elapsed << "s ("
-              << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s)"
+              << (static_cast<double>(totals.positions.load()) / elapsed) << " pos/s, "
+              << (static_cast<double>(totals.mpv_groups.load()) / elapsed) << " grp/s)"
               << " softmax_branches=" << totals.softmax_branches.load() << "\n";
-    std::cerr << "[datagen] recorded positions by NNUE bucket (0..7):";
-    for (const auto count : totals.recorded_buckets) std::cerr << " " << count;
-    std::cerr << "\n";
+    if (!cfg.output_path.empty()) {
+        std::cerr << "[datagen] recorded positions by NNUE bucket (0..7):";
+        for (const auto count : totals.recorded_buckets) std::cerr << " " << count;
+        std::cerr << "\n";
+    }
+    if (!cfg.mpv_output_path.empty()) {
+        std::cerr << "[datagen] recorded mpv_groups by NNUE bucket (0..7):";
+        for (const auto count : totals.recorded_mpv_buckets) std::cerr << " " << count;
+        std::cerr << "\n";
+    }
     if (!closed || totals.write_failed.load()) return 1;
     if (const int failures = totals.teacher_failures.load(); failures > 0) {
         std::cerr << "[datagen] FAILED: " << failures << " worker(s) lost their USI teacher; "

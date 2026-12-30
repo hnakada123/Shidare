@@ -29,6 +29,22 @@ SDATA_DTYPE = np.dtype([
 ])
 assert SDATA_DTYPE.itemsize == 112
 
+# 584B MultiPV グループ記録定義（tools/native/sdata.h の SdataMpvGroup と厳密一致）。
+SDATA_MPV_DTYPE = np.dtype([
+    ('root', SDATA_DTYPE),
+    ('leaves', SDATA_DTYPE, 4),
+    ('child_scores_cp', '<i2', 4),
+    ('root_static_cp', '<i2'),
+    ('root_qsearch_cp', '<i2'),
+    ('num_children', 'u1'),
+    ('signs', 'i1', 4),
+    ('best_to_sq', 'u1'),
+    ('best_from_or_drop', 'u1'),
+    ('best_piece_action', 'u1'),
+    ('child_to_sq', 'u1', 4),
+])
+assert SDATA_MPV_DTYPE.itemsize == 584
+
 _i32p, _i64p, _u64p, _f32p = (ctypes.POINTER(t) for t in (ctypes.c_int32, ctypes.c_int64, ctypes.c_uint64, ctypes.c_float))
 
 
@@ -94,6 +110,35 @@ def load_library(path=None):
             _i32p, _i64p, _i32p, _i64p, ctypes.c_int32, _i32p, _i32p,
             _i64p, _f32p, _f32p, _i64p]
         lib.sdata_stream_batch.restype = ctypes.c_int
+    if hasattr(lib, 'sdata_mpv_open'):
+        lib.sdata_mpv_open.argtypes = [
+            ctypes.POINTER(ctypes.c_char_p), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64]
+        lib.sdata_mpv_open.restype = ctypes.c_void_p
+        lib.sdata_mpv_close.argtypes = [ctypes.c_void_p]
+        lib.sdata_mpv_close.restype = None
+        lib.sdata_mpv_count.argtypes = [ctypes.c_void_p]
+        lib.sdata_mpv_count.restype = ctypes.c_uint64
+        lib.sdata_mpv_reset.argtypes = [ctypes.c_void_p]
+        lib.sdata_mpv_reset.restype = None
+        lib.sdata_mpv_shuffle.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.sdata_mpv_shuffle.restype = None
+        _mpv_tail = [
+            _i32p, _i64p, _i32p, _i64p, ctypes.c_int32,
+            _i32p, _i32p, _i32p, _i64p,
+            _f32p, _f32p, _f32p, _f32p,
+            _i32p, _i64p, _f32p, _f32p,
+            _i64p, _i64p, _i64p, _i64p,
+        ]
+        lib.sdata_mpv_next_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, *_mpv_tail]
+        lib.sdata_mpv_next_batch.restype = ctypes.c_int
+        lib.sdata_mpv_stream_open.argtypes = [
+            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int]
+        lib.sdata_mpv_stream_open.restype = ctypes.c_void_p
+        lib.sdata_mpv_stream_close.argtypes = [ctypes.c_void_p]
+        lib.sdata_mpv_stream_close.restype = None
+        lib.sdata_mpv_stream_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, *_mpv_tail]
+        lib.sdata_mpv_stream_batch.restype = ctypes.c_int
     return lib
 
 
@@ -398,6 +443,261 @@ class SdataStream:
                     yield (buf.stm_idx[:stm_len], buf.stm_off[:n],
                            buf.nstm_idx[:nstm_len], buf.nstm_off[:n],
                            buf.buckets[:n], buf.scores[:n], buf.wdls[:n])
+            finally:
+                if not self._stop.is_set():
+                    free_q.put(buf)
+
+
+class _MpvBatchBuffers:
+    """MultiPV 兄弟グループバッチ用の事前確保バッファ 1 スロット。"""
+    __slots__ = (
+        'stm_idx', 'nstm_idx', 'stm_off', 'nstm_off', 'buckets',
+        'root_scores', 'root_wdls', 'root_statics', 'root_qsearches',
+        'child_counts', 'child_pos_idx', 'child_signs', 'child_scores',
+        'best_to_sq', 'best_from_drop', 'best_action', 'child_to_sq',
+    )
+
+    def __init__(self, group_batch_size, max_indices):
+        max_pos = 5 * group_batch_size
+        self.stm_idx = np.empty(max_indices, dtype=np.int32)
+        self.nstm_idx = np.empty(max_indices, dtype=np.int32)
+        self.stm_off = np.empty(max_pos, dtype=np.int64)
+        self.nstm_off = np.empty(max_pos, dtype=np.int64)
+        self.buckets = np.empty(max_pos, dtype=np.int64)
+        self.root_scores = np.empty(group_batch_size, dtype=np.float32)
+        self.root_wdls = np.empty(group_batch_size, dtype=np.float32)
+        self.root_statics = np.empty(group_batch_size, dtype=np.float32)
+        self.root_qsearches = np.empty(group_batch_size, dtype=np.float32)
+        self.child_counts = np.empty(group_batch_size, dtype=np.int32)
+        self.child_pos_idx = np.empty((group_batch_size, 4), dtype=np.int64)
+        self.child_signs = np.empty((group_batch_size, 4), dtype=np.float32)
+        self.child_scores = np.empty((group_batch_size, 4), dtype=np.float32)
+        self.best_to_sq = np.empty(group_batch_size, dtype=np.int64)
+        self.best_from_drop = np.empty(group_batch_size, dtype=np.int64)
+        self.best_action = np.empty(group_batch_size, dtype=np.int64)
+        self.child_to_sq = np.empty((group_batch_size, 4), dtype=np.int64)
+
+    def slice_dict(self, g, num_pos, stm_len, nstm_len, *, copy):
+        out = {
+            'num_groups': g,
+            'stm_idx': self.stm_idx[:stm_len],
+            'stm_off': self.stm_off[:num_pos],
+            'nstm_idx': self.nstm_idx[:nstm_len],
+            'nstm_off': self.nstm_off[:num_pos],
+            'buckets': self.buckets[:num_pos],
+            'root_scores': self.root_scores[:g],
+            'root_wdls': self.root_wdls[:g],
+            'root_statics': self.root_statics[:g],
+            'root_qsearches': self.root_qsearches[:g],
+            'child_counts': self.child_counts[:g],
+            'child_pos_idx': self.child_pos_idx[:g],
+            'child_signs': self.child_signs[:g],
+            'child_scores': self.child_scores[:g],
+            'best_to_sq': self.best_to_sq[:g],
+            'best_from_drop': self.best_from_drop[:g],
+            'best_action': self.best_action[:g],
+            'child_to_sq': self.child_to_sq[:g],
+        }
+        if copy:
+            return {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in out.items()}
+        return out
+
+
+class MpvReader:
+    """584B .mpv MultiPV グループ記録の検証・エポック順次読み込み器。"""
+
+    def __init__(self, lib, paths, group_batch_size, validation=False, val_percent=0, mirror_prob_pct=0, seed=1):
+        if not hasattr(lib, 'sdata_mpv_open'):
+            raise SdataError('Rebuild shidare_sdata target for MultiPV groups (sdata_mpv_open missing)')
+        if group_batch_size <= 0:
+            raise ValueError(f'group_batch_size must be positive: {group_batch_size}')
+        max_indices = 5 * group_batch_size * MAX_FEATURES_PER_POSITION
+        if max_indices > 0x7FFFFFFF:
+            raise ValueError(f'group_batch_size={group_batch_size} exceeds int32 feature buffer limit')
+        self.lib = lib
+        encoded = [str(p).encode('utf-8') for p in paths]
+        c_files = (ctypes.c_char_p * len(encoded))(*encoded)
+        self.handle = lib.sdata_mpv_open(c_files, len(encoded), int(validation), int(val_percent), int(seed))
+        if not self.handle:
+            raise SdataError(lib.sdata_last_error().decode('utf-8', 'replace'))
+        self.count = int(lib.sdata_mpv_count(self.handle))
+        self.group_batch_size = group_batch_size
+        self.mirror_prob_pct = mirror_prob_pct
+        self.max_indices = max_indices
+        self._scratch = _MpvBatchBuffers(group_batch_size, max_indices)
+
+    def close(self):
+        if self.handle:
+            self.lib.sdata_mpv_close(self.handle)
+            self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def reset(self):
+        self.lib.sdata_mpv_reset(self.handle)
+
+    def shuffle(self, seed):
+        self.lib.sdata_mpv_shuffle(self.handle, int(seed))
+
+    def next_batch(self, *, copy=True):
+        buf = self._scratch
+        num_pos, stm_len, nstm_len = ctypes.c_int32(0), ctypes.c_int32(0), ctypes.c_int32(0)
+        g = self.lib.sdata_mpv_next_batch(
+            self.handle, self.group_batch_size, self.mirror_prob_pct,
+            buf.stm_idx.ctypes.data_as(_i32p), buf.stm_off.ctypes.data_as(_i64p),
+            buf.nstm_idx.ctypes.data_as(_i32p), buf.nstm_off.ctypes.data_as(_i64p),
+            self.max_indices,
+            ctypes.byref(num_pos), ctypes.byref(stm_len), ctypes.byref(nstm_len),
+            buf.buckets.ctypes.data_as(_i64p),
+            buf.root_scores.ctypes.data_as(_f32p), buf.root_wdls.ctypes.data_as(_f32p),
+            buf.root_statics.ctypes.data_as(_f32p), buf.root_qsearches.ctypes.data_as(_f32p),
+            buf.child_counts.ctypes.data_as(_i32p), buf.child_pos_idx.ctypes.data_as(_i64p),
+            buf.child_signs.ctypes.data_as(_f32p), buf.child_scores.ctypes.data_as(_f32p),
+            buf.best_to_sq.ctypes.data_as(_i64p), buf.best_from_drop.ctypes.data_as(_i64p),
+            buf.best_action.ctypes.data_as(_i64p), buf.child_to_sq.ctypes.data_as(_i64p),
+        )
+        if g < 0:
+            reason = self.lib.sdata_last_error().decode('utf-8', 'replace')
+            raise SdataError(reason or 'sdata_mpv_next_batch failed')
+        if g == 0:
+            return None
+        return buf.slice_dict(g, num_pos.value, stm_len.value, nstm_len.value, copy=copy)
+
+    def batches(self):
+        while (b := self.next_batch(copy=True)) is not None:
+            yield b
+
+
+class MpvStream:
+    """584B .mpv MultiPV 兄弟グループ記録を並列先読みする一定メモリストリーム。"""
+
+    def __init__(self, lib, paths, group_batch_size, *, weights=None, mirror_prob_pct=50,
+                 seed=1, threads=2, ring=4):
+        if not hasattr(lib, 'sdata_mpv_stream_open'):
+            raise SdataError('Rebuild shidare_sdata target for MultiPV streaming (sdata_mpv_stream_open missing)')
+        if not paths:
+            raise ValueError('paths must not be empty')
+        if group_batch_size <= 0 or threads <= 0 or ring <= 0:
+            raise ValueError('group_batch_size, threads, and ring must be positive')
+        max_indices = 5 * group_batch_size * MAX_FEATURES_PER_POSITION
+        if max_indices > 0x7FFFFFFF:
+            raise ValueError(f'group_batch_size={group_batch_size} exceeds int32 feature buffer limit')
+        if weights is not None:
+            if len(weights) != len(paths) or not all(np.isfinite(w) and w >= 0 for w in weights) or sum(weights) <= 0:
+                raise ValueError('Expected finite, nonnegative stream weights with positive sum')
+
+        self.lib = lib
+        self.group_batch_size = group_batch_size
+        self.max_indices = max_indices
+        self.file_counts = [Path(p).stat().st_size // SDATA_MPV_DTYPE.itemsize for p in paths]
+        self.total_groups = sum(self.file_counts)
+
+        encoded = [str(p).encode('utf-8') for p in paths]
+        c_files = (ctypes.c_char_p * len(encoded))(*encoded)
+        c_weights = (ctypes.c_double * len(weights))(*weights) if weights is not None else None
+
+        self._handles = []
+        self._threads = []
+        self._stop = threading.Event()
+        self._ready = queue.Queue(maxsize=threads * ring)
+        self._error_tag = object()
+
+        try:
+            for part in range(threads):
+                handle = lib.sdata_mpv_stream_open(
+                    c_files, c_weights, len(encoded), part, threads, int(seed), int(mirror_prob_pct))
+                if not handle:
+                    reason = lib.sdata_last_error().decode('utf-8', 'replace')
+                    raise SdataError(reason or 'sdata_mpv_stream_open failed')
+                self._handles.append(handle)
+        except BaseException:
+            for handle in self._handles:
+                lib.sdata_mpv_stream_close(handle)
+            self._handles.clear()
+            raise
+
+        for handle in self._handles:
+            free_q = queue.Queue()
+            for _ in range(ring):
+                free_q.put(_MpvBatchBuffers(group_batch_size, max_indices))
+            worker = threading.Thread(target=self._produce, args=(handle, free_q), daemon=True)
+            worker.start()
+            self._threads.append(worker)
+
+    def _produce(self, handle, free_q):
+        while not self._stop.is_set():
+            try:
+                buf = free_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if self._stop.is_set():
+                break
+            num_pos, stm_len, nstm_len = ctypes.c_int32(0), ctypes.c_int32(0), ctypes.c_int32(0)
+            g = self.lib.sdata_mpv_stream_batch(
+                handle, self.group_batch_size,
+                buf.stm_idx.ctypes.data_as(_i32p), buf.stm_off.ctypes.data_as(_i64p),
+                buf.nstm_idx.ctypes.data_as(_i32p), buf.nstm_off.ctypes.data_as(_i64p),
+                self.max_indices,
+                ctypes.byref(num_pos), ctypes.byref(stm_len), ctypes.byref(nstm_len),
+                buf.buckets.ctypes.data_as(_i64p),
+                buf.root_scores.ctypes.data_as(_f32p), buf.root_wdls.ctypes.data_as(_f32p),
+                buf.root_statics.ctypes.data_as(_f32p), buf.root_qsearches.ctypes.data_as(_f32p),
+                buf.child_counts.ctypes.data_as(_i32p), buf.child_pos_idx.ctypes.data_as(_i64p),
+                buf.child_signs.ctypes.data_as(_f32p), buf.child_scores.ctypes.data_as(_f32p),
+                buf.best_to_sq.ctypes.data_as(_i64p), buf.best_from_drop.ctypes.data_as(_i64p),
+                buf.best_action.ctypes.data_as(_i64p), buf.child_to_sq.ctypes.data_as(_i64p),
+            )
+            if g <= 0:
+                reason = self.lib.sdata_last_error().decode('utf-8', 'replace')
+                item = (self._error_tag, SdataError(reason or 'sdata_mpv_stream_batch failed'))
+            else:
+                item = (g, num_pos.value, stm_len.value, nstm_len.value, buf, free_q)
+            while not self._stop.is_set():
+                try:
+                    self._ready.put(item, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is self._error_tag:
+                break
+
+    def close(self):
+        self._stop.set()
+        for worker in self._threads:
+            while worker.is_alive():
+                try:
+                    self._ready.get_nowait()
+                except queue.Empty:
+                    pass
+                worker.join(timeout=0.05)
+        self._threads.clear()
+        for handle in self._handles:
+            self.lib.sdata_mpv_stream_close(handle)
+        self._handles.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __iter__(self):
+        while not self._stop.is_set():
+            try:
+                item = self._ready.get(timeout=0.1)
+            except queue.Empty:
+                if not any(w.is_alive() for w in self._threads):
+                    break
+                continue
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is self._error_tag:
+                raise item[1]
+            g, num_pos, stm_len, nstm_len, buf, free_q = item
+            try:
+                yield buf.slice_dict(g, num_pos, stm_len, nstm_len, copy=False)
             finally:
                 if not self._stop.is_set():
                     free_q.put(buf)
