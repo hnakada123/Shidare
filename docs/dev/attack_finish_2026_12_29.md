@@ -2,7 +2,7 @@
 
 **優勢になったら、自分の玉を入玉させずに、相手玉を攻めて詰ませるようになった。** 調整に使っていない 540 開局での 1.0.7 との直接対局は 550 勝 502 敗 28 分（得点率 52.2%、95% 区間 49.4〜55.1%）で、強さは落ちていない。外部参照エンジンに対する得点率は、同じ 279 開局で 56.9% から 62.5% に上がった。優勢になった同じ 298 局面から指し継がせると、勝つまでの平均は 37.2 手から 26.5 手に、60 手以上かかる割合は 13.5% から 1.4% に、途中で自分の玉が入玉する割合は 10.1% から 2.1% に減った。
 
-直したのは、探索の不具合 2 つ、両玉入玉の扱い、評価関数の 4 点。新しい評価関数 `shidare_v3_attack_512.nnue` は 2026-12-29 に採用した。
+直したのは、探索の不具合 2 つ、両玉入玉の扱い、評価関数の 4 点。新しい評価関数 `shidare_v3_attack_512.nnue` は 2026-12-29 に採用した（2026-12-30 からは、これをもとにした [`shidare_v3_contrastive_512.nnue`](contrastive_nnue_2026_12_30.md) を採用している）。
 
 ## きっかけ
 
@@ -143,7 +143,7 @@
 採用した評価関数は、GitHub のモデル用リリース [`nnue-attack`](https://github.com/hnakada123/Shidare/releases/tag/nnue-attack) に置いた。リポジトリ直下で次を実行すると、`work/models/` に入る。
 
 ```bash
-python3 tools/fetch_model.py      # Windows では py tools\fetch_model.py
+python3 tools/fetch_model.py --name shidare_v3_attack_512      # Windows では py tools\fetch_model.py --name shidare_v3_attack_512
 ```
 
 使うときは、`EvalFile` にそのファイルを指定する。

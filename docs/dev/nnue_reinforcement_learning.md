@@ -27,9 +27,9 @@ flowchart LR
   - `build-release-avx2/`・`build-release-portable/`（`-DSHIDARE_STATIC=ON`）: 配布 ZIP 用（§8 ステップ 4）
 - **成果物の置き場所**（`work/` は Git 管理外で GitHub にも上がらない。作り直せないので消さず、別途バックアップする）:
   - `work/training/`: 自己対局データ（`.sdata`）、各世代・各実験のモデル（`shidare_v3_*.nnue`）、ゲート対局の記録（`gate_*`・`confirm_*`・`final_*`）
-  - `work/models/`: 採用したモデル（現在は `shidare_v3_attack_512.nnue`。以前の `shidare_v3_distill_512.nnue`・`shidare_v3_gen2b_td35_512.nnue` と `shidare_v3_gen2a_final_512.nnue` も併存）。1 ファイル 100 MB を超えて Git に入らないので、GitHub のモデル用リリース（プレリリース。現在はタグ `nnue-attack`、旧版 `nnue-distill`・`nnue-gen2b-td35`・`nnue-gen2a-final`）にも置き、名前と SHA-256 を `tools/nnue_models.json` に記録している。clone しただけの PC では `tools/fetch_model.py` で取得する（§8 ステップ 4）
+  - `work/models/`: 採用したモデル（現在は `shidare_v3_contrastive_512.nnue`。以前の `shidare_v3_attack_512.nnue`・`shidare_v3_distill_512.nnue`・`shidare_v3_gen2b_td35_512.nnue` と `shidare_v3_gen2a_final_512.nnue` も併存）。1 ファイル 100 MB を超えて Git に入らないので、GitHub のモデル用リリース（プレリリース。現在はタグ `nnue-contrastive`、旧版 `nnue-attack`・`nnue-distill`・`nnue-gen2b-td35`・`nnue-gen2a-final`）にも置き、名前と SHA-256 を `tools/nnue_models.json` に記録している。clone しただけの PC では `tools/fetch_model.py` で取得する（§8 ステップ 4）
   - `work/experiments/`: 診断・検証の実験記録（`diagnostic-next/`・`learning-next/`・`strength-*/`・`midgame-verify/`・`gen2b-today/`）
-  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。`v1.0.0`・`v1.0.1` は Gen 2A 最終モデルを同梱（`v1.0.1` から Windows / macOS 対応）、`v1.0.2` は Gen 2B-TD35 モデルを同梱（2026-12-07 に Linux 版を先行公開、Windows / macOS 版は後日追加予定）、`v1.0.7` は蒸留モデル `shidare_v3_distill_512` を同梱、`v1.0.8` からは `shidare_v3_attack_512` を同梱。`v1.0.0` 差し替え前の ZIP は `work/release/superseded-v1.0.0/` に残している
+  - `work/release/`: 配布 ZIP と SHA256SUMS（§8 ステップ 4）。`v1.0.0`・`v1.0.1` は Gen 2A 最終モデルを同梱（`v1.0.1` から Windows / macOS 対応）、`v1.0.2` は Gen 2B-TD35 モデルを同梱（2026-12-07 に Linux 版を先行公開、Windows / macOS 版は後日追加予定）、`v1.0.7` は蒸留モデル `shidare_v3_distill_512` を同梱、`v1.0.8` は `shidare_v3_attack_512` を同梱、`v1.0.9` からは `shidare_v3_contrastive_512` を同梱。`v1.0.0` 差し替え前の ZIP は `work/release/superseded-v1.0.0/` に残している
   - `.venv-gpu/`: GPU 学習用の Python 環境（`tools/setup_gpu_venv.sh` が作成）
   - 2026-12-03 に `build/` から移動したため、それ以前の実験記録 JSON が指す学習ファイルは、現在の `work/training/` で同名のファイルを参照する
 
@@ -379,7 +379,7 @@ README、LICENSE、バナーは作業ツリーのファイルをそのまま入�
 
 ZIP 内のフォルダー名（例: `shidare-1.0.0-linux-x86_64-avx2/`）は、版・OS・CPU・ビルド種別からできています。OS と CPU（`linux`・`windows`・`macos` と `x86_64`・`arm64`）は実行ファイルのヘッダーから、ビルド種別（avx2 / portable）は実行ファイル横の `CMakeCache.txt`（Visual Studio ではその 1 つ上）から読み取ります。そのため、ZIP を作るマシンの表記（`AMD64`・`Darwin` など）に左右されず、複数の ZIP を同じ場所に展開しても混ざりません。ビルド種別が分からない実行ファイルや `native` のビルドからは、配布用の ZIP を作りません。`--output` のファイル名もフォルダー名と同じ形にそろえます。ファイル名に版が入るので、既存の ZIP は上書きされません。
 
-同梱する NNUE は、`tools/nnue_models.json` に記録した採用中のモデル（現在は `shidare_v3_attack_512.nnue`）です。`tools/fetch_model.py` は、そのモデルを GitHub のモデル用リリースから `work/models/` に取得し、記録した SHA-256 で検証します。すでに `work/models/` にあれば検証だけをします。標準出力にはモデルのパスだけが出るので、そのまま `--eval-file` に渡します。clone しただけの PC でも、この手順でモデルがそろいます。
+同梱する NNUE は、`tools/nnue_models.json` に記録した採用中のモデル（現在は `shidare_v3_contrastive_512.nnue`）です。`tools/fetch_model.py` は、そのモデルを GitHub のモデル用リリースから `work/models/` に取得し、記録した SHA-256 で検証します。すでに `work/models/` にあれば検証だけをします。標準出力にはモデルのパスだけが出るので、そのまま `--eval-file` に渡します。clone しただけの PC でも、この手順でモデルがそろいます。
 
 ```bash
 # Linux（macOS では linux-x86_64 を macos-arm64 などに変える）

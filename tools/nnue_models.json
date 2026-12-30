@@ -1,6 +1,14 @@
 {
-  "adopted": "shidare_v3_attack_512",
+  "adopted": "shidare_v3_contrastive_512",
   "models": {
+    "shidare_v3_contrastive_512": {
+      "description": "MultiPV 兄弟対照 QAT モデル（静止探索決着済みの MultiPV 兄弟葉局面に全ペア差分損失＋ListNet ランキング損失を適用し、非静穏局面保護と 1.4 億局面アンカーとの勾配均衡 QAT で shidare_v3_attack_512 から追加学習。新しく作ったデータは自己対局だけ。もとのモデルの学習データには Gen 0 の約 1,535 万局面を含む）",
+      "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-contrastive/",
+      "files": {
+        "shidare_v3_contrastive_512.nnue": "5b6fb71082925229dd0ca0768c571ddb48b000a2a0113fc327c4d6c8af5c0e7e",
+        "shidare_v3_contrastive_512.json": "9714b01f4a5d944bed96a90350ceff692372d086b4183c6ab3bc13fc1cd7e109"
+      }
+    },
     "shidare_v3_attack_512": {
       "description": "攻めの蒸留モデル（優勢な局面で、自分の玉を前へ出さず相手玉を早く詰ませるように、shidare_v3_distill_512 から追加学習。新しく作ったデータは自己対局だけ。もとのモデルの学習データには、外部エンジンの対局と評価値から作った Gen 0 の約 1,535 万局面を含む）",
       "release_url": "https://github.com/hnakada123/Shidare/releases/download/nnue-attack/",

@@ -62,6 +62,20 @@
 - **改修前凍結 `v1.0.8` バイナリ＋`shidare_v3_attack_512.nnue` に対する実時間（2.5 秒 + 60 ms）総合比較**: **126 勝 121 敗 13 分（50.96%、異常 0 件）**
 - **旧世代 `v1.0.7`（`shidare_v3_distill_512.nnue`）に対する 50,000 ノード非推移性確認**: **130 勝 123 敗 7 分（51.35%、異常 0 件）**
 
+## 使い方
+
+採用した評価関数は、GitHub のモデル用リリース [`nnue-contrastive`](https://github.com/hnakada123/Shidare/releases/tag/nnue-contrastive) に置いた。リポジトリ直下で次を実行すると、`work/models/` に入る。
+
+```bash
+python3 tools/fetch_model.py      # Windows では py tools\fetch_model.py
+```
+
+使うときは、`EvalFile` にそのファイルを指定する。v1.0.9 以降の配布 ZIP には `eval/shidare.nnue` として最初から同梱されている。
+
+```text
+setoption name EvalFile value /path/to/Shidare/work/models/shidare_v3_contrastive_512.nnue
+```
+
 ## 品質確認と成果物
 
 - `portable` ビルド（CTest 17/17）および `avx2` ビルド（CTest 16/16）の全テスト合格。
