@@ -273,6 +273,7 @@ class PackageTests(unittest.TestCase):
                                   **TEXT, capture_output=True, check=True, cwd=outside)
             self.assertIn('option name EvalFile type string default eval/shidare.nnue', res1.stdout)
             self.assertIn('info string evaluation NNUE', res1.stdout)
+            self.assertRegex(res1.stdout, r'info string NNUE kernel (avx2|generic)\b')
             # 2) Explicit relative setoption (as sent by GUIs echoing defaults) and explicit reset to <empty>
             #    Even if the unrelated CWD contains an attacker-controlled ./eval/shidare.nnue, the bundled
             #    NNUE next to the executable must take precedence over CWD.

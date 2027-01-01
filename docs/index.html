@@ -161,7 +161,7 @@ cd Shidare
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
 ./build/shidare --version</code></pre>
-        <p>既定のビルドは <code>-DSHIDARE_ARCH=portable</code> です。AVX2 向けは別のディレクトリに <code>-DSHIDARE_ARCH=avx2</code>（実行するマシン専用なら <code>native</code>）でビルドします。</p>
+        <p>既定のビルドは <code>-DSHIDARE_ARCH=portable</code> です。x86-64 では、この実行ファイルも AVX2 のある CPU で NNUE 推論に AVX2 を使います。AVX2 専用は別のディレクトリに <code>-DSHIDARE_ARCH=avx2</code>（実行するマシン専用なら <code>native</code>）でビルドします。</p>
       </div>
       <div>
         <h3>USI で動かす</h3>

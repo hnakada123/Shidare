@@ -62,7 +62,7 @@
       <li>
         <h3>NNUE 評価関数と AVX2 版を使う</h3>
         <p>棋力への影響が最も大きい項目です。NNUE 評価関数（<code>EvalFile</code>）は既定の手作り評価（HCE）より大幅に強いため、配布 ZIP 同梱の <code>eval/shidare.nnue</code> が読み込まれていることを確認してください。</p>
-        <p>また、AVX2 対応 CPU の PC では <code>portable</code> 版ではなく <strong><code>avx2</code> 版</strong>を使うと NNUE 推論が高速化し、同じ時間でもより深く読めます。</p>
+        <p>また、AVX2 対応 CPU の PC では <strong><code>avx2</code> 版</strong>がいちばん速く、同じ時間でもより深く読めます。<code>info string NNUE kernel avx2</code> と表示される <code>portable</code> 版は、NNUE 推論に AVX2 を使っているので、速さの差はわずかです。</p>
       </li>
       <li>
         <h3><code>Threads</code> を PC に合わせて増やす</h3>

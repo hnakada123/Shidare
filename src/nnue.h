@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nnue_features.h"
+#include "nnue_kernels.h"
 #include "types.h"
 
 #include <array>
@@ -167,6 +168,8 @@ public:
     NnueV3Activation activation() const { return v3_->activation; }
     std::uint32_t content_crc32() const { return content_crc32_; }
     std::uint64_t identity_hash() const;
+    // 計算に使っているカーネルの名前（"avx2" か "generic"）。値はどちらでも同じ。
+    const char* kernel_name() const noexcept { return use_avx2_ ? "avx2" : "generic"; }
 
     // 1 局面のみの軽量評価（Evaluator::evaluate 用、スタック上の巨大な確保を避ける）。
     int evaluate_single(const Position& position) const;
@@ -217,6 +220,15 @@ private:
                          const int* added, int n_add, const int* removed, int n_sub) const;
     static void collect_dirty_delta(const DirtyPiece& dirty, Color perspective,
                                     int* added, int& n_add, int* removed, int& n_sub);
+    void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt,
+                           const int* added, int n_add, const int* removed, int n_sub,
+                           std::int16_t* ft_copy) const;
+    nnue_kernels::FeatureWeights feature_weights() const noexcept;
+    nnue_kernels::LayerWeights layer_weights(int bucket) const noexcept;
+    using ForwardKernel = std::int32_t (*)(const nnue_kernels::LayerWeights&, const std::int16_t*, const std::int16_t*);
+    int evaluate_with(ForwardKernel forward, const Position& position,
+                      const std::int16_t* black_ft, const std::int32_t* black_psqt,
+                      const std::int16_t* white_ft, const std::int32_t* white_psqt) const;
     int evaluate_raw(const Position& position, const std::int16_t* black_ft, const std::int32_t* black_psqt,
                      const std::int16_t* white_ft, const std::int32_t* white_psqt) const;
     int evaluate_scalar_raw(const Position& position, const std::int16_t* black_ft, const std::int32_t* black_psqt,
@@ -224,6 +236,7 @@ private:
 
     std::unique_ptr<NnueV3Parameters> v3_;
     std::uint32_t content_crc32_ = 0;
+    bool use_avx2_ = nnue_kernels::avx2_supported();
     AlignedBuffer<std::int16_t> v3_ft_bias_;
     AlignedBuffer<std::int16_t> v3_ft_weights_;
     AlignedBuffer<std::int32_t> v3_psqt_weights_;

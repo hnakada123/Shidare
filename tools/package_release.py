@@ -97,10 +97,10 @@ def arch_usage(arch, cpu):
     if arch == 'avx2':
         return ['AVX2版です。AVX2に対応していないCPUでは起動できません。その場合はportable版を使ってください。']
     if arch == 'portable':
-        line = 'portable版です。特定のCPU拡張命令を使わずにビルドしています。'
         if cpu == 'x86_64':
-            line += 'AVX2対応CPUではavx2版のほうがNNUEの計算が速くなります。'
-        return [line]
+            return ['portable版です。どのx86_64のCPUでも動き、AVX2対応CPUではNNUEの計算にAVX2を使います。'
+                    'AVX2対応CPUでは、avx2版のほうがもう少し速くなります。']
+        return ['portable版です。特定のCPU拡張命令を使わずにビルドしています。']
     if arch == 'native':
         return ['ビルドしたPC専用の最適化（native）を使っています。ほかのPCでは起動できないことがあります。']
     return []

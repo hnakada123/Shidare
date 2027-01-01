@@ -3,6 +3,7 @@
 
 #include "evaluation.h"
 #include "nnue.h"
+#include "nnue_kernels.h"
 #include "path_text.h"
 #include "position.h"
 #include "sdata_encode.h"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace shogi;
@@ -374,6 +376,74 @@ TEST_CASE(nnue_v3_fc1_grouping_never_saturates) {
         CHECK_MSG(model->evaluate(game, accumulator) == model->evaluate_v3_scalar(game, accumulator),
                   "magnitude=" + std::to_string(magnitude));
     }
+}
+
+TEST_CASE(nnue_kernel_selection_follows_cpu) {
+    const auto model = v3_model();
+    if (!model) return;
+    CHECK_EQ(std::string(model->kernel_name()),
+             std::string(nnue_kernels::avx2_supported() ? "avx2" : "generic"));
+}
+
+TEST_CASE(nnue_ft_update_kernels_match) {
+    // 汎用版と AVX2 版の差分更新が、桁あふれの折り返しも含めて一致するか。順伝播の一致は *_scalar_parity が確かめる。
+#if defined(SHIDARE_NNUE_AVX2)
+    if (!nnue_kernels::avx2_supported()) return;
+    constexpr int kFeatures = 16;
+    std::mt19937 rng(20270101U);
+    const auto fill = [&rng](auto& buffer, std::size_t count) {
+        buffer.allocate(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            buffer.data()[i] = static_cast<std::decay_t<decltype(*buffer.data())>>(rng());
+        }
+    };
+    const auto ft_equal = [](const auto& a, const auto& b) {
+        return std::equal(a.data(), a.data() + a.size(), b.data());
+    };
+    for (const int l1 : {64, 512, kNnueV3MaxL1}) {
+        const auto width = static_cast<std::size_t>(l1);
+        AlignedBuffer<std::int16_t> ft_weights, src_ft;
+        AlignedBuffer<std::int32_t> psqt_weights, src_psqt;
+        fill(ft_weights, width * kFeatures);
+        fill(src_ft, width);
+        // PSQT は 32 bit の符号付きで足すので、あふれない大きさにする。
+        fill(psqt_weights, static_cast<std::size_t>(kNnueV3Buckets) * kFeatures);
+        fill(src_psqt, static_cast<std::size_t>(kNnueV3Buckets));
+        for (auto* buffer : {&psqt_weights, &src_psqt}) {
+            for (std::size_t i = 0; i < buffer->size(); ++i) buffer->data()[i] /= 64;
+        }
+        const nnue_kernels::FeatureWeights weights{ft_weights.data(), psqt_weights.data(), l1, kNnueV3Buckets};
+        for (int n_add = 0; n_add <= 5; ++n_add) {
+            for (int n_sub = 0; n_sub <= 5; ++n_sub) {
+                int added[5];
+                int removed[5];
+                for (int& f : added) f = static_cast<int>(rng() % kFeatures);
+                for (int& f : removed) f = static_cast<int>(rng() % kFeatures);
+                const std::string detail = "l1=" + std::to_string(l1) + " add=" + std::to_string(n_add) +
+                                           " sub=" + std::to_string(n_sub);
+                AlignedBuffer<std::int16_t> ft_a, ft_b, copy_a, copy_b;
+                AlignedBuffer<std::int32_t> psqt_a, psqt_b;
+                for (auto* buffer : {&ft_a, &ft_b, &copy_a, &copy_b}) fill(*buffer, width);
+                for (auto* buffer : {&psqt_a, &psqt_b}) fill(*buffer, static_cast<std::size_t>(kNnueV3Buckets));
+
+                nnue_kernels::generic::ft_update(src_ft.data(), ft_a.data(), src_psqt.data(), psqt_a.data(),
+                                                 weights, added, n_add, removed, n_sub);
+                nnue_kernels::avx2::ft_update(src_ft.data(), ft_b.data(), src_psqt.data(), psqt_b.data(),
+                                              weights, added, n_add, removed, n_sub);
+                CHECK_MSG(ft_equal(ft_a, ft_b) && ft_equal(psqt_a, psqt_b), detail);
+
+                nnue_kernels::generic::ft_update_inplace(ft_a.data(), psqt_a.data(), weights,
+                                                         removed, n_sub, added, n_add, copy_a.data());
+                nnue_kernels::avx2::ft_update_inplace(ft_b.data(), psqt_b.data(), weights,
+                                                      removed, n_sub, added, n_add, copy_b.data());
+                CHECK_MSG(ft_equal(ft_a, ft_b) && ft_equal(psqt_a, psqt_b), detail);
+                CHECK_MSG(ft_equal(copy_a, ft_a) && ft_equal(copy_b, ft_a), detail);
+                // 足した行を引き戻したので、元の値に戻る。
+                CHECK_MSG(ft_equal(ft_a, src_ft) && ft_equal(psqt_a, src_psqt), detail);
+            }
+        }
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------

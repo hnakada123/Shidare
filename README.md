@@ -49,7 +49,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-既定のビルドは `-DSHIDARE_ARCH=portable` です。AVX2 対応 CPU で NNUE 推論を高速化する場合は、別ディレクトリで `-DSHIDARE_ARCH=avx2`（または実行マシン専用最適化の `native`）を指定できます。配布 ZIP 用には `-DSHIDARE_STATIC=ON` で実行ファイルを静的リンクします（Linux・MinGW は完全静的リンク、MSVC は C/C++ ランタイムの静的リンク。macOS では使えません）。OS ごとの配布手順は[開発記録の §8 ステップ 4](docs/dev/nnue_reinforcement_learning.md#ステップ-4-採用と配布)にあります。
+既定のビルドは `-DSHIDARE_ARCH=portable` です。x86-64 では、portable の実行ファイルにも AVX2 の NNUE 推論が入っていて、起動した PC の CPU を見て使うかどうかを決めます（読み込んだときに `info string NNUE kernel avx2` か `generic` を表示します）。AVX2 のある CPU だけで使うなら、別ディレクトリで `-DSHIDARE_ARCH=avx2`（または実行マシン専用最適化の `native`）を指定すると、探索などのほかの処理も AVX2 向けになって、もう少し速くなります。配布 ZIP 用には `-DSHIDARE_STATIC=ON` で実行ファイルを静的リンクします（Linux・MinGW は完全静的リンク、MSVC は C/C++ ランタイムの静的リンク。macOS では使えません）。OS ごとの配布手順は[開発記録の §8 ステップ 4](docs/dev/nnue_reinforcement_learning.md#ステップ-4-採用と配布)にあります。
 
 ```sh
 cmake -S . -B build-avx2 -DCMAKE_BUILD_TYPE=Release \
@@ -115,7 +115,7 @@ isready
 
 両方を指定した場合、通常の評価には NNUE が使われます。HCE に戻すには `setoption name EvalFile value <empty>`、HCE の重みも既定に戻すには `setoption name EvalWeights value <empty>` を送ります。読み込み成功時は置換表と探索の学習状態をリセットします。`load failed` が出た場合は以前の設定が保持されるため、対局前に応答を確認してください。比較対局ツールはこの読み込み失敗をエラーにします。
 
-NNUE は玉位置を条件とする多層量子化ネットワークで、**バージョン 3（`HalfKA_hm` + Pairwise CReLU + 8 位相バケット + PSQT、`l1_half` 64〜1024）** および **バージョン 4（SCReLU / 可変 `l2` 対応）** をサポートします。探索中は遅延差分更新と Finny キャッシュ、AVX2 ビルドでは SIMD 非ゼロ探索（NNZ）による高速推論を行います。ファイル形式は **Shidare 独自の `SHIDNN01`（v3/v4）** で、他エンジン向けの評価関数モデルをそのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
+NNUE は玉位置を条件とする多層量子化ネットワークで、**バージョン 3（`HalfKA_hm` + Pairwise CReLU + 8 位相バケット + PSQT、`l1_half` 64〜1024）** および **バージョン 4（SCReLU / 可変 `l2` 対応）** をサポートします。探索中は遅延差分更新と Finny キャッシュ、AVX2 のある CPU では SIMD 非ゼロ探索（NNZ）による高速推論を行います。ファイル形式は **Shidare 独自の `SHIDNN01`（v3/v4）** で、他エンジン向けの評価関数モデルをそのまま `EvalFile` に指定することはできません。HCE の重みファイルは `SHIDARE_HCE 1` で始まり、10成分の係数を保存します。
 
 ## 教師データから候補を作る
 
@@ -400,7 +400,7 @@ SPRT は先後2局の5種類の結果を観測単位とする、正則化した�
 | --- | --- |
 | `src/usi_protocol.cpp`、`src/usi_options.cpp`、`src/usi_controller.cpp`、`src/usi_format.cpp`、`src/usi_engine.cpp` | USI トークン解析・宣言的オプション定義・実行制御/メモリ予算管理・出力整形・コマンドディスパッチ |
 | `src/search.cpp`、`src/search_root.cpp`、`src/search_reporter.cpp`、`src/search_worker.cpp`、`src/search_diagnostics.cpp` | 通常探索の入口 `Search`、ルート探索（aspiration / PVS / MultiPV / Lazy SMP）、進捗通知、ノード探索（negamax / 静止探索）、独立診断探索 |
-| `src/search_eval.cpp`、`src/nnue.cpp`、`src/nnue_io.cpp`、`src/nnue_state.cpp`、`src/nnue_simd.h`、`src/evaluation.cpp` | 探索中の静的評価、SHIDNN01 v3/v4 NNUE（推論・バイナリ I/O・遅延差分スタック＋Finny キャッシュ・SIMD）、HCE 評価 |
+| `src/search_eval.cpp`、`src/nnue.cpp`、`src/nnue_io.cpp`、`src/nnue_state.cpp`、`src/nnue_kernels_generic.cpp`、`src/nnue_kernels_avx2.cpp`、`src/evaluation.cpp` | 探索中の静的評価、SHIDNN01 v3/v4 NNUE（推論・バイナリ I/O・遅延差分スタック＋Finny キャッシュ・実行時に選ぶ計算カーネル）、HCE 評価 |
 | `src/position.cpp`、`src/attacks.cpp`、`src/movegen.cpp`、`src/rules.cpp`、`src/notation.cpp`、`src/search_see.cpp` | 盤面・128-bit ビットボード・利き（Magic Bitboard）・指し手生成・千日手/入玉判定・SFEN/USI 表記・SEE |
 | `src/tsume.cpp` | 詰み探索のうち、反復深化の探索 `TsumeSearch`（64B 整列 4-way 置換表、並列探索、手順復元） |
 | `src/tsume_dfpn.cpp`、`src/tsume_dfpn_core.cpp`、`src/tsume_line_resolver.cpp`、`src/tsume_proof_types.h`、`src/tsume_proof_table.cpp`、`src/tsume_proof_store.cpp`、`src/tsume_parallel_dfpn.cpp` | 証明数探索 `TsumeDfpnSearch`・最短手順復元・ドメイン値型・共通チェインストア基盤の優越結論表・シャード並列結論ストア・常駐並列 df-pn |

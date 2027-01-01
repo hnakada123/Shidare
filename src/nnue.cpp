@@ -2,7 +2,7 @@
 // ファイル I/O は nnue_io.cpp、探索スタック状態は nnue_state.cpp に分離している。
 
 #include "nnue.h"
-#include "nnue_simd.h"
+#include "nnue_kernels.h"
 #include "position.h"
 
 #include <algorithm>
@@ -11,7 +11,19 @@
 #include <limits>
 #include <utility>
 
+// SSE は x86-64 の全 CPU にある
+#if defined(__SSE2__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define SHIDARE_HAVE_SSE_PREFETCH 1
+#endif
+
 namespace shogi {
+
+static_assert(nnue_kernels::kMaxL1 == kNnueV3MaxL1);
+static_assert(nnue_kernels::kMaxL2 == kNnueV3MaxL2);
+static_assert(nnue_kernels::kL3 == kNnueV3L3);
+static_assert(kNnueV3Buckets == 8, "nnue_kernels_avx2.cpp は PSQT の 8 個を 1 つの 256 bit レジスターで扱う");
+
 namespace {
 
 using nnue_features::kHandLimits;
@@ -44,6 +56,17 @@ inline std::int8_t finny_board_tag(int piece, Color perspective) {
     return plane < 0 ? static_cast<std::int8_t>(0) : static_cast<std::int8_t>(plane + 1);
 }
 
+// 入力 4 バイトのかたまり 1 個ぶんの積和が、16 bit レーンで取りうる絶対値の上限（入力は 0..127）。
+int max_abs_i16_chunk_sum(const std::int8_t* packed_w, int chunks, int out_dim) {
+    int bound = 0;
+    for (int i = 0; i < chunks * out_dim * 2; ++i) {
+        const int w0 = packed_w[i * 2];
+        const int w1 = packed_w[i * 2 + 1];
+        bound = std::max({bound, std::max(w0, 0) + std::max(w1, 0), std::max(-w0, 0) + std::max(-w1, 0)});
+    }
+    return bound * 127;
+}
+
 }  // namespace
 
 NnueModel::NnueModel(std::unique_ptr<NnueV3Parameters> v3,
@@ -74,10 +97,8 @@ NnueModel::NnueModel(std::unique_ptr<NnueV3Parameters> v3,
                 }
             }
         }
-#if defined(__AVX2__)
-        const int chunk_bound = nnue_simd::max_abs_i16_chunk_sum(fc1_dst, fc1_chunks, l2);
+        const int chunk_bound = max_abs_i16_chunk_sum(fc1_dst, fc1_chunks, l2);
         v3_fc1_group_[b] = chunk_bound * 6 <= 32767 ? 6 : (chunk_bound * 4 <= 32767 ? 4 : 1);
-#endif
         const std::size_t fc2_bytes = static_cast<std::size_t>(kNnueV3L3) * l2;
         v3_fc2_packed_[b].allocate(fc2_bytes);
         std::int8_t* fc2_dst = v3_fc2_packed_[b].data();
@@ -167,8 +188,15 @@ std::vector<int> NnueModel::active_features_v3(const Position& position, Color p
 
 void NnueModel::prefetch_feature(int feature) const noexcept {
     if (feature < 0) return;
-    nnue_simd::prefetch_ft_row(v3_ft_weights_.data(), v3_psqt_weights_.data(),
-                               v3_->l1_half, kNnueV3Buckets, feature);
+#if defined(SHIDARE_HAVE_SSE_PREFETCH)
+    const std::size_t l1 = static_cast<std::size_t>(v3_->l1_half);
+    const auto row = static_cast<std::size_t>(feature);
+    const auto* ft = reinterpret_cast<const char*>(v3_ft_weights_.data() + row * l1);
+    for (std::size_t offset = 0; offset < l1 * sizeof(std::int16_t); offset += 64) {
+        _mm_prefetch(ft + offset, _MM_HINT_T0);
+    }
+    _mm_prefetch(reinterpret_cast<const char*>(v3_psqt_weights_.data() + row * kNnueV3Buckets), _MM_HINT_T0);
+#endif
 }
 
 void NnueModel::refresh_side_raw(const Position& position, Color perspective,
@@ -195,9 +223,7 @@ void NnueModel::refresh_side_raw(const Position& position, Color perspective,
     }
     std::copy_n(v3_ft_bias_.data(), l1, dst_ft);
     std::fill_n(dst_psqt, kNnueV3Buckets, 0);
-    nnue_simd::ft_update_inplace(dst_ft, dst_psqt, l1, kNnueV3Buckets,
-                                 v3_ft_weights_.data(), v3_psqt_weights_.data(),
-                                 added, n_add, nullptr, 0);
+    ft_update_inplace(dst_ft, dst_psqt, added, n_add, nullptr, 0, nullptr);
 }
 
 void NnueModel::refresh_side_finny(const Position& position, Color perspective,
@@ -273,19 +299,34 @@ void NnueModel::refresh_side_finny(const Position& position, Color perspective,
     }
 
     // キャッシュの更新と書き出しを 1 回の走査で済ませる。
-    nnue_simd::ft_update_inplace(entry_ft, entry_psqt, l1, kNnueV3Buckets,
-                                 v3_ft_weights_.data(), v3_psqt_weights_.data(),
-                                 added, n_add, removed, n_sub, dst_ft);
+    ft_update_inplace(entry_ft, entry_psqt, added, n_add, removed, n_sub, dst_ft);
     std::copy_n(entry_psqt, kNnueV3Buckets, dst_psqt);
 }
 
 void NnueModel::apply_delta_raw(const std::int16_t* src_ft, const std::int32_t* src_psqt,
                                 std::int16_t* dst_ft, std::int32_t* dst_psqt,
                                 const int* added, int n_add, const int* removed, int n_sub) const {
-    nnue_simd::ft_update(src_ft, dst_ft, src_psqt, dst_psqt,
-                         v3_->l1_half, kNnueV3Buckets,
-                         v3_ft_weights_.data(), v3_psqt_weights_.data(),
-                         added, n_add, removed, n_sub);
+    const nnue_kernels::FeatureWeights weights = feature_weights();
+#if defined(SHIDARE_NNUE_AVX2)
+    if (use_avx2_) {
+        nnue_kernels::avx2::ft_update(src_ft, dst_ft, src_psqt, dst_psqt, weights, added, n_add, removed, n_sub);
+        return;
+    }
+#endif
+    nnue_kernels::generic::ft_update(src_ft, dst_ft, src_psqt, dst_psqt, weights, added, n_add, removed, n_sub);
+}
+
+void NnueModel::ft_update_inplace(std::int16_t* ft, std::int32_t* psqt,
+                                  const int* added, int n_add, const int* removed, int n_sub,
+                                  std::int16_t* ft_copy) const {
+    const nnue_kernels::FeatureWeights weights = feature_weights();
+#if defined(SHIDARE_NNUE_AVX2)
+    if (use_avx2_) {
+        nnue_kernels::avx2::ft_update_inplace(ft, psqt, weights, added, n_add, removed, n_sub, ft_copy);
+        return;
+    }
+#endif
+    nnue_kernels::generic::ft_update_inplace(ft, psqt, weights, added, n_add, removed, n_sub, ft_copy);
 }
 
 void NnueModel::collect_dirty_delta(const DirtyPiece& dirty, Color perspective,
@@ -407,112 +448,57 @@ void NnueModel::copy_accumulator(const NnueAccumulator& parent, NnueAccumulator&
     child.position_key = parent.position_key;
 }
 
-int NnueModel::evaluate_scalar_raw(const Position& position,
-                                   const std::int16_t* black_ft, const std::int32_t* black_psqt,
-                                   const std::int16_t* white_ft, const std::int32_t* white_psqt) const {
-    const int l1 = v3_->l1_half;
-    const int l2 = v3_->l2;
-    const bool use_screlu = (v3_->activation == NnueV3Activation::SCReLU);
-    const int fc1_in = use_screlu ? (l1 * 2) : l1;
+nnue_kernels::FeatureWeights NnueModel::feature_weights() const noexcept {
+    return {v3_ft_weights_.data(), v3_psqt_weights_.data(), v3_->l1_half, kNnueV3Buckets};
+}
+
+nnue_kernels::LayerWeights NnueModel::layer_weights(int bucket) const noexcept {
+    const NnueV3BucketParameters& bk = v3_->buckets[bucket];
+    nnue_kernels::LayerWeights layers{};
+    layers.l1 = v3_->l1_half;
+    layers.l2 = v3_->l2;
+    layers.screlu = v3_->activation == NnueV3Activation::SCReLU;
+    layers.fc1_bias = bk.fc1_bias.data();
+    layers.fc1_weights = bk.fc1_weights.data();
+    layers.fc1_packed = v3_fc1_packed_[bucket].data();
+    layers.fc1_group = v3_fc1_group_[bucket];
+    layers.fc2_bias = bk.fc2_bias.data();
+    layers.fc2_weights = bk.fc2_weights.data();
+    layers.fc2_packed = v3_fc2_packed_[bucket].data();
+    layers.fc3_bias = bk.fc3_bias;
+    layers.fc3_weights = bk.fc3_weights.data();
+    return layers;
+}
+
+int NnueModel::evaluate_with(ForwardKernel forward, const Position& position,
+                             const std::int16_t* black_ft, const std::int32_t* black_psqt,
+                             const std::int16_t* white_ft, const std::int32_t* white_psqt) const {
     const bool black_stm = (position.side_to_move() == Color::Black);
     const std::int16_t* stm_ft = black_stm ? black_ft : white_ft;
     const std::int16_t* nstm_ft = black_stm ? white_ft : black_ft;
     const std::int32_t* stm_psqt = black_stm ? black_psqt : white_psqt;
     const std::int32_t* nstm_psqt = black_stm ? white_psqt : black_psqt;
     const int bucket = v3_bucket(position);
-    const auto& bk = v3_->buckets[bucket];
-
-    std::array<std::uint8_t, kNnueV3MaxL1 * 2> l1_out{};
-    const std::int16_t* sides[2] = {stm_ft, nstm_ft};
-    if (use_screlu) {
-        for (int p = 0; p < 2; ++p) {
-            const std::int16_t* acc = sides[p];
-            std::uint8_t* dst = l1_out.data() + p * l1;
-            for (int i = 0; i < l1; ++i) {
-                const int a = std::clamp(int(acc[i]), 0, 127);
-                dst[i] = static_cast<std::uint8_t>((a * a) >> 7);
-            }
-        }
-    } else {
-        const int half = l1 / 2;
-        for (int p = 0; p < 2; ++p) {
-            const std::int16_t* acc = sides[p];
-            std::uint8_t* dst = l1_out.data() + p * half;
-            for (int i = 0; i < half; ++i) {
-                const int a = std::clamp(int(acc[i]), 0, 127);
-                const int b = std::clamp(int(acc[i + half]), 0, 127);
-                dst[i] = static_cast<std::uint8_t>((a * b) >> 7);
-            }
-        }
-    }
-
-    std::array<std::uint8_t, kNnueV3MaxL2> fc1_out{};
-    for (int o = 0; o < l2; ++o) {
-        std::int32_t sum = bk.fc1_bias[o];
-        const std::int8_t* w = bk.fc1_weights.data() + static_cast<std::size_t>(o) * fc1_in;
-        for (int i = 0; i < fc1_in; ++i) {
-            sum += static_cast<std::int32_t>(l1_out[i]) * static_cast<std::int32_t>(w[i]);
-        }
-        fc1_out[o] = static_cast<std::uint8_t>(sum <= 0 ? 0 : std::min(sum >> 6, 127));
-    }
-
-    std::array<std::uint8_t, kNnueV3L3> fc2_out{};
-    for (int o = 0; o < kNnueV3L3; ++o) {
-        std::int32_t sum = bk.fc2_bias[o];
-        const std::int8_t* w = bk.fc2_weights.data() + static_cast<std::size_t>(o) * l2;
-        for (int i = 0; i < l2; ++i) {
-            sum += static_cast<std::int32_t>(fc1_out[i]) * static_cast<std::int32_t>(w[i]);
-        }
-        fc2_out[o] = static_cast<std::uint8_t>(sum <= 0 ? 0 : std::min(sum >> 6, 127));
-    }
-
-    std::int32_t nn_sum = bk.fc3_bias;
-    for (int i = 0; i < kNnueV3L3; ++i) {
-        nn_sum += static_cast<std::int32_t>(fc2_out[i]) * static_cast<std::int32_t>(bk.fc3_weights[i]);
-    }
-    const int nn_cp = nn_sum / kNnueV3Fc3Divisor;
+    const int nn_cp = forward(layer_weights(bucket), stm_ft, nstm_ft) / kNnueV3Fc3Divisor;
     const int psqt_cp = (stm_psqt[bucket] - nstm_psqt[bucket]) / kNnueV3PsqtScale;
     return psqt_cp + nn_cp + v3_->tempo;
+}
+
+int NnueModel::evaluate_scalar_raw(const Position& position,
+                                   const std::int16_t* black_ft, const std::int32_t* black_psqt,
+                                   const std::int16_t* white_ft, const std::int32_t* white_psqt) const {
+    return evaluate_with(nnue_kernels::generic::forward, position, black_ft, black_psqt, white_ft, white_psqt);
 }
 
 int NnueModel::evaluate_raw(const Position& position,
                             const std::int16_t* black_ft, const std::int32_t* black_psqt,
                             const std::int16_t* white_ft, const std::int32_t* white_psqt) const {
-#if defined(__AVX2__)
-    const int l1 = v3_->l1_half;
-    const int l2 = v3_->l2;
-    const bool use_screlu = (v3_->activation == NnueV3Activation::SCReLU);
-    const bool black_stm = (position.side_to_move() == Color::Black);
-    const std::int16_t* stm_ft = black_stm ? black_ft : white_ft;
-    const std::int16_t* nstm_ft = black_stm ? white_ft : black_ft;
-    const std::int32_t* stm_psqt = black_stm ? black_psqt : white_psqt;
-    const std::int32_t* nstm_psqt = black_stm ? white_psqt : black_psqt;
-    const int bucket = v3_bucket(position);
-    const auto& bk = v3_->buckets[bucket];
-
-    alignas(32) std::uint32_t l1_u32[(kNnueV3MaxL1 * 2) / 4];
-    alignas(32) std::uint16_t nnz_idx[(kNnueV3MaxL1 * 2) / 4 + 8];
-    const int nnz_count = use_screlu
-        ? nnue_simd::activate_and_extract_nnz<true>(stm_ft, nstm_ft, l1, l1_u32, nnz_idx)
-        : nnue_simd::activate_and_extract_nnz<false>(stm_ft, nstm_ft, l1, l1_u32, nnz_idx);
-
-    alignas(32) std::uint32_t fc1_u32[kNnueV3MaxL2 / 4];
-    const int fc1_group = v3_fc1_group_[bucket];
-    const unsigned fc1_mask =
-        (l2 == 32) ? nnue_simd::sparse_affine_crelu<32>(l1_u32, nnz_idx, nnz_count, bk.fc1_bias.data(),
-                                                        v3_fc1_packed_[bucket].data(), fc1_u32, fc1_group)
-                   : nnue_simd::sparse_affine_crelu<64>(l1_u32, nnz_idx, nnz_count, bk.fc1_bias.data(),
-                                                        v3_fc1_packed_[bucket].data(), fc1_u32, fc1_group);
-
-    const std::int32_t nn_sum = nnue_simd::sparse_fc2_and_fc3(
-        fc1_u32, fc1_mask, bk.fc2_bias.data(), v3_fc2_packed_[bucket].data(),
-        bk.fc3_bias, bk.fc3_weights.data());
-    const int nn_cp = nn_sum / kNnueV3Fc3Divisor;
-    const int psqt_cp = (stm_psqt[bucket] - nstm_psqt[bucket]) / kNnueV3PsqtScale;
-    return psqt_cp + nn_cp + v3_->tempo;
-#else
-    return evaluate_scalar_raw(position, black_ft, black_psqt, white_ft, white_psqt);
+#if defined(SHIDARE_NNUE_AVX2)
+    if (use_avx2_) {
+        return evaluate_with(nnue_kernels::avx2::forward, position, black_ft, black_psqt, white_ft, white_psqt);
+    }
 #endif
+    return evaluate_scalar_raw(position, black_ft, black_psqt, white_ft, white_psqt);
 }
 
 int NnueModel::evaluate_v3_scalar(const Position& position, const NnueAccumulator& accumulator) const {

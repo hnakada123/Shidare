@@ -65,8 +65,44 @@ add_library(shidare_search STATIC
     src/search_diagnostics.cpp src/search_eval.cpp src/search_histories.cpp src/search_see.cpp
     src/move_picker.cpp src/mate_prober.cpp
     src/transposition.cpp src/time_manager.cpp src/evaluation.cpp
-    src/nnue.cpp src/nnue_io.cpp src/nnue_state.cpp)
+    src/nnue.cpp src/nnue_io.cpp src/nnue_kernels_generic.cpp src/nnue_state.cpp)
 target_link_libraries(shidare_search PUBLIC shidare_core Threads::Threads)
+
+# NNUE の計算カーネル。探索の時間の多くを占めるので、2 つのファイルだけ個別のフラグでコンパイルする。
+# AVX2 版は SHIDARE_ARCH によらず x86-64 のビルドに入れ、使うかどうかは実行時に CPU を見て決める
+# （src/nnue_kernels.h）。Apple Silicon 向けなど、フラグを受け付けない対象では汎用版だけを使う。
+include(CMakePushCheckState)
+include(CheckCXXSourceCompiles)
+if(MSVC)
+    set(SHIDARE_AVX2_KERNEL_OPTIONS /arch:AVX2)
+else()
+    set(SHIDARE_AVX2_KERNEL_OPTIONS -mavx2 -mpopcnt -mbmi)
+    # 汎用版は自動ベクトル化に頼る。ディストリビューションのパッケージの既定の -O2 では GCC がこのループを
+    # ベクトル化しないので、最適化する構成ではいつも -O3 にする。
+    set_source_files_properties(src/nnue_kernels_generic.cpp PROPERTIES
+        COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>")
+endif()
+# Win64 の GCC はスタックを 32 バイト境界にそろえられず、AVX の整列した転送命令で落ちる（GCC Bug 54412）。
+# アセンブラに非整列の転送命令へ替えさせる。できないアセンブラ（binutils 2.38 より前）では AVX2 版を入れない。
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(SHIDARE_UNALIGNED_MOVE_OPTION -Wa,-muse-unaligned-vector-move)
+endif()
+cmake_push_check_state(RESET)
+string(REPLACE ";" " " CMAKE_REQUIRED_FLAGS "${SHIDARE_AVX2_KERNEL_OPTIONS};${SHIDARE_UNALIGNED_MOVE_OPTION}")
+check_cxx_source_compiles("
+    #include <immintrin.h>
+    #if !defined(__x86_64__) && !defined(_M_X64)
+    #error x86-64 only
+    #endif
+    int main() { return _mm256_movemask_epi8(_mm256_setzero_si256()) + int(_tzcnt_u32(1)) + int(_mm_popcnt_u32(1)); }
+" SHIDARE_HAVE_AVX2_KERNELS)
+cmake_pop_check_state()
+if(SHIDARE_HAVE_AVX2_KERNELS)
+    target_sources(shidare_search PRIVATE src/nnue_kernels_avx2.cpp)
+    set_source_files_properties(src/nnue_kernels_avx2.cpp PROPERTIES
+        COMPILE_OPTIONS "${SHIDARE_AVX2_KERNEL_OPTIONS}")
+    target_compile_definitions(shidare_search PUBLIC SHIDARE_NNUE_AVX2)
+endif()
 
 # USI の字句・position コマンド・終局理由の表記。本体と対局審判（match_referee）で共有する。
 add_library(shidare_usi STATIC src/usi_protocol.cpp)
@@ -341,6 +377,10 @@ foreach(target IN LISTS SHIDARE_TARGETS)
     else()
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
+        # LTO は、アセンブラのオプションがファイルごとに違うと全部捨てるので、どの対象にも 1 回ずつ付ける。
+        if(SHIDARE_UNALIGNED_MOVE_OPTION AND SHIDARE_HAVE_AVX2_KERNELS)
+            target_compile_options(${target} PRIVATE ${SHIDARE_UNALIGNED_MOVE_OPTION})
+        endif()
         if(SHIDARE_HAVE_STACK_PROTECTOR_STRONG)
             target_compile_options(${target} PRIVATE -fstack-protector-strong)
         endif()

@@ -1,150 +1,49 @@
-#pragma once
+// NNUE の計算カーネルのうち、AVX2・POPCNT・BMI1 を使う版。
+//
+// CMakeLists.txt が、SHIDARE_ARCH によらずこのファイルだけを AVX2 を有効にしてコンパイルする。呼び出す側は、
+// 実行時に nnue_kernels::avx2_supported() を確かめてから使う。
+//
+// AVX2 のない CPU で動く実行ファイルにもリンクするので、次の 2 つを守ること。
+//   - 外から呼ぶ 3 つの関数のほかは、無名名前空間に置く
+//   - 標準ライブラリの inline 関数・テンプレート（std::max・std::copy_n・std::array など）を使わない
+// inline 関数の実体は、使ったファイルごとに作られ、リンカーがその 1 つを選んで全体で共有する。ここで AVX2 の命令を
+// 使って作られた実体が選ばれると、ほかのファイルの処理が AVX2 のない CPU で不正な命令になって落ちる。
 
-// NNUE v3/v4 の合成可能な SIMD / スカラー計算カーネル。
-// __AVX2__ と独立して __POPCNT__ / __BMI__ を明示ガードし、外部組み込み環境でも安全にビルドできる。
+#include "nnue_kernels.h"
 
-#include <algorithm>
-#include <array>
+#if !defined(__AVX2__)
+#error "nnue_kernels_avx2.cpp must be compiled with AVX2 enabled (see CMakeLists.txt)"
+#endif
+
 #include <cstddef>
 #include <cstdint>
-
-#if defined(__AVX2__)
 #include <immintrin.h>
-#endif
 
-namespace shogi::nnue_simd {
-
-inline int popcnt_u32(unsigned x) {
-#if defined(__POPCNT__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    return static_cast<int>(_mm_popcnt_u32(x));
-#elif defined(__GNUC__) || defined(__clang__)
-    return __builtin_popcount(x);
-#else
-    x = x - ((x >> 1) & 0x55555555U);
-    x = (x & 0x33333333U) + ((x >> 2) & 0x33333333U);
-    return static_cast<int>((((x + (x >> 4)) & 0x0F0F0F0FU) * 0x01010101U) >> 24);
-#endif
-}
-
-inline int tzcnt_u32(unsigned x) {
-#if defined(__BMI__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    return static_cast<int>(_tzcnt_u32(x));
-#elif defined(__GNUC__) || defined(__clang__)
-    return __builtin_ctz(x);
-#else
-    int n = 0;
-    while ((x & 1U) == 0U) {
-        x >>= 1;
-        ++n;
-    }
-    return n;
-#endif
-}
+namespace shogi::nnue_kernels::avx2 {
+namespace {
 
 // ---------------------------------------------------------------------------
-// Feature Transformer (FT) + Direct PSQT 更新カーネル
+// Feature Transformer (FT) + Direct PSQT の更新
 
-inline void prefetch_ft_row(const std::int16_t* ft_w, const std::int32_t* psqt_w,
-                            int l1, int buckets, int feature) noexcept {
-#if defined(__AVX2__)
-    const auto* w = reinterpret_cast<const char*>(ft_w + static_cast<std::size_t>(feature) * l1);
-    const std::size_t bytes = static_cast<std::size_t>(l1) * sizeof(std::int16_t);
-    for (std::size_t off = 0; off < bytes; off += 64) {
-        _mm_prefetch(w + off, _MM_HINT_T0);
-    }
-    _mm_prefetch(reinterpret_cast<const char*>(psqt_w + static_cast<std::size_t>(feature) * buckets),
-                 _MM_HINT_T0);
-#else
-    (void)ft_w;
-    (void)psqt_w;
-    (void)l1;
-    (void)buckets;
-    (void)feature;
-#endif
-}
-
-inline void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt, int l1, int buckets,
-                              const std::int16_t* ft_w, const std::int32_t* psqt_w,
-                              const int* added, int n_add, const int* removed, int n_sub,
-                              std::int16_t* ft_copy = nullptr) {
-#if defined(__AVX2__)
-    for (int j = 0; j < l1; j += 64) {
-        __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j));
-        __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 16));
-        __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 32));
-        __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 48));
-        for (int i = 0; i < n_add; ++i) {
-            const std::int16_t* w = ft_w + static_cast<std::size_t>(added[i]) * l1 + j;
-            r0 = _mm256_add_epi16(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
-            r1 = _mm256_add_epi16(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
-            r2 = _mm256_add_epi16(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
-            r3 = _mm256_add_epi16(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
-        }
-        for (int i = 0; i < n_sub; ++i) {
-            const std::int16_t* w = ft_w + static_cast<std::size_t>(removed[i]) * l1 + j;
-            r0 = _mm256_sub_epi16(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
-            r1 = _mm256_sub_epi16(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
-            r2 = _mm256_sub_epi16(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
-            r3 = _mm256_sub_epi16(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
-        }
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j), r0);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 16), r1);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 32), r2);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 48), r3);
-        if (ft_copy != nullptr) {
-            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j), r0);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 16), r1);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 32), r2);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 48), r3);
-        }
-    }
-    __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i*>(psqt));
-    for (int i = 0; i < n_add; ++i) {
-        const std::int32_t* pw = psqt_w + static_cast<std::size_t>(added[i]) * buckets;
-        p = _mm256_add_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(pw)));
-    }
-    for (int i = 0; i < n_sub; ++i) {
-        const std::int32_t* pw = psqt_w + static_cast<std::size_t>(removed[i]) * buckets;
-        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(pw)));
-    }
-    _mm256_store_si256(reinterpret_cast<__m256i*>(psqt), p);
-#else
-    for (int i = 0; i < n_add; ++i) {
-        const std::int16_t* w = ft_w + static_cast<std::size_t>(added[i]) * l1;
-        for (int j = 0; j < l1; ++j) ft[j] = static_cast<std::int16_t>(int(ft[j]) + int(w[j]));
-        const std::int32_t* pw = psqt_w + static_cast<std::size_t>(added[i]) * buckets;
-        for (int b = 0; b < buckets; ++b) psqt[b] += pw[b];
-    }
-    for (int i = 0; i < n_sub; ++i) {
-        const std::int16_t* w = ft_w + static_cast<std::size_t>(removed[i]) * l1;
-        for (int j = 0; j < l1; ++j) ft[j] = static_cast<std::int16_t>(int(ft[j]) - int(w[j]));
-        const std::int32_t* pw = psqt_w + static_cast<std::size_t>(removed[i]) * buckets;
-        for (int b = 0; b < buckets; ++b) psqt[b] -= pw[b];
-    }
-    if (ft_copy != nullptr) std::copy_n(ft, l1, ft_copy);
-#endif
-}
-
+// src に NAdd 行を足し NSub 行を引いた結果を、1 回の走査で dst に書く。
 template <int NAdd, int NSub>
 inline void ft_update_copy(const std::int16_t* src_ft, std::int16_t* dst_ft,
                            const std::int32_t* src_psqt, std::int32_t* dst_psqt,
-                           int l1, int buckets,
-                           const std::int16_t* ft_w, const std::int32_t* psqt_w,
-                           const int* added, const int* removed) {
-    const std::int16_t* add_ft[NAdd > 0 ? NAdd : 1]{};
-    const std::int32_t* add_ps[NAdd > 0 ? NAdd : 1]{};
-    const std::int16_t* sub_ft[NSub > 0 ? NSub : 1]{};
-    const std::int32_t* sub_ps[NSub > 0 ? NSub : 1]{};
+                           const FeatureWeights& weights, const int* added, const int* removed) {
+    const int l1 = weights.l1;
+    const std::int16_t* add_ft[NAdd];
+    const std::int32_t* add_ps[NAdd];
+    const std::int16_t* sub_ft[NSub];
+    const std::int32_t* sub_ps[NSub];
     for (int i = 0; i < NAdd; ++i) {
-        add_ft[i] = ft_w + static_cast<std::size_t>(added[i]) * l1;
-        add_ps[i] = psqt_w + static_cast<std::size_t>(added[i]) * buckets;
+        add_ft[i] = weights.ft + static_cast<std::size_t>(added[i]) * l1;
+        add_ps[i] = weights.psqt + static_cast<std::size_t>(added[i]) * weights.buckets;
     }
     for (int i = 0; i < NSub; ++i) {
-        sub_ft[i] = ft_w + static_cast<std::size_t>(removed[i]) * l1;
-        sub_ps[i] = psqt_w + static_cast<std::size_t>(removed[i]) * buckets;
+        sub_ft[i] = weights.ft + static_cast<std::size_t>(removed[i]) * l1;
+        sub_ps[i] = weights.psqt + static_cast<std::size_t>(removed[i]) * weights.buckets;
     }
 
-#if defined(__AVX2__)
     for (int j = 0; j < l1; j += 64) {
         __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j));
         __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j + 16));
@@ -175,46 +74,10 @@ inline void ft_update_copy(const std::int16_t* src_ft, std::int16_t* dst_ft,
         p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(sub_ps[i])));
     }
     _mm256_store_si256(reinterpret_cast<__m256i*>(dst_psqt), p);
-#else
-    for (int j = 0; j < l1; ++j) {
-        int acc = src_ft[j];
-        for (int i = 0; i < NAdd; ++i) acc += add_ft[i][j];
-        for (int i = 0; i < NSub; ++i) acc -= sub_ft[i][j];
-        dst_ft[j] = static_cast<std::int16_t>(acc);
-    }
-    for (int b = 0; b < buckets; ++b) {
-        std::int32_t acc = src_psqt[b];
-        for (int i = 0; i < NAdd; ++i) acc += add_ps[i][b];
-        for (int i = 0; i < NSub; ++i) acc -= sub_ps[i][b];
-        dst_psqt[b] = acc;
-    }
-#endif
-}
-
-inline void ft_update(const std::int16_t* src_ft, std::int16_t* dst_ft,
-                      const std::int32_t* src_psqt, std::int32_t* dst_psqt,
-                      int l1, int buckets,
-                      const std::int16_t* ft_w, const std::int32_t* psqt_w,
-                      const int* added, int n_add, const int* removed, int n_sub) {
-    if (n_add == 1 && n_sub == 1) {
-        ft_update_copy<1, 1>(src_ft, dst_ft, src_psqt, dst_psqt, l1, buckets, ft_w, psqt_w, added, removed);
-    } else if (n_add == 2 && n_sub == 2) {
-        ft_update_copy<2, 2>(src_ft, dst_ft, src_psqt, dst_psqt, l1, buckets, ft_w, psqt_w, added, removed);
-    } else {
-        if (dst_ft != src_ft) {
-            std::copy_n(src_ft, l1, dst_ft);
-            std::copy_n(src_psqt, buckets, dst_psqt);
-        }
-        if (n_add > 0 || n_sub > 0) {
-            ft_update_inplace(dst_ft, dst_psqt, l1, buckets, ft_w, psqt_w, added, n_add, removed, n_sub);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
-// AVX2 疎行列 NNUE 推論カーネル
-
-#if defined(__AVX2__)
+// 疎行列の順伝播
 
 struct alignas(64) NnzLookupTable {
     alignas(16) std::uint16_t entries[256][8]{};
@@ -227,7 +90,7 @@ struct alignas(64) NnzLookupTable {
         }
     }
 };
-inline constexpr NnzLookupTable kNnzTable{};
+constexpr NnzLookupTable kNnzTable{};
 
 inline __m256i clamp_i16_0_127(__m256i v, __m256i zero, __m256i vmax16) {
     return _mm256_min_epi16(_mm256_max_epi16(v, zero), vmax16);
@@ -240,7 +103,7 @@ inline void append_nnz_u32(__m256i packed, __m256i zero, int chunk_base,
     const __m128i offs = _mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable.entries[mask]));
     const __m128i base_v = _mm_set1_epi16(static_cast<std::int16_t>(chunk_base));
     _mm_storeu_si128(reinterpret_cast<__m128i*>(nnz_idx + nnz_count), _mm_add_epi16(base_v, offs));
-    nnz_count += popcnt_u32(mask);
+    nnz_count += _mm_popcnt_u32(mask);
 }
 
 template <bool UseSCReLU>
@@ -294,17 +157,6 @@ inline void maddubs_accumulate(__m256i (&acc)[OutDim / 8], __m256i in, const std
             in, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + r * 32)));
         acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(prod, ones16));
     }
-}
-
-// 入力 4 バイトのかたまり 1 個ぶんの積和が、16 bit レーンで取りうる絶対値の上限（入力は 0..127）。
-inline int max_abs_i16_chunk_sum(const std::int8_t* packed_w, int chunks, int out_dim) {
-    int bound = 0;
-    for (int i = 0; i < chunks * out_dim * 2; ++i) {
-        const int w0 = packed_w[i * 2];
-        const int w1 = packed_w[i * 2 + 1];
-        bound = std::max({bound, std::max(w0, 0) + std::max(w1, 0), std::max(-w0, 0) + std::max(-w1, 0)});
-    }
-    return bound * 127;
 }
 
 // Count 個のかたまりを 16 bit のまま足し合わせてから 32 bit へ広げる。乗算命令の数を減らせる。
@@ -422,7 +274,7 @@ inline std::int32_t sparse_fc2_and_fc3(const std::uint32_t* fc1_u32, unsigned fc
         acc[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fc2_bias + r * 8));
     }
     while (fc1_mask) {
-        const int k = tzcnt_u32(fc1_mask);
+        const int k = static_cast<int>(_tzcnt_u32(fc1_mask));
         fc1_mask &= fc1_mask - 1;
         const __m256i in = _mm256_set1_epi32(static_cast<int>(fc1_u32[k]));
         maddubs_accumulate<32>(acc, in, fc2_packed_w + static_cast<std::size_t>(k) * 128, ones16);
@@ -435,6 +287,98 @@ inline std::int32_t sparse_fc2_and_fc3(const std::uint32_t* fc1_u32, unsigned fc
     return fc3_bias + dot_i16_32_hsum(x0, x1, fc3_weights);
 }
 
-#endif  // __AVX2__
+template <int OutDim>
+inline std::int32_t forward_layers(const LayerWeights& layers, const std::uint32_t* l1_u32,
+                                   const std::uint16_t* nnz_idx, int nnz_count) {
+    alignas(32) std::uint32_t fc1_u32[OutDim / 4];
+    const unsigned fc1_mask = sparse_affine_crelu<OutDim>(l1_u32, nnz_idx, nnz_count, layers.fc1_bias,
+                                                          layers.fc1_packed, fc1_u32, layers.fc1_group);
+    return sparse_fc2_and_fc3(fc1_u32, fc1_mask, layers.fc2_bias, layers.fc2_packed,
+                              layers.fc3_bias, layers.fc3_weights);
+}
 
-}  // namespace shogi::nnue_simd
+}  // namespace
+
+void ft_update_inplace(std::int16_t* ft, std::int32_t* psqt, const FeatureWeights& weights,
+                       const int* added, int n_add, const int* removed, int n_sub,
+                       std::int16_t* ft_copy) {
+    const int l1 = weights.l1;
+    const int buckets = weights.buckets;
+    for (int j = 0; j < l1; j += 64) {
+        __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j));
+        __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 16));
+        __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 32));
+        __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ft + j + 48));
+        for (int i = 0; i < n_add; ++i) {
+            const std::int16_t* w = weights.ft + static_cast<std::size_t>(added[i]) * l1 + j;
+            r0 = _mm256_add_epi16(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+            r1 = _mm256_add_epi16(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+            r2 = _mm256_add_epi16(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+            r3 = _mm256_add_epi16(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+        }
+        for (int i = 0; i < n_sub; ++i) {
+            const std::int16_t* w = weights.ft + static_cast<std::size_t>(removed[i]) * l1 + j;
+            r0 = _mm256_sub_epi16(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+            r1 = _mm256_sub_epi16(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+            r2 = _mm256_sub_epi16(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+            r3 = _mm256_sub_epi16(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j), r0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 16), r1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 32), r2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ft + j + 48), r3);
+        if (ft_copy != nullptr) {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j), r0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 16), r1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 32), r2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ft_copy + j + 48), r3);
+        }
+    }
+    __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i*>(psqt));
+    for (int i = 0; i < n_add; ++i) {
+        const std::int32_t* pw = weights.psqt + static_cast<std::size_t>(added[i]) * buckets;
+        p = _mm256_add_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(pw)));
+    }
+    for (int i = 0; i < n_sub; ++i) {
+        const std::int32_t* pw = weights.psqt + static_cast<std::size_t>(removed[i]) * buckets;
+        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i*>(pw)));
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(psqt), p);
+}
+
+void ft_update(const std::int16_t* src_ft, std::int16_t* dst_ft,
+               const std::int32_t* src_psqt, std::int32_t* dst_psqt,
+               const FeatureWeights& weights,
+               const int* added, int n_add, const int* removed, int n_sub) {
+    if (n_add == 1 && n_sub == 1) {
+        ft_update_copy<1, 1>(src_ft, dst_ft, src_psqt, dst_psqt, weights, added, removed);
+        return;
+    }
+    if (n_add == 2 && n_sub == 2) {
+        ft_update_copy<2, 2>(src_ft, dst_ft, src_psqt, dst_psqt, weights, added, removed);
+        return;
+    }
+    if (dst_ft != src_ft) {
+        for (int j = 0; j < weights.l1; j += 16) {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ft + j),
+                               _mm256_load_si256(reinterpret_cast<const __m256i*>(src_ft + j)));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_psqt),
+                           _mm256_load_si256(reinterpret_cast<const __m256i*>(src_psqt)));
+    }
+    if (n_add > 0 || n_sub > 0) {
+        ft_update_inplace(dst_ft, dst_psqt, weights, added, n_add, removed, n_sub, nullptr);
+    }
+}
+
+std::int32_t forward(const LayerWeights& layers, const std::int16_t* stm_ft, const std::int16_t* nstm_ft) {
+    alignas(32) std::uint32_t l1_u32[(kMaxL1 * 2) / 4];
+    alignas(32) std::uint16_t nnz_idx[(kMaxL1 * 2) / 4 + 8];
+    const int nnz_count = layers.screlu
+        ? activate_and_extract_nnz<true>(stm_ft, nstm_ft, layers.l1, l1_u32, nnz_idx)
+        : activate_and_extract_nnz<false>(stm_ft, nstm_ft, layers.l1, l1_u32, nnz_idx);
+    return layers.l2 == 32 ? forward_layers<32>(layers, l1_u32, nnz_idx, nnz_count)
+                           : forward_layers<64>(layers, l1_u32, nnz_idx, nnz_count);
+}
+
+}  // namespace shogi::nnue_kernels::avx2

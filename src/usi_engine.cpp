@@ -205,6 +205,9 @@ void UsiEngine::load_nnue_asset(const std::filesystem::path& path, bool stop_fir
         ProtocolOutput{} << "info string evaluation "
                          << (evaluator_.nnue_model() ? "NNUE" : "handcrafted") << std::endl;
     }
+    if (const auto& loaded = evaluator_.nnue_model()) {
+        ProtocolOutput{} << "info string NNUE kernel " << loaded->kernel_name() << std::endl;
+    }
 }
 
 void UsiEngine::handle_isready() {
