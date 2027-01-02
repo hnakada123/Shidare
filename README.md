@@ -40,22 +40,25 @@ ZIP 全体を展開し、将棋 GUI のエンジン登録で展開先の実行�
 
 ## ビルドと検証
 
-CMake 3.16 以上、C++17 対応コンパイラ、スレッドライブラリが必要です。以下はリポジトリ直下で実行する Linux/macOS 向けの例です。
+CMake 3.16 以上、C++17 対応コンパイラ、スレッドライブラリ、Python 3（PGO 標準ビルド用）が必要です。通常は **PGO（Profile-Guided Optimization）+ LTO** を有効にする `tools/build_pgo.py` でのビルドを標準とします（Linux の GCC/Clang、macOS の AppleClang、Windows の MSVC/MinGW に対応）。
+
+```sh
+python3 tools/build_pgo.py --jobs 4 --run-tests
+```
+
+既定のビルドは `--arch portable`（出力先 `build/`）です。x86-64 では、portable の実行ファイルにも AVX2 の NNUE 推論が入っていて、起動した PC の CPU を見て使うかどうかを決めます（読み込んだときに `info string NNUE kernel avx2` か `generic` を表示します）。AVX2 のある CPU だけで使うなら、`--arch avx2`（出力先 `build-avx2/`、または実行マシン専用最適化の `--arch native`）を指定すると、探索などのほかの処理も AVX2 向けになって、もう少し速くなります。配布 ZIP 用には `--static`（`-DSHIDARE_STATIC=ON`）で実行ファイルを静的リンクします（Linux・MinGW は完全静的リンク、MSVC は C/C++ ランタイムの静的リンク。macOS では使えません）。OS ごとの配布手順は[開発記録の §8 ステップ 4](docs/dev/nnue_reinforcement_learning.md#ステップ-4-採用と配布)にあります。
+
+```sh
+python3 tools/build_pgo.py --arch avx2 --jobs 4 --run-tests
+```
+
+開発中の高速な差分ビルドやクロスコンパイルなど、PGO を省略したい場合は CMake を直接実行します（既定は `-DSHIDARE_PGO=OFF`）。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
-```
-
-既定のビルドは `-DSHIDARE_ARCH=portable` です。x86-64 では、portable の実行ファイルにも AVX2 の NNUE 推論が入っていて、起動した PC の CPU を見て使うかどうかを決めます（読み込んだときに `info string NNUE kernel avx2` か `generic` を表示します）。AVX2 のある CPU だけで使うなら、別ディレクトリで `-DSHIDARE_ARCH=avx2`（または実行マシン専用最適化の `native`）を指定すると、探索などのほかの処理も AVX2 向けになって、もう少し速くなります。配布 ZIP 用には `-DSHIDARE_STATIC=ON` で実行ファイルを静的リンクします（Linux・MinGW は完全静的リンク、MSVC は C/C++ ランタイムの静的リンク。macOS では使えません）。OS ごとの配布手順は[開発記録の §8 ステップ 4](docs/dev/nnue_reinforcement_learning.md#ステップ-4-採用と配布)にあります。
-
-```sh
-cmake -S . -B build-avx2 -DCMAKE_BUILD_TYPE=Release \
-  -DSHIDARE_ARCH=avx2 -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
-cmake --build build-avx2 --parallel 4
-ctest --test-dir build-avx2 --output-on-failure
 ```
 
 実行ファイルは `build/shidare`、合法手・終局の検証器は `build/shidare_match_referee` です。C++ 単体テストは `build/shidare_tests` 単体でも実行でき、`build/shidare_tests --list` でテスト名を一覧し、`build/shidare_tests nnue_v3` のように名前の一部を渡すと該当するテストだけを実行します。Python 3 があると Python の検証も CTest に登録されます。NumPy がない場合は NNUE 学習テストの該当項目がスキップされ、NumPy/SciPy がない場合は HCE 調整テストが登録されません。学習まで検証する環境は次の手順で用意できます。

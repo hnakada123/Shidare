@@ -328,47 +328,38 @@ GitHub のリリースは版ごとのタグ（`v<版>`）に付くので、新�
 | Windows | MSVC は C/C++ ランタイムを静的リンク（`/MT`。VC++ 再頒布可能パッケージが不要）。MinGW は完全静的リンク | x86_64 の avx2・portable |
 | macOS | 使えない（完全な静的リンクができないので CMake がエラーにする）。代わりに `CMAKE_OSX_DEPLOYMENT_TARGET` で対応する macOS の版を決める | Apple Silicon 向けは arm64 の portable。Intel Mac 向けは x86_64 の avx2・portable |
 
-**Linux**
+**Linux**（PGO + LTO 標準ビルド）
 
 ```bash
 for arch in portable avx2; do
-  cmake -S . -B build-release-$arch -DCMAKE_BUILD_TYPE=Release -DSHIDARE_ARCH=$arch -DSHIDARE_STATIC=ON \
-    -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
-  cmake --build build-release-$arch --parallel 8
-  ctest --test-dir build-release-$arch --output-on-failure
+  python3 tools/build_pgo.py --build-dir build-release-$arch --arch $arch --static --jobs 8 --run-tests
   file build-release-$arch/shidare   # 「statically linked」と表示されること
 done
 ```
 
-**Windows**（Visual Studio 2026 の「C++ によるデスクトップ開発」、Python 3 と numpy。numpy がないと、同梱 NNUE の自動読み込みのテストが飛ばされる。PowerShell で実行）
+**Windows**（Visual Studio 2026 の「C++ によるデスクトップ開発」、Python 3 と numpy。numpy がないと、同梱 NNUE の自動読み込みのテストが飛ばされる。PowerShell で実行。PGO + LTO 標準ビルド）
 
 ```powershell
 $env:Path = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$env:Path"
 foreach ($arch in 'portable', 'avx2') {
-  cmake -S . -B "build-release-$arch" -G "Visual Studio 18 2026" -A x64 "-DSHIDARE_ARCH=$arch" -DSHIDARE_STATIC=ON `
-    -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
-  cmake --build "build-release-$arch" --config Release --parallel
-  ctest --test-dir "build-release-$arch" -C Release --output-on-failure
+  py tools\build_pgo.py --build-dir "build-release-$arch" -G "Visual Studio 18 2026" -A x64 --arch $arch --static --run-tests
 }
 ```
 
 - CMake は Visual Studio に同梱のもの（1 行目で PATH に足す）を使えます。Visual Studio 2022 なら `18` を `17` に、生成器を `"Visual Studio 17 2022"` に変えます。
-- `"-DSHIDARE_ARCH=$arch"` は引用符で囲みます。Windows PowerShell 5.1 は `-` で始まる引数の中の変数を展開せず、`$arch` という文字のまま CMake に渡します（CMake は未知の値をエラーにし、`package_release.py` も受け付けません）。
+- `tools/build_pgo.py` が MSVC の `pgort140.dll` パスと `VCPROFILE_PATH` を Stage 2 のみ自動設定し、Stage 3 では `/USEPROFILE` により `pgort140.dll` 依存のない静的リンクバイナリを生成します。
+- 実行ファイルは `build-release-<種類>\Release\shidare.exe` です。Developer PowerShell の `dumpbin /dependents` で、`VCRUNTIME140.dll`・`MSVCP140.dll`・`pgort140.dll` に依存していないことを確かめます。MSYS2 の MinGW（UCRT64）でビルドするときは `-G Ninja` を指定します（実行ファイルは `build-release-<種類>\shidare.exe`）。
 
-実行ファイルは `build-release-<種類>\Release\shidare.exe` です。Developer PowerShell の `dumpbin /dependents` で、`VCRUNTIME140.dll`・`MSVCP140.dll` に依存していないことを確かめます。MSYS2 の MinGW（UCRT64）でビルドするときは `-G Ninja -DCMAKE_BUILD_TYPE=Release` に変え、`--config`・`-C` を外します（実行ファイルは `build-release-<種類>\shidare.exe`）。
-
-**macOS**（Xcode Command Line Tools、CMake、Python 3）
+**macOS**（Xcode Command Line Tools、CMake、Python 3。PGO + LTO 標準ビルド）
 
 ```bash
-cmake -S . -B build-release-portable -DCMAKE_BUILD_TYPE=Release -DSHIDARE_ARCH=portable \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DSHIDARE_BUILD_TESTS=ON -DSHIDARE_BUILD_BOOK_TOOLS=ON
-cmake --build build-release-portable --parallel 8
-ctest --test-dir build-release-portable --output-on-failure
+python3 tools/build_pgo.py --build-dir build-release-portable --arch portable \
+  --osx-deployment-target 11.0 --jobs 8 --run-tests
 otool -L build-release-portable/shidare   # /usr/lib の libc++ と libSystem だけであること
 ```
 
-- Apple Silicon の Mac では、この手順で arm64 の portable 版ができます。AVX2 は x86_64 だけの命令なので、arm64 に avx2 版はありません。NNUE の SIMD による高速化は今のところ AVX2 だけで、arm64 では SIMD を使わずに計算します。
-- Intel Mac 向けは `-DCMAKE_OSX_ARCHITECTURES=x86_64` を加え、avx2・portable をビルドします。`std::filesystem` を使うため、`CMAKE_OSX_DEPLOYMENT_TARGET` は 10.15 以上にします。Apple Silicon の Mac で作った x86_64 版は、`package_release.py` が Rosetta 2 で起動して版を読みます。
+- Apple Silicon の Mac では、この手順で arm64 の portable 版ができます（`xcrun llvm-profdata` を自動で呼び出して PGO マージします）。AVX2 は x86_64 だけの命令なので、arm64 に avx2 版はありません。NNUE の SIMD による高速化は今のところ AVX2 だけで、arm64 では SIMD を使わずに計算します。
+- Intel Mac 向けは `--osx-architectures x86_64` を加え、avx2・portable をビルドします。`std::filesystem` を使うため、`--osx-deployment-target` は 10.15 以上にします。Apple Silicon の Mac で作った x86_64 版は、Rosetta 2 がある環境では PGO の計測および `package_release.py` の版確認もそのまま動作します（ターゲットバイナリを実行できないクロス環境では `cmake` を直接 `-DSHIDARE_PGO=OFF` でビルドします）。
 - 署名していない実行ファイルは、ダウンロードした ZIP から展開すると Gatekeeper に止められます。`package_release.py` は macOS 版の USAGE.txt に `xattr -dr com.apple.quarantine` での解除方法を入れます。Apple Developer Program の Developer ID で署名・公証すれば、この手順は不要になります。
 
 #### 配布 ZIP
