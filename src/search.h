@@ -19,6 +19,7 @@ namespace shogi {
 class ParallelTeam;
 class TranspositionTable;
 class SearchWorker;
+class TsumeDfpnSearch;
 
 struct SearchOptions {
     static constexpr int kMinStrength = -15;
@@ -49,6 +50,7 @@ struct SearchOptions {
     bool use_reverse_futility = true;
     bool use_null_move = true;
     bool use_qsearch_pruning = true;
+    bool use_dfpn_mate = true;
     bool limit_strength = false;
     int strength = kDefaultStrength;
 
@@ -140,6 +142,9 @@ private:
     // workers_[0] がメインスレッド、workers_[1..N-1] が補助ワーカー。
     std::vector<std::unique_ptr<SearchWorker>> workers_;
     std::unique_ptr<ParallelTeam> team_;
+    // 通常対局で王手がある終盤局面のみ遅延確保して再利用する軽量 df-pn 詰み探索器。
+    std::unique_ptr<TsumeDfpnSearch> mate_dfpn_;
+    std::size_t mate_dfpn_hash_mb_ = 0;
 };
 
 }  // namespace shogi

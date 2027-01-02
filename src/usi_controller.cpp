@@ -29,6 +29,7 @@ SearchOptions EngineConfig::base_search_options() const {
     options.use_reverse_futility = search.use_reverse_futility;
     options.use_null_move = search.use_null_move;
     options.use_qsearch_pruning = search.use_qsearch_pruning;
+    options.use_dfpn_mate = search.use_dfpn_mate;
     options.threads = std::clamp(search.threads, 1, usi::kMaxThreads);
     options.multi_pv = std::clamp(search.multi_pv, 1, usi::kMaxMultiPv);
     options.show_currline = search.show_currline;

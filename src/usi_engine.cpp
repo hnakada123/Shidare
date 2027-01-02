@@ -279,6 +279,9 @@ void UsiEngine::build_options() {
     options_.add(check_option("UseQsearchPruning", true,
                               [this](bool v) { config_.search.use_qsearch_pruning = v; },
                               InvalidationPolicy::ClearSearch));
+    options_.add(check_option("UseDfpnInSearch", true,
+                              [this](bool v) { config_.search.use_dfpn_mate = v; },
+                              InvalidationPolicy::StopSearch));
     options_.add(spin_option("USI_Strength", SearchOptions::kDefaultStrength, SearchOptions::kMinStrength,
                              SearchOptions::kMaxStrength,
                              [this](int v) { config_.search.strength = v; }));

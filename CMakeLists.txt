@@ -66,7 +66,7 @@ add_library(shidare_search STATIC
     src/move_picker.cpp src/mate_prober.cpp
     src/transposition.cpp src/time_manager.cpp src/evaluation.cpp
     src/nnue.cpp src/nnue_io.cpp src/nnue_kernels_generic.cpp src/nnue_state.cpp)
-target_link_libraries(shidare_search PUBLIC shidare_core Threads::Threads)
+target_link_libraries(shidare_search PUBLIC shidare_core shidare_tsume Threads::Threads)
 
 # NNUE の計算カーネル。探索の時間の多くを占めるので、2 つのファイルだけ個別のフラグでコンパイルする。
 # AVX2 版は SHIDARE_ARCH によらず x86-64 のビルドに入れ、使うかどうかは実行時に CPU を見て決める

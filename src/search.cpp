@@ -10,6 +10,7 @@
 #include "search_root.h"
 #include "search_worker.h"
 #include "transposition.h"
+#include "tsume_dfpn.h"
 
 namespace shogi {
 
@@ -42,10 +43,13 @@ std::size_t Search::hash_size_mb() const {
 }
 
 bool Search::set_hash_size_mb(std::size_t hash_size_mb) {
+    mate_dfpn_.reset();
+    mate_dfpn_hash_mb_ = 0;
     return tt_->resize_mb(hash_size_mb);
 }
 
 bool Search::clear_hash() {
+    if (mate_dfpn_) mate_dfpn_->reset_conclusions();
     return tt_->clear();
 }
 
@@ -63,7 +67,7 @@ SearchResult Search::find_best_move(const Position& root,
                                     const SearchOptions& options,
                                     std::atomic_bool& stop,
                                     const std::function<void(const SearchInfo&)>& on_info) {
-    RootSearchContext context{evaluator_, *tt_, workers_, team_};
+    RootSearchContext context{evaluator_, *tt_, workers_, team_, mate_dfpn_, mate_dfpn_hash_mb_};
     return run_root_search(context, root, options, stop, on_info);
 }
 

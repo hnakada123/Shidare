@@ -111,10 +111,17 @@ class EngineTests(unittest.TestCase):
         try:
             engine.send('usi')
             lines = engine.until('usiok')
-            for option in ('UseReverseFutility', 'UseNullMove', 'UseQsearchPruning'):
+            for option in ('UseReverseFutility', 'UseNullMove', 'UseQsearchPruning', 'UseDfpnInSearch'):
                 self.assertIn(f'option name {option} type check default true', lines)
                 engine.send(f'setoption name {option} value false')
+            engine.send('setoption name UseDfpnInSearch value true')
             engine.ready()
+            # 通常探索（go movetime）で実戦 11 手詰局面を df-pn 統合により見逃さず詰み検出すること
+            real_mate11 = 'l2K3+R1/6g1p/4G2p1/pN1+B4L/2P2+r1L1/1p2p4/PP2P1+pk1/8L/7S1 b B2G2S3N4Ps4p 175'
+            engine.send(f'position sfen {real_mate11}\ngo movetime 1000')
+            mate_lines = engine.until('bestmove ', timeout=10)
+            self.assertTrue(mate_lines[-1].startswith('bestmove '), mate_lines)
+            self.assertTrue(any('score mate ' in line and ' pv ' in line for line in mate_lines), mate_lines)
             engine.send('position sfen 4k4/9/9/4r4/4P4/9/9/9/4K4 b - 1')
             engine.send('eval qsearch nodes 10000')
             result = json.loads(engine.until('info string qsearch ')[-1].split('qsearch ', 1)[1])

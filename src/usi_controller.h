@@ -40,6 +40,7 @@ struct EngineConfig {
         bool use_reverse_futility = true;
         bool use_null_move = true;
         bool use_qsearch_pruning = true;
+        bool use_dfpn_mate = true;
     } search;
 
     struct TsumeConfig {

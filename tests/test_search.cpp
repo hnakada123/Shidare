@@ -563,3 +563,85 @@ TEST_CASE(search_position_threefold_in_history) {
     }
     CHECK(rep.has_threefold_in_history());
 }
+
+TEST_CASE(search_dfpn_finds_real_game_mates_and_respects_rules) {
+    // 1) 実戦局面（両玉あり・11 手詰）を通常探索の短時間予算でも見逃さず詰み手順を指すこと
+    const char* real_mate11 =
+        "l2K3+R1/6g1p/4G2p1/pN1+B4L/2P2+r1L1/1p2p4/PP2P1+pk1/8L/7S1 b B2G2S3N4Ps4p 175";
+    for (const int threads : {1, 2}) {
+        Position root;
+        CHECK(root.set_sfen(real_mate11));
+        PositionRules rules;
+        rules.impasse_ends_game = false;
+        root.set_rules(rules);
+
+        Evaluator evaluator;
+        evaluator.set_nnue_model(nullptr);
+        Search search(evaluator, 16);
+        SearchOptions opts;
+        opts.threads = threads;
+        opts.time_limit_ms = 500;
+        std::atomic_bool stop{false};
+        const SearchResult res = search.find_best_move(root, opts, stop, [](const SearchInfo&) {});
+        CHECK(res.has_best_move);
+        CHECK_MSG(res.score_cp >= kMateThreshold,
+                  "expected mate score, got " + std::to_string(res.score_cp));
+        // 実戦局面には複数の詰み筋（S*2h 11手詰・G*1g 17手詰等）があるため、返却 PV 全体が合法な詰みであることを検証
+        Position replay = root;
+        std::istringstream iss(res.pv);
+        std::string tok;
+        int plies = 0;
+        while (iss >> tok) {
+            CHECK_MSG(replay.apply_usi_move(tok), "illegal pv move: " + tok);
+            ++plies;
+        }
+        CHECK(plies > 0 && (plies % 2) == 1);
+        CHECK(replay.is_in_check(replay.side_to_move()) && !replay.has_legal_move());
+    }
+
+    // 2) 31 手詰（初手 2f3e 唯一）を並列通常探索（Tier 1/2 df-pn）で検出できること
+    {
+        const char* mate31 =
+            "6+L2/7g1/5G3/3G2kN+b/4L2P+P/6+N+P1/7L1/9/9 b S2rbg3s2nl15p 1";
+        Position root;
+        CHECK(root.set_sfen(mate31, true));
+        PositionRules rules;
+        rules.impasse_ends_game = false;
+        root.set_rules(rules);
+
+        Evaluator evaluator;
+        evaluator.set_nnue_model(nullptr);
+        Search search(evaluator, 32);
+        SearchOptions opts;
+        opts.threads = 2;
+        opts.time_limit_ms = 2000;
+        std::atomic_bool stop{false};
+        const SearchResult res = search.find_best_move(root, opts, stop, [](const SearchInfo&) {});
+        CHECK(res.has_best_move);
+        CHECK_MSG(res.score_cp >= kMateThreshold,
+                  "expected 31-ply mate score, got " + std::to_string(res.score_cp));
+        CHECK_EQ(root.move_to_usi(res.best_move), std::string("2f3e"));
+    }
+
+    // 3) MaxMovesToDraw で詰み手数より先に手数上限へ達する場合は df-pn が誤って詰み扱いしないこと
+    {
+        Position root;
+        CHECK(root.set_sfen(real_mate11));
+        PositionRules rules;
+        rules.impasse_ends_game = false;
+        rules.max_moves_to_draw = root.ply_count() + 9;  // 残り 9 手では 11 手詰は間に合わない
+        root.set_rules(rules);
+
+        Evaluator evaluator;
+        evaluator.set_nnue_model(nullptr);
+        Search search(evaluator, 16);
+        SearchOptions opts;
+        opts.threads = 1;
+        opts.max_depth = 6;
+        std::atomic_bool stop{false};
+        const SearchResult res = search.find_best_move(root, opts, stop, [](const SearchInfo&) {});
+        CHECK(res.has_best_move);
+        CHECK_MSG(res.score_cp < kMateThreshold,
+                  "must not report 11-ply mate when max_moves_to_draw only allows 9 plies");
+    }
+}

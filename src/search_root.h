@@ -20,6 +20,7 @@ namespace shogi {
 class ParallelTeam;
 class SearchWorker;
 class TranspositionTable;
+class TsumeDfpnSearch;
 
 struct RootMove {
     CompactMove move{};
@@ -45,6 +46,8 @@ struct RootSearchContext {
     TranspositionTable& tt;
     std::vector<std::unique_ptr<SearchWorker>>& workers;
     std::unique_ptr<ParallelTeam>& team;
+    std::unique_ptr<TsumeDfpnSearch>& mate_dfpn;
+    std::size_t& mate_dfpn_hash_mb;
 };
 
 SearchResult run_root_search(RootSearchContext& context,

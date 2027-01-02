@@ -166,6 +166,23 @@ bool mate_in_one(Position& position,
                  const MateProbeHooks& hooks,
                  CompactMove* mating_move,
                  MoveList* checks_out) {
+    // 盤面更新ゼロのビットボード打ち駒 1 手詰み検出を優先適用（checks_out 不要時）
+    if (checks_out == nullptr && !position.hand(position.side_to_move()).empty() &&
+        !check_stop(hooks)) {
+        CompactMove drop_mate{};
+        if (movegen::find_drop_mate_in_one(position, drop_mate)) {
+            note_node(hooks);
+            StateInfo next_st;
+            position.do_move(drop_mate, next_st);
+            const bool terminal = position.terminal_status().is_terminal();
+            position.undo_move(drop_mate);
+            if (!terminal) {
+                if (mating_move) *mating_move = drop_mate;
+                return true;
+            }
+        }
+    }
+
     MoveList local_checks;
     MoveList& checks = checks_out ? *checks_out : local_checks;
     movegen::generate_moves<GenType::Checks>(position, checks);

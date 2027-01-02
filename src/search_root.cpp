@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <utility>
@@ -17,6 +18,7 @@
 #include "search_reporter.h"
 #include "search_worker.h"
 #include "transposition.h"
+#include "tsume_dfpn.h"
 
 namespace shogi {
 
@@ -24,6 +26,8 @@ namespace {
 
 constexpr int kPreviousBestBonus = 2000000;
 constexpr std::uint64_t kMaxRootNodeBonus = 1000000;
+// 通常探索の score mate 表示範囲（kMateScore - kMateThreshold = 256）内に収まる最大 df-pn 探索手数
+constexpr int kRealGameDfpnMaxPlies = 199;
 constexpr std::array<int, 20> kHelperSkipSize = {
     1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4};
 constexpr std::array<int, 20> kHelperSkipPhase = {
@@ -195,6 +199,13 @@ private:
     bool find_mate_parallel(std::vector<Move>& pv);
     bool find_mate_parallel_within(const std::vector<MateOrderedMove>& moves, int max_ply,
                                    std::vector<Move>& pv);
+    TsumeDfpnSearch* ensure_mate_dfpn();
+    int compute_dfpn_max_plies() const;
+    bool can_use_dfpn_mate() const;
+    bool should_run_concurrent_dfpn() const;
+    void run_dfpn_helper(std::vector<Move>& out_line, std::uint64_t& out_nodes);
+    void publish_dfpn_mate(const std::vector<Move>& mating_line, std::uint64_t dfpn_nodes);
+    void adopt_dfpn_mate_if_better(const std::vector<Move>& mating_line, std::uint64_t dfpn_nodes);
 
     std::vector<RootMove> order_root_moves(const SearchWorker& w,
                                            CompactMove previous_best,
@@ -264,6 +275,8 @@ private:
     CompactMove fallback_{};
     int partial_depth_ = 0;  // 中断した反復の結果を採用したときの、その反復の深さ
     int last_hashfull_ = 0;
+    bool has_root_check_ = false;
+    bool root_dfpn_proved_nomate_ = false;
     SearchResult result_;
 };
 
@@ -487,7 +500,154 @@ void RootSearchController::choose_fallback() {
     w.flush_nodes();
 }
 
+bool verify_real_game_mate_line(const Position& root, const std::vector<Move>& line) {
+    if (line.empty() || (line.size() % 2) == 0) return false;
+    const Color attacker = root.side_to_move();
+    Position cur = root;
+    std::deque<StateInfo> states;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const Move& mv = line[i];
+        if (!mv.is_valid()) return false;
+        const CompactMove cm = CompactMove::from_move(mv);
+        if (!cur.is_legal_move(cm)) return false;
+        cur.do_move(cm, states.emplace_back());
+        const bool attacker_moved = ((i % 2) == 0);
+        if (attacker_moved && !cur.is_in_check(cur.side_to_move())) return false;
+        const TerminalStatus st = cur.terminal_status();
+        if (st.is_terminal()) return false;
+        if (i + 1 == line.size()) {
+            if (cur.side_to_move() == attacker) return false;
+            if (!cur.is_in_check(cur.side_to_move()) || cur.has_legal_move()) return false;
+        }
+    }
+    return true;
+}
+
+TsumeDfpnSearch* RootSearchController::ensure_mate_dfpn() {
+    const std::size_t desired_mb = std::clamp<std::size_t>(context_.tt.size_mb() / 4, 4, 32);
+    if (!context_.mate_dfpn || context_.mate_dfpn_hash_mb != desired_mb) {
+        context_.mate_dfpn.reset();
+        context_.mate_dfpn_hash_mb = 0;
+        try {
+            const auto limits = TsumeDfpnSearch::TableLimits::for_memory_mb(desired_mb);
+            context_.mate_dfpn = std::make_unique<TsumeDfpnSearch>(limits, true);
+            context_.mate_dfpn_hash_mb = desired_mb;
+        } catch (const std::exception&) {
+            context_.mate_dfpn.reset();
+            context_.mate_dfpn_hash_mb = 0;
+            return nullptr;
+        }
+    }
+    return context_.mate_dfpn.get();
+}
+
+int RootSearchController::compute_dfpn_max_plies() const {
+    int limit = kRealGameDfpnMaxPlies;
+    const int draw_ply = root_.rules().max_moves_to_draw;
+    if (draw_ply > 0) {
+        const int left = draw_ply - root_.ply_count();
+        if (left < 1) return 0;
+        limit = std::min(limit, left);
+    }
+    if ((limit % 2) == 0) --limit;
+    return std::max(0, limit);
+}
+
+bool RootSearchController::can_use_dfpn_mate() const {
+    if (!options_.use_dfpn_mate) return false;
+    if (!policy_.allow_mate_probe || policy_.exact_node_budget) return false;
+    if (multi_pv_ != 1 || options_.ponder) return false;
+    if (!has_root_check_) return false;
+    if (root_.find_king(opposite(root_.side_to_move())) < 0) return false;
+    if (root_.rules().entering_king_rule == EnteringKingRule::TryRule) return false;
+    if (root_.rules().impasse_ends_game) return false;
+    if (root_.has_threefold_in_history()) return false;
+    return compute_dfpn_max_plies() >= 7;
+}
+
+bool RootSearchController::should_run_concurrent_dfpn() const {
+    if (!can_use_dfpn_mate() || root_dfpn_proved_nomate_) return false;
+    if (worker_count_ < 2) return false;
+    if (options_.node_limit > 0) return false;
+    return options_.infinite || options_.time_limit_ms >= 250;
+}
+
+void RootSearchController::publish_dfpn_mate(const std::vector<Move>& mating_line,
+                                             std::uint64_t dfpn_nodes) {
+    const int plies = static_cast<int>(mating_line.size());
+    result_.best_move = mating_line.front();
+    result_.has_best_move = true;
+    result_.score_cp = kMateScore - plies;
+    result_.completed_depth = std::max(result_.completed_depth, plies);
+    result_.nodes = reported_nodes() + dfpn_nodes;
+    result_.elapsed_ms = shared_.time.elapsed_ms();
+    result_.hashfull_permille = main_worker().hashfull_permille();
+    result_.pv = format_pv_moves(root_, mating_line);
+
+    SearchInfo info;
+    info.depth = result_.completed_depth;
+    info.seldepth = std::max({result_.completed_depth, plies, main_worker().seldepth()});
+    info.hashfull_permille = result_.hashfull_permille;
+    info.score_cp = result_.score_cp;
+    info.nodes = result_.nodes;
+    info.elapsed_ms = result_.elapsed_ms;
+    info.multipv = 1;
+    info.show_multipv = multi_pv_ > 1;
+    info.pv = result_.pv;
+    if (options_.show_refutations) info.refutations.push_back(info.pv);
+    reporter_.emit(std::move(info));
+}
+
+void RootSearchController::adopt_dfpn_mate_if_better(const std::vector<Move>& mating_line,
+                                                     std::uint64_t dfpn_nodes) {
+    if (mating_line.empty()) return;
+    const int dfpn_score = kMateScore - static_cast<int>(mating_line.size());
+    if (result_.has_best_move && result_.score_cp >= kMateThreshold &&
+        result_.score_cp >= dfpn_score) {
+        return;
+    }
+    publish_dfpn_mate(mating_line, dfpn_nodes);
+}
+
+void RootSearchController::run_dfpn_helper(std::vector<Move>& out_line, std::uint64_t& out_nodes) {
+    TsumeDfpnSearch* dfpn = ensure_mate_dfpn();
+    if (!dfpn) return;
+    const int max_plies = compute_dfpn_max_plies();
+    if (max_plies < 7) return;
+
+    const int ref_ms = options_.hard_time_limit_ms > 0 ? options_.hard_time_limit_ms
+                                                       : options_.time_limit_ms;
+    const int time_budget_ms = options_.infinite ? 0 : std::max(100, ref_ms * 3 / 4);
+    const std::uint64_t node_budget =
+        options_.infinite
+            ? std::uint64_t{0}
+            : std::clamp<std::uint64_t>(static_cast<std::uint64_t>(ref_ms) * 600ULL,
+                                        100000ULL, 4000000ULL);
+
+    TsumeDfpnSearch::SearchOptions sopts;
+    sopts.keep_conclusions_across_solves = true;
+    sopts.verify_min_length = false;
+    dfpn->set_search_options(sopts);
+    dfpn->set_node_limit(node_budget);
+
+    const TsumeDfpnSearch::Result res = dfpn->solve_line(
+        root_, root_.side_to_move(), max_plies, time_budget_ms, *shared_.stop,
+        &shared_.stop_search);
+    out_nodes = res.nodes;
+    if (res.status == TsumeDfpnSearch::Status::Mate &&
+        static_cast<int>(res.line.size()) <= max_plies &&
+        verify_real_game_mate_line(root_, res.line)) {
+        out_line = res.line;
+        shared_.stop_search.store(true, std::memory_order_release);
+    }
+}
+
 bool RootSearchController::probe_mate() {
+    MoveList root_checks;
+    movegen::generate_moves<GenType::Checks>(root_, root_checks);
+    has_root_check_ = !root_checks.empty();
+    if (!has_root_check_) return false;
+
     const bool deep_search = options_.max_depth > kMateSearchMaxPly;
     const std::uint64_t max_probe_nodes = deep_search ? 1024ULL : 8192ULL;
     const std::uint64_t probe_nodes =
@@ -554,6 +714,60 @@ bool RootSearchController::probe_mate() {
     }
 
     for (std::size_t i = 0; i < worker_count_; ++i) worker(i).clear_mate_probe();
+
+    // Tier 1: 王手がある局面で短予算の df-pn を同期実行し、7〜31 手級の実戦詰みを即座に検出する。
+    // 不詰が証明できた場合は Tier 2（並列 df-pn ヘルパー）も省略して全コアを通常探索へ回す。
+    const bool allow_tier1_dfpn =
+        can_use_dfpn_mate() &&
+        (options_.infinite || options_.max_depth >= 6 || options_.time_limit_ms >= 100 ||
+         options_.node_limit >= 10000);
+    if (allow_tier1_dfpn && !coordinator_should_stop()) {
+        if (TsumeDfpnSearch* dfpn = ensure_mate_dfpn()) {
+            const int max_plies = compute_dfpn_max_plies();
+            std::uint64_t node_budget = 12000ULL;
+            int time_budget_ms = 20;
+            if (options_.node_limit > 0) {
+                node_budget = std::clamp<std::uint64_t>(options_.node_limit / 6, 2000ULL, 16000ULL);
+                time_budget_ms = 25;
+            } else if (options_.infinite) {
+                node_budget = (worker_count_ == 1) ? 40000ULL : 16000ULL;
+                time_budget_ms = (worker_count_ == 1) ? 50 : 20;
+            } else if (options_.time_limit_ms > 0) {
+                if (worker_count_ == 1) {
+                    time_budget_ms = std::clamp(options_.time_limit_ms / 15, 5, 60);
+                    node_budget = std::clamp<std::uint64_t>(
+                        static_cast<std::uint64_t>(options_.time_limit_ms) * 32ULL,
+                        4000ULL, 50000ULL);
+                } else {
+                    time_budget_ms = std::clamp(options_.time_limit_ms / 25, 4, 20);
+                    node_budget = std::clamp<std::uint64_t>(
+                        static_cast<std::uint64_t>(options_.time_limit_ms) * 16ULL,
+                        3000ULL, 16000ULL);
+                }
+            } else {
+                node_budget = 12000ULL;
+                time_budget_ms = 25;
+            }
+
+            TsumeDfpnSearch::SearchOptions sopts;
+            sopts.keep_conclusions_across_solves = false;
+            sopts.verify_min_length = false;
+            dfpn->set_search_options(sopts);
+            dfpn->set_node_limit(node_budget);
+
+            const TsumeDfpnSearch::Result res = dfpn->solve_line(
+                root_, root_.side_to_move(), max_plies, time_budget_ms, *shared_.stop,
+                &shared_.stop_search);
+            if (res.status == TsumeDfpnSearch::Status::NoMate) {
+                root_dfpn_proved_nomate_ = true;
+            } else if (res.status == TsumeDfpnSearch::Status::Mate &&
+                       static_cast<int>(res.line.size()) <= max_plies &&
+                       verify_real_game_mate_line(root_, res.line)) {
+                publish_dfpn_mate(res.line, res.nodes);
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -1200,6 +1414,11 @@ void RootSearchController::run_lazy_helper(std::size_t worker_index) {
 }
 
 void RootSearchController::run_lazy_smp() {
+    const bool use_dfpn_helper = should_run_concurrent_dfpn();
+    const std::size_t dfpn_worker_slot = use_dfpn_helper ? (worker_count_ - 1) : worker_count_;
+    std::vector<Move> dfpn_line;
+    std::uint64_t dfpn_nodes = 0;
+
     context_.team->run_all(worker_count_, [&](std::size_t worker_index) {
         if (worker_index == 0) {
             struct SignalStop {
@@ -1208,6 +1427,11 @@ void RootSearchController::run_lazy_smp() {
             } signal_stop{shared_.stop_search};
             run_main_iterative(false);
             main_worker().flush_nodes();
+        } else if (use_dfpn_helper && worker_index == dfpn_worker_slot) {
+            run_dfpn_helper(dfpn_line, dfpn_nodes);
+            if (dfpn_line.empty() && !shared_.stop_search.load(std::memory_order_relaxed)) {
+                run_lazy_helper(worker_index);
+            }
         } else {
             run_lazy_helper(worker_index);
         }
@@ -1217,7 +1441,11 @@ void RootSearchController::run_lazy_smp() {
         main_worker().merge_seldepth(worker(i).seldepth());
     }
     vote_lazy_results();
-    if (result_.has_best_move) result_.nodes = reported_nodes();
+    if (!dfpn_line.empty()) {
+        adopt_dfpn_mate_if_better(dfpn_line, dfpn_nodes);
+    } else if (result_.has_best_move) {
+        result_.nodes = reported_nodes();
+    }
 }
 
 void RootSearchController::vote_lazy_results() {
