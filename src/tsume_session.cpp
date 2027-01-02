@@ -92,375 +92,315 @@ int compute_tsume_score_cp(std::uint64_t pn, std::uint64_t dn, TsumeScoreCalcula
     return root_is_and ? -cp : cp;
 }
 
-bool move_in_list(CompactMove mv, const std::vector<CompactMove>& list) noexcept {
-    for (const CompactMove item : list) {
-        if (item == mv) return true;
+// 途中 PV の抽出条件（ルート局面と進捗の設定）。
+struct LivePvQuery {
+    const Position& root;
+    Color attacker;
+    bool root_is_and;
+    const std::vector<CompactMove>& excluded_root;  // MultiPV で既に確定した初手
+    int best_plies;                                 // 暫定詰みの手数（0 は未発見）
+    TsumeScoreCalculation score_calc;
+};
+
+// ルートから PV を 1 手ずつ進めるカーソル。現局面の候補手・子局面の鍵・既出局面の判定をまとめる。
+class PvCursor {
+public:
+    struct Child {
+        tsume_proof::Site site;
+        bool repeated = false;  // PV に既に現れた局面へ戻る
+    };
+
+    explicit PvCursor(const LivePvQuery& query) : pos_(query.root), attacker_(query.attacker) {
+        enter_position();
+        if (query.excluded_root.empty()) return;
+        const MoveList all = moves_;
+        moves_.clear();
+        for (const CompactMove move : all) {
+            if (std::find(query.excluded_root.begin(), query.excluded_root.end(), move) ==
+                query.excluded_root.end()) {
+                moves_.push_back(move);
+            }
+        }
     }
-    return false;
+
+    PvCursor(const PvCursor&) = delete;
+    PvCursor& operator=(const PvCursor&) = delete;
+
+    bool attack() const noexcept { return attack_; }
+    // 攻方は王手、玉方は全応手（ルートでは除外手を除く）
+    const MoveList& moves() const noexcept { return moves_; }
+
+    Child child(CompactMove move) const {
+        std::uint64_t position_key = 0;
+        std::uint64_t board_key = 0;
+        pos_.tsume_keys_after(move, position_key, board_key);
+        return {tsume_dom::site_after_key(board_key, attacker_, site_, move,
+                                          pos_.piece_at(move.to()), attack_),
+                visited_keys_.count(position_key) != 0};
+    }
+
+    // 指した時点で応手が残らない王手を返す（無ければ none）
+    CompactMove find_mate_in_one() {
+        for (const CompactMove move : moves_) {
+            StateInfo state;
+            pos_.do_tsume_move(move, state, true);
+            const bool mated = !pos_.has_legal_move();
+            pos_.undo_move(move);
+            if (mated) return move;
+        }
+        return {};
+    }
+
+    void advance(CompactMove move) {
+        pos_.do_tsume_move(move, states_.emplace_back(), attack_);
+        enter_position();
+    }
+
+private:
+    void enter_position() {
+        attack_ = pos_.side_to_move() == attacker_;
+        site_ = tsume_dom::site_of(pos_, attacker_);
+        visited_keys_.insert(pos_.position_key());
+        if (attack_) {
+            movegen::generate_moves<GenType::Checks>(pos_, moves_);
+        } else {
+            movegen::generate_moves<GenType::All>(pos_, moves_);
+        }
+    }
+
+    Position pos_;
+    Color attacker_;
+    bool attack_ = false;
+    tsume_proof::Site site_;
+    MoveList moves_;
+    std::deque<StateInfo> states_;
+    std::unordered_set<std::uint64_t> visited_keys_;
+};
+
+struct ProvenChild {
+    CompactMove move{};
+    int length = 0;
+};
+
+// remaining 手以内の詰みが証明済みの子から、攻方は最短、玉方は最長の手を選ぶ（無ければ move は none）
+ProvenChild select_proven_child(const PvCursor& cursor, const tsume_proof::UnifiedBoardTable& table,
+                                int remaining) {
+    const bool attack = cursor.attack();
+    ProvenChild best{{}, attack ? tsume_proof::kNoLength : -1};
+    for (const CompactMove move : cursor.moves()) {
+        const PvCursor::Child child = cursor.child(move);
+        tsume_proof::Proof proof;
+        if (child.repeated || !table.find_proof(child.site, remaining, proof)) continue;
+        const int length = static_cast<int>(proof.length);
+        if (attack ? length < best.length : length > best.length) best = {move, length};
+    }
+    return best;
+}
+
+// 暫定詰みの手数。ルートにより短い証明があればそれを採る（除外手があるときは別の初手の証明なので使わない）
+int provisional_mate_plies(const LivePvQuery& query, const tsume_proof::UnifiedBoardTable& table) {
+    if (query.best_plies <= 0 || !query.excluded_root.empty()) return query.best_plies;
+    tsume_proof::Proof proof;
+    const tsume_proof::Site site = tsume_dom::site_of(query.root, query.attacker);
+    if (!table.find_proof(site, query.best_plies, proof)) return query.best_plies;
+    return std::min(query.best_plies, static_cast<int>(proof.length));
+}
+
+// 暫定詰みの手順を、証明済みの子を辿って抽出する。
+std::vector<Move> extract_mate_pv(PvCursor& cursor, const tsume_proof::UnifiedBoardTable& table,
+                                  int mate_plies, const tsume_proof::StopGroup& stops) {
+    std::vector<Move> pv;
+    const int max_steps = std::min(mate_plies, tsume_proof::kMaxDepth);
+    int budget = mate_plies;
+    for (int step = 0; step < max_steps && budget > 0 && !stops.is_stopped(); ++step) {
+        ProvenChild next = select_proven_child(cursor, table, budget - 1);
+        // 暫定短縮の直後は、子局面の証明長が budget - 1 を一時的に上回る場合がある
+        if (next.move.is_none()) {
+            next = select_proven_child(cursor, table, tsume_proof::kUnlimited);
+        }
+        if (cursor.attack()) {
+            // 0 手詰みの葉は置換表へ格納しないため、残り 3 手以下または未発見のときは直接確認する
+            if (budget <= 3 || next.move.is_none()) {
+                const CompactMove mate = cursor.find_mate_in_one();
+                if (!mate.is_none()) next = {mate, 0};
+            }
+        } else if (next.move.is_none() && cursor.moves().size() == 1) {
+            next = {cursor.moves()[0], budget - 1};
+        }
+        if (next.move.is_none()) break;
+        pv.push_back(next.move.to_move());
+        cursor.advance(next.move);
+        budget = next.length;
+    }
+    return pv;
+}
+
+// 置換表から読んだ子局面の状態。未訪問は (pn, dn) = (1, 1) とみなす。
+struct ChildEval {
+    CompactMove move{};
+    bool visited = false;
+    bool exact = false;    // 優越関係による上下界ではなく、その局面自身の値
+    bool proven = false;   // 詰みを証明済み（proof_length 手）
+    bool refuted = false;  // 不詰を証明済み
+    bool repeated = false;
+    int proof_length = tsume_proof::kNoLength;
+    std::uint32_t pn = 1;
+    std::uint32_t dn = 1;
+};
+
+ChildEval evaluate_child(const PvCursor& cursor, CompactMove move,
+                         const tsume_proof::UnifiedBoardTable& table, std::uint32_t est_gen) {
+    using Probe = tsume_proof::UnifiedBoardTable::ProbeResult;
+    const PvCursor::Child child = cursor.child(move);
+    Probe probe;
+    table.probe(child.site, tsume_proof::kUnlimited, 0, est_gen, 0, 0, probe);
+
+    ChildEval eval;
+    eval.move = move;
+    eval.repeated = child.repeated;
+    switch (probe.kind) {
+        case Probe::Kind::Proof:
+            eval.visited = eval.exact = eval.proven = true;
+            eval.proof_length = static_cast<int>(probe.aux);
+            eval.pn = 0;
+            eval.dn = tsume_proof::kInfinite;
+            break;
+        case Probe::Kind::Refutation:
+            eval.visited = eval.exact = eval.refuted = true;
+            eval.pn = tsume_proof::kInfinite;
+            eval.dn = 0;
+            break;
+        case Probe::Kind::ExactEstimate:
+            eval.visited = eval.exact = true;
+            eval.pn = probe.numbers.pn;
+            eval.dn = probe.numbers.dn;
+            break;
+        case Probe::Kind::DominatedEstimate:
+            eval.visited = true;
+            eval.pn = probe.has_pn_ub ? probe.pn_ub : (probe.has_pn_lb ? probe.pn_lb : 1U);
+            eval.dn = probe.has_dn_lb ? probe.dn_lb : (probe.has_dn_ub ? probe.dn_ub : 1U);
+            break;
+        case Probe::Kind::PrevEstimate:
+        case Probe::Kind::Miss:
+            break;
+    }
+    return eval;
+}
+
+// 攻方: 証明済みの最短、次に pn 最小、厳密値、dn 最大の順で優先する
+bool is_better_attack(const ChildEval& a, const ChildEval& b) noexcept {
+    if (a.proven != b.proven) return a.proven;
+    if (a.proven) return a.proof_length < b.proof_length;
+    if (a.pn != b.pn) return a.pn < b.pn;
+    if (a.exact != b.exact) return a.exact;
+    return a.dn > b.dn;
+}
+
+// 玉方: 未証明（探索中）の応手、次に dn 最小、厳密値、pn 最大の順で優先する。証明済み同士は最長を採る
+bool is_better_defense(const ChildEval& a, const ChildEval& b) noexcept {
+    if (a.proven != b.proven) return !a.proven;
+    if (a.proven) return a.proof_length > b.proof_length;
+    if (a.dn != b.dn) return a.dn < b.dn;
+    if (a.exact != b.exact) return a.exact;
+    return a.pn > b.pn;
+}
+
+// 次に辿る子を選ぶ（無ければ move は none）。証明済みの部分木に入った後の玉方は、証明済みの応手だけを辿る。
+ChildEval select_search_child(const std::vector<ChildEval>& children, bool attack,
+                              bool in_proven_subtree) {
+    ChildEval best;
+    for (const ChildEval& child : children) {
+        if (!child.visited || child.repeated) continue;
+        if (attack ? child.refuted : (in_proven_subtree && !child.proven)) continue;
+        if (best.move.is_none() ||
+            (attack ? is_better_attack(child, best) : is_better_defense(child, best))) {
+            best = child;
+        }
+    }
+    return best;
+}
+
+// ルートの子の (pn, dn) を AND/OR 木の規則で集計し、詰み手数または擬似評価値を out へ書く。
+void summarize_root(const std::vector<ChildEval>& children, bool attack, const LivePvQuery& query,
+                    LivePvSnapshot& out) {
+    bool any_visited = false;
+    bool any_proven = false;
+    bool all_proven = true;
+    int shortest = tsume_proof::kNoLength;
+    int longest = 0;
+    std::uint64_t pn_sum = 0;
+    std::uint64_t dn_sum = 0;
+    std::uint32_t pn_min = tsume_proof::kInfinite;
+    std::uint32_t dn_min = tsume_proof::kInfinite;
+    for (const ChildEval& child : children) {
+        pn_sum += child.pn;
+        dn_sum += child.dn;
+        all_proven = all_proven && child.proven;
+        if (!child.visited) continue;
+        any_visited = true;
+        pn_min = std::min(pn_min, child.pn);
+        dn_min = std::min(dn_min, child.dn);
+        if (!child.proven) continue;
+        any_proven = true;
+        shortest = std::min(shortest, child.proof_length);
+        longest = std::max(longest, child.proof_length);
+    }
+    if (!any_visited) return;
+    if (attack ? any_proven : all_proven) {
+        out.has_mate = true;
+        out.mate_plies = 1 + (attack ? shortest : longest);
+        return;
+    }
+    out.score_cp = compute_tsume_score_cp(attack ? pn_min : pn_sum, attack ? dn_sum : dn_min,
+                                          query.score_calc, query.root_is_and, out.has_score_cp);
+}
+
+// 詰み未発見のとき、ルートの評価値と最有力の手順を (pn, dn) から抽出する。
+void extract_search_pv(PvCursor& cursor, const LivePvQuery& query,
+                       const tsume_proof::UnifiedBoardTable& table, std::uint32_t est_gen,
+                       const tsume_proof::StopGroup& stops, LivePvSnapshot& out) {
+    constexpr int kMaxLivePvDepth = 2048;
+    bool in_proven_subtree = false;
+    std::vector<ChildEval> children;
+    for (int step = 0; step < kMaxLivePvDepth && !stops.is_stopped(); ++step) {
+        const bool attack = cursor.attack();
+        const MoveList& moves = cursor.moves();
+        children.clear();
+        for (const CompactMove move : moves) {
+            children.push_back(evaluate_child(cursor, move, table, est_gen));
+        }
+        if (step == 0) summarize_root(children, attack, query, out);
+
+        ChildEval next = select_search_child(children, attack, in_proven_subtree);
+        // 強制の応手は、置換表に無くても（ルート以外では）辿る
+        if (!attack && next.move.is_none() && step > 0 && moves.size() == 1 &&
+            !children[0].repeated) {
+            next.move = moves[0];
+        }
+        if (next.move.is_none()) break;
+        out.pv.push_back(next.move.to_move());
+        if (next.proven && next.proof_length == 0) break;
+        in_proven_subtree = in_proven_subtree || next.proven;
+        cursor.advance(next.move);
+    }
 }
 
 // 共有 UnifiedBoardTable から探索スレッド非停止・ロックフリーで途中 PV と擬似評価値を抽出する。
-LivePvSnapshot extract_live_pv(const Position& root_pos, Color attacker, bool root_is_and,
-                               const std::vector<CompactMove>& excluded_root,
-                               const tsume_proof::UnifiedBoardTable& table, std::uint32_t est_gen,
-                               int best_plies, TsumeScoreCalculation score_calc,
-                               const std::atomic_bool& stop_a,
-                               const std::atomic_bool& stop_b) {
-    using PR = tsume_proof::UnifiedBoardTable::ProbeResult;
-    using tsume_proof::kInfinite;
-    using tsume_proof::kMaxDepth;
-    using tsume_proof::kNoLength;
-    using tsume_proof::kUnlimited;
-
+LivePvSnapshot extract_live_pv(const LivePvQuery& query, const tsume_proof::UnifiedBoardTable& table,
+                               std::uint32_t est_gen, const tsume_proof::StopGroup& stops) {
     LivePvSnapshot out;
     if (!table.is_configured()) return out;
 
-    const auto cancelled = [&]() noexcept {
-        return stop_a.load(std::memory_order_relaxed) || stop_b.load(std::memory_order_relaxed);
-    };
-
-    // 暫定詰みが既に見つかっている場合は証明エントリを優先して辿り、暫定詰み手順を抽出する
-    int mate_budget = best_plies;
-    if (mate_budget > 0 && excluded_root.empty()) {
-        tsume_proof::Proof rp;
-        if (table.find_proof(tsume_dom::site_of(root_pos, attacker), mate_budget, rp) &&
-            static_cast<int>(rp.length) < mate_budget) {
-            mate_budget = static_cast<int>(rp.length);
-        }
-    }
-
-    if (mate_budget > 0) {
+    PvCursor cursor(query);
+    const int mate_plies = provisional_mate_plies(query, table);
+    if (mate_plies > 0) {
         out.has_mate = true;
-        out.mate_plies = mate_budget;
-
-        Position cur = root_pos;
-        std::deque<StateInfo> states;
-        std::unordered_set<std::uint64_t> visited_keys;
-        visited_keys.reserve(static_cast<std::size_t>(std::min(mate_budget + 8, 2048)));
-        visited_keys.insert(cur.position_key());
-
-        MoveList moves;
-        int budget = mate_budget;
-        const int max_steps = std::min(mate_budget, kMaxDepth);
-        for (int step = 0; step < max_steps && budget > 0; ++step) {
-            if (cancelled()) break;
-            const bool attack = (cur.side_to_move() == attacker);
-            const tsume_proof::Site cur_site = tsume_dom::site_of(cur, attacker);
-            if (attack) {
-                movegen::generate_moves<GenType::Checks>(cur, moves);
-                if (moves.empty()) break;
-
-                CompactMove best_mv{};
-                int best_len = kNoLength;
-                for (const CompactMove mv : moves) {
-                    if (step == 0 && move_in_list(mv, excluded_root)) continue;
-                    std::uint64_t cpk = 0;
-                    std::uint64_t cbk = 0;
-                    cur.tsume_keys_after(mv, cpk, cbk);
-                    if (visited_keys.count(cpk) != 0) continue;
-                    const tsume_proof::Site csite = tsume_dom::site_after_key(
-                        cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), true);
-                    tsume_proof::Proof p;
-                    if (table.find_proof(csite, budget - 1, p)) {
-                        if (static_cast<int>(p.length) < best_len) {
-                            best_len = static_cast<int>(p.length);
-                            best_mv = mv;
-                        }
-                    }
-                }
-                // 暫定短縮直後は子局面の証明長が budget - 1 を一時的に上回る場合があるため kUnlimited でも照合
-                if (best_mv.is_none()) {
-                    for (const CompactMove mv : moves) {
-                        if (step == 0 && move_in_list(mv, excluded_root)) continue;
-                        std::uint64_t cpk = 0;
-                        std::uint64_t cbk = 0;
-                        cur.tsume_keys_after(mv, cpk, cbk);
-                        if (visited_keys.count(cpk) != 0) continue;
-                        const tsume_proof::Site csite = tsume_dom::site_after_key(
-                            cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), true);
-                        tsume_proof::Proof p;
-                        if (table.find_proof(csite, kUnlimited, p)) {
-                            if (static_cast<int>(p.length) < best_len) {
-                                best_len = static_cast<int>(p.length);
-                                best_mv = mv;
-                            }
-                        }
-                    }
-                }
-                // 0 手詰み葉は置換表へ格納しないため、残 3 手以下または未発見時に直接確認する
-                if (budget <= 3 || best_mv.is_none()) {
-                    for (const CompactMove mv : moves) {
-                        if (step == 0 && move_in_list(mv, excluded_root)) continue;
-                        StateInfo st;
-                        cur.do_tsume_move(mv, st, true);
-                        const bool mated = !cur.has_legal_move();
-                        cur.undo_move(mv);
-                        if (mated) {
-                            best_mv = mv;
-                            best_len = 0;
-                            break;
-                        }
-                    }
-                }
-                if (best_mv.is_none()) break;
-                out.pv.push_back(best_mv.to_move());
-                cur.do_tsume_move(best_mv, states.emplace_back(), true);
-                visited_keys.insert(cur.position_key());
-                if (best_len == 0) break;
-                budget = best_len;
-            } else {
-                movegen::generate_moves<GenType::All>(cur, moves);
-                if (moves.empty()) break;
-
-                CompactMove best_mv{};
-                int best_len = -1;
-                for (const CompactMove mv : moves) {
-                    std::uint64_t cpk = 0;
-                    std::uint64_t cbk = 0;
-                    cur.tsume_keys_after(mv, cpk, cbk);
-                    if (visited_keys.count(cpk) != 0) continue;
-                    const tsume_proof::Site csite = tsume_dom::site_after_key(
-                        cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), false);
-                    tsume_proof::Proof p;
-                    if (table.find_proof(csite, budget - 1, p)) {
-                        if (static_cast<int>(p.length) > best_len) {
-                            best_len = static_cast<int>(p.length);
-                            best_mv = mv;
-                        }
-                    }
-                }
-                if (best_mv.is_none()) {
-                    for (const CompactMove mv : moves) {
-                        std::uint64_t cpk = 0;
-                        std::uint64_t cbk = 0;
-                        cur.tsume_keys_after(mv, cpk, cbk);
-                        if (visited_keys.count(cpk) != 0) continue;
-                        const tsume_proof::Site csite = tsume_dom::site_after_key(
-                            cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), false);
-                        tsume_proof::Proof p;
-                        if (table.find_proof(csite, kUnlimited, p)) {
-                            if (static_cast<int>(p.length) > best_len) {
-                                best_len = static_cast<int>(p.length);
-                                best_mv = mv;
-                            }
-                        }
-                    }
-                }
-                if (best_mv.is_none() && moves.size() == 1) {
-                    best_mv = moves[0];
-                    best_len = std::max(0, budget - 1);
-                }
-                if (best_mv.is_none()) break;
-                out.pv.push_back(best_mv.to_move());
-                cur.do_tsume_move(best_mv, states.emplace_back(), false);
-                visited_keys.insert(cur.position_key());
-                budget = best_len;
-            }
-        }
-        if (!out.pv.empty()) out.currmove = out.pv.front();
-        return out;
+        out.mate_plies = mate_plies;
+        out.pv = extract_mate_pv(cursor, table, mate_plies, stops);
+    } else {
+        extract_search_pv(cursor, query, table, est_gen != 0 ? est_gen : table.make_estimate_gen(0),
+                          stops, out);
     }
-
-    // 詰み未発見（Phase 1）: ルート子の (pn, dn) を集計して擬似評価値を算出し、最有力 PV を辿る
-    constexpr int kMaxLivePvDepth = 2048;
-    const std::uint32_t gen0 = (est_gen != 0) ? est_gen : table.make_estimate_gen(0);
-
-    Position cur = root_pos;
-    std::deque<StateInfo> states;
-    std::unordered_set<std::uint64_t> visited_keys;
-    visited_keys.reserve(512);
-    visited_keys.insert(cur.position_key());
-
-    MoveList moves;
-    bool in_proven_subtree = false;
-    for (int step = 0; step < kMaxLivePvDepth; ++step) {
-        if (cancelled()) break;
-        const bool attack = (cur.side_to_move() == attacker);
-        const tsume_proof::Site cur_site = tsume_dom::site_of(cur, attacker);
-        if (attack) {
-            movegen::generate_moves<GenType::Checks>(cur, moves);
-        } else {
-            movegen::generate_moves<GenType::All>(cur, moves);
-        }
-        if (moves.empty()) break;
-
-        bool any_visited = false;
-        bool any_proven = false;
-        bool all_proven = true;
-        int root_min_proof = kNoLength;
-        int root_max_proof = 0;
-        std::uint64_t root_pn_sum = 0;
-        std::uint64_t root_dn_sum = 0;
-        std::uint32_t root_pn_min = kInfinite;
-        std::uint32_t root_dn_min = kInfinite;
-        int root_move_count = 0;
-
-        CompactMove best_mv{};
-        bool best_is_proof = false;
-        bool best_is_exact = false;
-        int best_proof_len = attack ? kNoLength : -1;
-        std::uint32_t best_pn = kInfinite;
-        std::uint32_t best_dn = attack ? 0 : kInfinite;
-
-        for (const CompactMove mv : moves) {
-            if (step == 0 && move_in_list(mv, excluded_root)) continue;
-            ++root_move_count;
-
-            std::uint64_t cpk = 0;
-            std::uint64_t cbk = 0;
-            cur.tsume_keys_after(mv, cpk, cbk);
-            const tsume_proof::Site csite = tsume_dom::site_after_key(
-                cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), attack);
-
-            PR pr;
-            table.probe(csite, kUnlimited, 0, gen0, 0, 0, pr);
-
-            bool visited = false;
-            bool is_exact = false;
-            bool is_proof = false;
-            bool is_ref = false;
-            int plen = kNoLength;
-            std::uint32_t pn = 1;
-            std::uint32_t dn = 1;
-
-            switch (pr.kind) {
-                case PR::Kind::Proof:
-                    visited = true;
-                    is_exact = true;
-                    is_proof = true;
-                    plen = static_cast<int>(pr.aux);
-                    pn = 0;
-                    dn = kInfinite;
-                    break;
-                case PR::Kind::Refutation:
-                    visited = true;
-                    is_exact = true;
-                    is_ref = true;
-                    pn = kInfinite;
-                    dn = 0;
-                    break;
-                case PR::Kind::ExactEstimate:
-                    visited = true;
-                    is_exact = true;
-                    pn = pr.numbers.pn;
-                    dn = pr.numbers.dn;
-                    break;
-                case PR::Kind::DominatedEstimate:
-                    visited = true;
-                    pn = pr.has_pn_ub ? pr.pn_ub : (pr.has_pn_lb ? pr.pn_lb : 1U);
-                    dn = pr.has_dn_lb ? pr.dn_lb : (pr.has_dn_ub ? pr.dn_ub : 1U);
-                    break;
-                case PR::Kind::PrevEstimate:
-                case PR::Kind::Miss:
-                    break;
-            }
-
-            if (step == 0) {
-                if (visited) {
-                    any_visited = true;
-                    if (is_proof) {
-                        any_proven = true;
-                        root_min_proof = std::min(root_min_proof, plen);
-                        root_max_proof = std::max(root_max_proof, plen);
-                    } else {
-                        all_proven = false;
-                    }
-                    if (pn < root_pn_min) root_pn_min = pn;
-                    if (dn < root_dn_min) root_dn_min = dn;
-                    root_pn_sum += pn;
-                    root_dn_sum += dn;
-                } else {
-                    all_proven = false;
-                    root_pn_sum += 1;
-                    root_dn_sum += 1;
-                }
-            }
-
-            if (!visited || visited_keys.count(cpk) != 0) continue;
-
-            if (attack) {
-                if (is_ref) continue;
-                bool better = false;
-                if (best_mv.is_none()) {
-                    better = true;
-                } else if (is_proof != best_is_proof) {
-                    better = is_proof;
-                } else if (is_proof) {
-                    better = plen < best_proof_len;
-                } else if (pn != best_pn) {
-                    better = pn < best_pn;
-                } else if (is_exact != best_is_exact) {
-                    better = is_exact;
-                } else {
-                    better = dn > best_dn;
-                }
-                if (better) {
-                    best_mv = mv;
-                    best_is_proof = is_proof;
-                    best_is_exact = is_exact;
-                    best_proof_len = plen;
-                    best_pn = pn;
-                    best_dn = dn;
-                }
-            } else {
-                bool better = false;
-                if (in_proven_subtree) {
-                    if (is_proof && (best_mv.is_none() || plen > best_proof_len)) {
-                        better = true;
-                    }
-                } else if (best_mv.is_none()) {
-                    better = true;
-                } else if (is_proof != best_is_proof) {
-                    // 未確定ノードでは未証明（探索中）の応手を優先して辿る
-                    better = !is_proof;
-                } else if (is_proof) {
-                    better = plen > best_proof_len;
-                } else if (dn != best_dn) {
-                    better = dn < best_dn;
-                } else if (is_exact != best_is_exact) {
-                    better = is_exact;
-                } else {
-                    better = pn > best_pn;
-                }
-                if (better) {
-                    best_mv = mv;
-                    best_is_proof = is_proof;
-                    best_is_exact = is_exact;
-                    best_proof_len = plen;
-                    best_pn = pn;
-                    best_dn = dn;
-                }
-            }
-        }
-
-        if (step == 0 && any_visited && root_move_count > 0) {
-            if ((attack && any_proven) || (!attack && all_proven)) {
-                out.has_mate = true;
-                out.mate_plies = 1 + (attack ? root_min_proof : root_max_proof);
-            } else {
-                const std::uint64_t r_pn = attack ? std::uint64_t{root_pn_min} : root_pn_sum;
-                const std::uint64_t r_dn = attack ? root_dn_sum : std::uint64_t{root_dn_min};
-                out.score_cp =
-                    compute_tsume_score_cp(r_pn, r_dn, score_calc, root_is_and, out.has_score_cp);
-            }
-        }
-
-        if (!attack && best_mv.is_none() && step > 0 && moves.size() == 1) {
-            std::uint64_t cpk = 0;
-            std::uint64_t cbk = 0;
-            cur.tsume_keys_after(moves[0], cpk, cbk);
-            if (visited_keys.count(cpk) == 0) {
-                best_mv = moves[0];
-            }
-        }
-        if (best_mv.is_none()) break;
-        if (best_is_proof) in_proven_subtree = true;
-        out.pv.push_back(best_mv.to_move());
-        cur.do_tsume_move(best_mv, states.emplace_back(), attack);
-        visited_keys.insert(cur.position_key());
-        if (best_is_proof && best_proof_len == 0) break;
-    }
-
     if (!out.pv.empty()) out.currmove = out.pv.front();
     return out;
 }
@@ -705,10 +645,11 @@ private:
             }
 
             LivePvSnapshot live;
+            const LivePvQuery query{root_pos_, attacker_, root_is_and_, excluded_copy, bp, score_calc_};
+            const tsume_proof::StopGroup stops{{{&stop_, &done_flag_, nullptr}}};
             stats_.live_board_table.with_table(
                 [&](const tsume_proof::UnifiedBoardTable& tbl, std::uint32_t gen) {
-                    live = extract_live_pv(root_pos_, attacker_, root_is_and_, excluded_copy, tbl,
-                                           gen, bp, score_calc_, stop_, done_flag_);
+                    live = extract_live_pv(query, tbl, gen, stops);
                 });
             if (done_flag_.load(std::memory_order_relaxed) ||
                 stop_.load(std::memory_order_relaxed)) {
