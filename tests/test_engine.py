@@ -451,6 +451,9 @@ class EngineTests(unittest.TestCase):
         usi_lines = self.engine.until('usiok')
         self.assertIn('option name PostSearchLevel type combo default MinLength var None var MinLength',
                       usi_lines)
+        self.assertIn('option name PvInterval type spin default 1000 min 0 max 1000000', usi_lines)
+        self.assertIn('option name ScoreCalculation type combo default Ponanza var None var Dn var MinusPn var Ponanza',
+                      usi_lines)
         self.assertIn('option name RootIsAndNodeIfChecked type check default true', usi_lines)
         self.assertIn('option name NodesLimit type spin default 0 min 0 max 10000000000', usi_lines)
 
@@ -506,11 +509,15 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(lines[-1].split()[1], mpv_first_moves[1][1], lines)
         self.engine.send('setoption name MultiPV value 1')
 
-        # 難問探索中に途中経過の info（nodes / time / nps / hashfull）が出力されること
+        # 難問探索中に PvInterval ごとの途中経過 info（score / pv / currmove / nodes / nps / hashfull）が出力されること
+        self.engine.send('setoption name PvInterval value 150')
         self.engine.send('position sfen ' + HARD_PROBLEM + '\ngo mate 600')
         lines = self.engine.until('checkmate ', timeout=5)
         self.assertTrue(any(line.startswith('info depth ') and ' nodes ' in line and ' nps ' in line
-                            and ' hashfull ' in line for line in lines), lines)
+                            and ' hashfull ' in line and ' pv ' in line
+                            and (' score cp ' in line or ' score mate ' in line) for line in lines),
+                        lines)
+        self.engine.send('setoption name PvInterval value 1000')
 
         # USI_Hash 変更が go mate に反映され、usi の設定値表示や後続の通常探索も壊れないこと
         self.engine.send('setoption name USI_Hash value 256\nisready')

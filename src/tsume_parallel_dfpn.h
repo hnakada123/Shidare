@@ -55,6 +55,7 @@ public:
         std::atomic<int>* progress_depth = nullptr;
         std::atomic<int>* progress_hashfull = nullptr;
         std::atomic<int>* progress_best_plies = nullptr;
+        tsume_proof::LiveBoardTable* live_board_table = nullptr;
     };
 
     // 既定スレッド数（論理スレッド数の半分を [1, 4] に収める）

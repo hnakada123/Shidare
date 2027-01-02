@@ -6,8 +6,67 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace shogi::tsume_proof {
+
+class UnifiedBoardTable;
+
+// 探索中の共有/ローカル UnifiedBoardTable を進捗監視スレッドから寿命安全に参照するためのハンドル。
+// 探索ノード展開中は一切ロックせず、solve_request の開始・終了時と定期進捗抽出時のみミューテックスを使う。
+class LiveBoardTable {
+public:
+    void attach(const UnifiedBoardTable* table) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        table_ = table;
+        ++users_;
+    }
+
+    void detach() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (users_ > 0 && --users_ == 0) table_ = nullptr;
+    }
+
+    void update_est_gen(std::uint32_t gen) noexcept {
+        est_gen_.store(gen, std::memory_order_relaxed);
+    }
+
+    template <typename Fn>
+    void with_table(Fn&& fn) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (table_ != nullptr) {
+            fn(*table_, est_gen_.load(std::memory_order_relaxed));
+        }
+    }
+
+private:
+    mutable std::mutex mu_;
+    const UnifiedBoardTable* table_ = nullptr;
+    int users_ = 0;
+    std::atomic<std::uint32_t> est_gen_{0};
+};
+
+class LiveBoardTableGuard {
+public:
+    LiveBoardTableGuard(LiveBoardTable* live, const UnifiedBoardTable* table) noexcept
+        : live_(live) {
+        if (live_ != nullptr && table != nullptr) {
+            live_->attach(table);
+        } else {
+            live_ = nullptr;
+        }
+    }
+
+    ~LiveBoardTableGuard() {
+        if (live_ != nullptr) live_->detach();
+    }
+
+    LiveBoardTableGuard(const LiveBoardTableGuard&) = delete;
+    LiveBoardTableGuard& operator=(const LiveBoardTableGuard&) = delete;
+
+private:
+    LiveBoardTable* live_ = nullptr;
+};
 
 // 最大 3 本の中断フラグをポーリングなしで一括監視する軽量グループ
 struct StopGroup {

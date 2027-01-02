@@ -1707,4 +1707,71 @@ TEST_CASE(dfpn_unified_table_mate1ply_interposition_and_parallel16) {
     }
 }
 
+// KomoringHeights 互換: PvInterval 定期途中ログ（ロックフリー PV 抽出・ScoreCalculation・PvInterval=0 抑止）
+TEST_CASE(tsume_live_progress_pv_and_score_calculation) {
+    std::atomic_bool stop{false};
+    const auto pool = shared_tsume_dfpn_pool();
+    const Position hard = load(kMate31Hard);
+
+    // 1) Ponanza スコア＋ロックフリー途中 PV が合法手列として出力されること
+    {
+        TsumeSolveOptions opts;
+        opts.progress_interval_ms = 80;
+        opts.score_calculation = TsumeScoreCalculation::Ponanza;
+        std::vector<TsumeProgressInfo> updates;
+        opts.progress_cb = [&](const TsumeProgressInfo& info) { updates.push_back(info); };
+        const TsumeSolution sol = solve_tsume_ex(hard, 450, stop, 2, opts, pool.get());
+        CHECK(sol.status == TsumeSolution::Status::Unknown ||
+              sol.status == TsumeSolution::Status::Mate);
+        bool saw_live_pv = false;
+        bool saw_score = false;
+        for (const TsumeProgressInfo& info : updates) {
+            if (!info.pv.empty()) {
+                saw_live_pv = true;
+                CHECK(info.currmove.is_valid());
+                CHECK_EQ(usi(hard, info.currmove), usi(hard, info.pv.front()));
+                // 抽出した途中 PV の全手が合法手であること
+                Position replay = hard;
+                std::deque<StateInfo> sts;
+                for (const Move& mv : info.pv) {
+                    const CompactMove cm = CompactMove::from_move(mv);
+                    CHECK(replay.is_legal_move(cm));
+                    replay.do_move(cm, sts.emplace_back());
+                }
+            }
+            if (info.has_score_cp || info.has_mate) {
+                saw_score = true;
+                if (info.has_score_cp) {
+                    CHECK(info.score_cp >= -30000 && info.score_cp <= 30000);
+                }
+            }
+        }
+        CHECK(saw_live_pv);
+        CHECK(saw_score);
+    }
+
+    // 2) ScoreCalculation::None では未確定時の score cp が出力されないこと
+    {
+        TsumeSolveOptions opts;
+        opts.progress_interval_ms = 80;
+        opts.score_calculation = TsumeScoreCalculation::None;
+        std::vector<TsumeProgressInfo> updates;
+        opts.progress_cb = [&](const TsumeProgressInfo& info) { updates.push_back(info); };
+        solve_tsume_ex(hard, 250, stop, 2, opts, pool.get());
+        for (const TsumeProgressInfo& info : updates) {
+            CHECK(!info.has_score_cp);
+        }
+    }
+
+    // 3) progress_interval_ms == 0（PvInterval=0）では定期進捗スレッドが動かないこと
+    {
+        TsumeSolveOptions opts;
+        opts.progress_interval_ms = 0;
+        std::vector<TsumeProgressInfo> updates;
+        opts.progress_cb = [&](const TsumeProgressInfo& info) { updates.push_back(info); };
+        solve_tsume_ex(hard, 250, stop, 2, opts, pool.get());
+        CHECK(updates.size() <= std::size_t{1});
+    }
+}
+
 }  // namespace

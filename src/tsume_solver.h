@@ -30,6 +30,14 @@ enum class TsumePostSearchLevel {
     MinLength,  // 最短手数であることを確認してから返す（標準）
 };
 
+// 詰み未確定時の途中評価値算出方式（KomoringHeights の ScoreCalculation 互換）
+enum class TsumeScoreCalculation {
+    None,     // 詰み未確定時は score cp を出力しない
+    Dn,       // 反証数 dn をそのままスコア化（最大 30000、玉方ルートは符号反転）
+    MinusPn,  // -pn をスコア化（最小 -30000、玉方ルートは符号反転）
+    Ponanza,  // 600 * ln(dn / pn) による対数スコア（[-30000, +30000]、玉方ルートは符号反転）
+};
+
 // 1 つの詰み解（MultiPV の各候補解）
 struct TsumeAlternative {
     int plies = 0;
@@ -46,6 +54,8 @@ struct TsumeProgressInfo {
     bool has_mate = false;
     int mate_plies = 0;
     bool upperbound = false;
+    bool has_score_cp = false;
+    int score_cp = 0;
     std::uint64_t nodes = 0;
     std::int64_t elapsed_ms = 0;
     int hashfull_permille = 0;
@@ -56,6 +66,7 @@ struct TsumeProgressInfo {
 // solve_tsume_ex() の拡張設定
 struct TsumeSolveOptions {
     TsumePostSearchLevel post_search_level = TsumePostSearchLevel::MinLength;
+    TsumeScoreCalculation score_calculation = TsumeScoreCalculation::Ponanza;
     bool root_is_and_if_checked = false;
     std::uint64_t node_limit = 0;
     // df-pn 表の総メモリ上限（MB。0 は既定の TableLimits を使う。dfpn_pool 指定時はプール側の設定を使う）
@@ -64,7 +75,8 @@ struct TsumeSolveOptions {
     int grace_ms = 500;
     bool use_learned_order = false;
     TsumeDetailLevel detail_level = TsumeDetailLevel::FullLine;
-    int progress_interval_ms = 250;
+    // 途中経過の定期出力間隔（ms、KomoringHeights の PvInterval 互換。0 で定期出力を無効化）
+    int progress_interval_ms = 1000;
     std::function<void(const TsumeProgressInfo&)> progress_cb;
 };
 

@@ -46,6 +46,8 @@ struct EngineConfig {
         bool tsume_mode = false;
         bool use_learned_order = false;
         TsumePostSearchLevel post_search_level = TsumePostSearchLevel::MinLength;
+        TsumeScoreCalculation score_calculation = TsumeScoreCalculation::Ponanza;
+        int pv_interval_ms = 1000;
         bool root_is_and_if_checked = true;
     } tsume;
 

@@ -406,6 +406,9 @@ CoreRunResult DfpnCore::run_at(const SolveQuery& query) {
             fallback_est_gen_ = 0;
         }
         cur_est_gen_ = next_gen;
+        if (observer_.live_board_table != nullptr && max_plies_ == kUnlimited && !query.sub_search) {
+            observer_.live_board_table->update_est_gen(cur_est_gen_);
+        }
     }
     table_.begin_run(keep_prev);
     aborted_ = false;

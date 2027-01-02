@@ -115,6 +115,8 @@ void write_mate_info(const TsumeProgressInfo& info,
         }
         // KomoringHeights / 対応 GUI 互換のため、最短未確定の N 手詰み通知には upperbound を付与する。
         if (info.upperbound) out << " upperbound";
+    } else if (info.has_score_cp) {
+        out << " score cp " << info.score_cp;
     }
     out << " nodes " << info.nodes << " time " << info.elapsed_ms
         << " nps " << compute_nps(info.nodes, info.elapsed_ms)

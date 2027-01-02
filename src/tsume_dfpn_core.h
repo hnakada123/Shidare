@@ -67,6 +67,7 @@ struct SolveObserver {
     tsume_proof::CongestionTable* congestion = nullptr;
     tsume_proof::SharedProofStore* shared_store = nullptr;
     tsume_proof::UnifiedBoardTable* board_table = nullptr;
+    tsume_proof::LiveBoardTable* live_board_table = nullptr;
     int worker_index = 0;
     int worker_count = 1;
 };

@@ -411,6 +411,16 @@ void UsiEngine::build_options() {
             if (value == "None") config_.tsume.post_search_level = TsumePostSearchLevel::None;
             else if (value == "MinLength") config_.tsume.post_search_level = TsumePostSearchLevel::MinLength;
         }));
+    options_.add(spin_option("PvInterval", 1000, 0, 1000000,
+                             [this](int v) { config_.tsume.pv_interval_ms = v; }));
+    options_.add(combo_option(
+        "ScoreCalculation", "Ponanza", {"None", "Dn", "MinusPn", "Ponanza"},
+        [this](const std::string& value) {
+            if (value == "None") config_.tsume.score_calculation = TsumeScoreCalculation::None;
+            else if (value == "Dn") config_.tsume.score_calculation = TsumeScoreCalculation::Dn;
+            else if (value == "MinusPn") config_.tsume.score_calculation = TsumeScoreCalculation::MinusPn;
+            else if (value == "Ponanza") config_.tsume.score_calculation = TsumeScoreCalculation::Ponanza;
+        }));
     options_.add(check_option("RootIsAndNodeIfChecked", true,
                               [this](bool v) { config_.tsume.root_is_and_if_checked = v; }));
     options_.add(spin_option_i64("NodesLimit", 0, 0, kMaxNodesLimit, [this](long long value) {
@@ -551,6 +561,8 @@ void UsiEngine::start_mate(const std::vector<std::string>& tokens) {
     }
 
     const TsumePostSearchLevel post_level = config_.tsume.post_search_level;
+    const TsumeScoreCalculation score_calc = config_.tsume.score_calculation;
+    const int pv_interval_ms = config_.tsume.pv_interval_ms;
     const bool root_and_opt = config_.tsume.root_is_and_if_checked;
     const std::uint64_t node_limit = config_.search.nodes_limit;
     const int multi_pv = std::clamp(config_.search.multi_pv, 1, kMaxMultiPv);
@@ -560,15 +572,17 @@ void UsiEngine::start_mate(const std::vector<std::string>& tokens) {
 
     controller_.launch(
         SearchMode::MateSearch, SearchWaitPolicy{},
-        [this, snapshot, threads, dfpn_pool, deadline, infinite, post_level, root_and_opt,
-         root_is_and, node_limit, multi_pv, learned, response](std::atomic_bool& stop,
-                                                              SearchWaitPolicy& wait) {
+        [this, snapshot, threads, dfpn_pool, deadline, infinite, post_level, score_calc,
+         pv_interval_ms, root_and_opt, root_is_and, node_limit, multi_pv, learned,
+         response](std::atomic_bool& stop, SearchWaitPolicy& wait) {
             TsumeSolution solution;
             const int remaining = infinite ? 0 : static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
             if (infinite || remaining > 0) {
                 TsumeSolveOptions solve_opts;
                 solve_opts.post_search_level = post_level;
+                solve_opts.score_calculation = score_calc;
+                solve_opts.progress_interval_ms = pv_interval_ms;
                 solve_opts.root_is_and_if_checked = root_and_opt;
                 solve_opts.node_limit = node_limit;
                 solve_opts.multi_pv = multi_pv;

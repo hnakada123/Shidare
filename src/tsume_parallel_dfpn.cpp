@@ -199,6 +199,7 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_pooled_single(
     obs.progress_depth = run_options.progress_depth;
     obs.progress_hashfull = run_options.progress_hashfull;
     obs.progress_best_plies = run_options.progress_best_plies;
+    obs.live_board_table = run_options.live_board_table;
 
     const Result result = solver->solve_request(position, attacker, cfg, req, obs);
 
@@ -364,6 +365,7 @@ void TsumeParallelDfpnSearch::worker_loop(int worker_index) {
             obs.progress_depth = job_run_options_.progress_depth;
             obs.progress_hashfull = job_run_options_.progress_hashfull;
             obs.progress_best_plies = job_run_options_.progress_best_plies;
+            obs.live_board_table = job_run_options_.live_board_table;
             if (options_.enable_shared_best_plies) obs.shared_best_plies = &shared_best_plies_;
             obs.worker_index = worker_index;
             obs.worker_count = thread_count_;

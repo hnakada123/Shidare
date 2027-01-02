@@ -2,12 +2,19 @@
 
 #include "tsume_session.h"
 
+#include "movegen.h"
+#include "tsume_board_table.h"
+#include "tsume_dominance.h"
+#include "tsume_proof_shared.h"
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 namespace shogi {
@@ -33,6 +40,7 @@ struct LiveStats {
     std::atomic<int> hashfull{0};
     std::atomic<int> best_plies{0};
     std::atomic<std::uint32_t> current_move_raw{0};
+    tsume_proof::LiveBoardTable live_board_table{};
 
     void reset_for_pv() noexcept {
         iter_depth.store(0, std::memory_order_relaxed);
@@ -41,6 +49,421 @@ struct LiveStats {
         current_move_raw.store(0, std::memory_order_relaxed);
     }
 };
+
+struct LivePvSnapshot {
+    std::vector<Move> pv;
+    Move currmove{};
+    bool has_score_cp = false;
+    int score_cp = 0;
+    bool has_mate = false;
+    int mate_plies = 0;
+};
+
+int compute_tsume_score_cp(std::uint64_t pn, std::uint64_t dn, TsumeScoreCalculation calc,
+                           bool root_is_and, bool& out_has_score) noexcept {
+    if (calc == TsumeScoreCalculation::None) {
+        out_has_score = false;
+        return 0;
+    }
+    out_has_score = true;
+    int cp = 0;
+    switch (calc) {
+        case TsumeScoreCalculation::None:
+            out_has_score = false;
+            return 0;
+        case TsumeScoreCalculation::Dn:
+            cp = static_cast<int>(std::min<std::uint64_t>(dn, 30000ULL));
+            break;
+        case TsumeScoreCalculation::MinusPn:
+            cp = -static_cast<int>(std::min<std::uint64_t>(pn, 30000ULL));
+            break;
+        case TsumeScoreCalculation::Ponanza:
+            if (pn == 0) {
+                cp = 30000;
+            } else if (dn == 0) {
+                cp = -30000;
+            } else {
+                const double ratio = static_cast<double>(dn) / static_cast<double>(pn);
+                const long long raw = std::llround(600.0 * std::log(ratio));
+                cp = static_cast<int>(std::clamp<long long>(raw, -30000LL, 30000LL));
+            }
+            break;
+    }
+    return root_is_and ? -cp : cp;
+}
+
+bool move_in_list(CompactMove mv, const std::vector<CompactMove>& list) noexcept {
+    for (const CompactMove item : list) {
+        if (item == mv) return true;
+    }
+    return false;
+}
+
+// 共有 UnifiedBoardTable から探索スレッド非停止・ロックフリーで途中 PV と擬似評価値を抽出する。
+LivePvSnapshot extract_live_pv(const Position& root_pos, Color attacker, bool root_is_and,
+                               const std::vector<CompactMove>& excluded_root,
+                               const tsume_proof::UnifiedBoardTable& table, std::uint32_t est_gen,
+                               int best_plies, TsumeScoreCalculation score_calc,
+                               const std::atomic_bool& stop_a,
+                               const std::atomic_bool& stop_b) {
+    using PR = tsume_proof::UnifiedBoardTable::ProbeResult;
+    using tsume_proof::kInfinite;
+    using tsume_proof::kMaxDepth;
+    using tsume_proof::kNoLength;
+    using tsume_proof::kUnlimited;
+
+    LivePvSnapshot out;
+    if (!table.is_configured()) return out;
+
+    const auto cancelled = [&]() noexcept {
+        return stop_a.load(std::memory_order_relaxed) || stop_b.load(std::memory_order_relaxed);
+    };
+
+    // 暫定詰みが既に見つかっている場合は証明エントリを優先して辿り、暫定詰み手順を抽出する
+    int mate_budget = best_plies;
+    if (mate_budget > 0 && excluded_root.empty()) {
+        tsume_proof::Proof rp;
+        if (table.find_proof(tsume_dom::site_of(root_pos, attacker), mate_budget, rp) &&
+            static_cast<int>(rp.length) < mate_budget) {
+            mate_budget = static_cast<int>(rp.length);
+        }
+    }
+
+    if (mate_budget > 0) {
+        out.has_mate = true;
+        out.mate_plies = mate_budget;
+
+        Position cur = root_pos;
+        std::deque<StateInfo> states;
+        std::unordered_set<std::uint64_t> visited_keys;
+        visited_keys.reserve(static_cast<std::size_t>(std::min(mate_budget + 8, 2048)));
+        visited_keys.insert(cur.position_key());
+
+        MoveList moves;
+        int budget = mate_budget;
+        const int max_steps = std::min(mate_budget, kMaxDepth);
+        for (int step = 0; step < max_steps && budget > 0; ++step) {
+            if (cancelled()) break;
+            const bool attack = (cur.side_to_move() == attacker);
+            const tsume_proof::Site cur_site = tsume_dom::site_of(cur, attacker);
+            if (attack) {
+                movegen::generate_moves<GenType::Checks>(cur, moves);
+                if (moves.empty()) break;
+
+                CompactMove best_mv{};
+                int best_len = kNoLength;
+                for (const CompactMove mv : moves) {
+                    if (step == 0 && move_in_list(mv, excluded_root)) continue;
+                    std::uint64_t cpk = 0;
+                    std::uint64_t cbk = 0;
+                    cur.tsume_keys_after(mv, cpk, cbk);
+                    if (visited_keys.count(cpk) != 0) continue;
+                    const tsume_proof::Site csite = tsume_dom::site_after_key(
+                        cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), true);
+                    tsume_proof::Proof p;
+                    if (table.find_proof(csite, budget - 1, p)) {
+                        if (static_cast<int>(p.length) < best_len) {
+                            best_len = static_cast<int>(p.length);
+                            best_mv = mv;
+                        }
+                    }
+                }
+                // 暫定短縮直後は子局面の証明長が budget - 1 を一時的に上回る場合があるため kUnlimited でも照合
+                if (best_mv.is_none()) {
+                    for (const CompactMove mv : moves) {
+                        if (step == 0 && move_in_list(mv, excluded_root)) continue;
+                        std::uint64_t cpk = 0;
+                        std::uint64_t cbk = 0;
+                        cur.tsume_keys_after(mv, cpk, cbk);
+                        if (visited_keys.count(cpk) != 0) continue;
+                        const tsume_proof::Site csite = tsume_dom::site_after_key(
+                            cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), true);
+                        tsume_proof::Proof p;
+                        if (table.find_proof(csite, kUnlimited, p)) {
+                            if (static_cast<int>(p.length) < best_len) {
+                                best_len = static_cast<int>(p.length);
+                                best_mv = mv;
+                            }
+                        }
+                    }
+                }
+                // 0 手詰み葉は置換表へ格納しないため、残 3 手以下または未発見時に直接確認する
+                if (budget <= 3 || best_mv.is_none()) {
+                    for (const CompactMove mv : moves) {
+                        if (step == 0 && move_in_list(mv, excluded_root)) continue;
+                        StateInfo st;
+                        cur.do_tsume_move(mv, st, true);
+                        const bool mated = !cur.has_legal_move();
+                        cur.undo_move(mv);
+                        if (mated) {
+                            best_mv = mv;
+                            best_len = 0;
+                            break;
+                        }
+                    }
+                }
+                if (best_mv.is_none()) break;
+                out.pv.push_back(best_mv.to_move());
+                cur.do_tsume_move(best_mv, states.emplace_back(), true);
+                visited_keys.insert(cur.position_key());
+                if (best_len == 0) break;
+                budget = best_len;
+            } else {
+                movegen::generate_moves<GenType::All>(cur, moves);
+                if (moves.empty()) break;
+
+                CompactMove best_mv{};
+                int best_len = -1;
+                for (const CompactMove mv : moves) {
+                    std::uint64_t cpk = 0;
+                    std::uint64_t cbk = 0;
+                    cur.tsume_keys_after(mv, cpk, cbk);
+                    if (visited_keys.count(cpk) != 0) continue;
+                    const tsume_proof::Site csite = tsume_dom::site_after_key(
+                        cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), false);
+                    tsume_proof::Proof p;
+                    if (table.find_proof(csite, budget - 1, p)) {
+                        if (static_cast<int>(p.length) > best_len) {
+                            best_len = static_cast<int>(p.length);
+                            best_mv = mv;
+                        }
+                    }
+                }
+                if (best_mv.is_none()) {
+                    for (const CompactMove mv : moves) {
+                        std::uint64_t cpk = 0;
+                        std::uint64_t cbk = 0;
+                        cur.tsume_keys_after(mv, cpk, cbk);
+                        if (visited_keys.count(cpk) != 0) continue;
+                        const tsume_proof::Site csite = tsume_dom::site_after_key(
+                            cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), false);
+                        tsume_proof::Proof p;
+                        if (table.find_proof(csite, kUnlimited, p)) {
+                            if (static_cast<int>(p.length) > best_len) {
+                                best_len = static_cast<int>(p.length);
+                                best_mv = mv;
+                            }
+                        }
+                    }
+                }
+                if (best_mv.is_none() && moves.size() == 1) {
+                    best_mv = moves[0];
+                    best_len = std::max(0, budget - 1);
+                }
+                if (best_mv.is_none()) break;
+                out.pv.push_back(best_mv.to_move());
+                cur.do_tsume_move(best_mv, states.emplace_back(), false);
+                visited_keys.insert(cur.position_key());
+                budget = best_len;
+            }
+        }
+        if (!out.pv.empty()) out.currmove = out.pv.front();
+        return out;
+    }
+
+    // 詰み未発見（Phase 1）: ルート子の (pn, dn) を集計して擬似評価値を算出し、最有力 PV を辿る
+    constexpr int kMaxLivePvDepth = 2048;
+    const std::uint32_t gen0 = (est_gen != 0) ? est_gen : table.make_estimate_gen(0);
+
+    Position cur = root_pos;
+    std::deque<StateInfo> states;
+    std::unordered_set<std::uint64_t> visited_keys;
+    visited_keys.reserve(512);
+    visited_keys.insert(cur.position_key());
+
+    MoveList moves;
+    bool in_proven_subtree = false;
+    for (int step = 0; step < kMaxLivePvDepth; ++step) {
+        if (cancelled()) break;
+        const bool attack = (cur.side_to_move() == attacker);
+        const tsume_proof::Site cur_site = tsume_dom::site_of(cur, attacker);
+        if (attack) {
+            movegen::generate_moves<GenType::Checks>(cur, moves);
+        } else {
+            movegen::generate_moves<GenType::All>(cur, moves);
+        }
+        if (moves.empty()) break;
+
+        bool any_visited = false;
+        bool any_proven = false;
+        bool all_proven = true;
+        int root_min_proof = kNoLength;
+        int root_max_proof = 0;
+        std::uint64_t root_pn_sum = 0;
+        std::uint64_t root_dn_sum = 0;
+        std::uint32_t root_pn_min = kInfinite;
+        std::uint32_t root_dn_min = kInfinite;
+        int root_move_count = 0;
+
+        CompactMove best_mv{};
+        bool best_is_proof = false;
+        bool best_is_exact = false;
+        int best_proof_len = attack ? kNoLength : -1;
+        std::uint32_t best_pn = kInfinite;
+        std::uint32_t best_dn = attack ? 0 : kInfinite;
+
+        for (const CompactMove mv : moves) {
+            if (step == 0 && move_in_list(mv, excluded_root)) continue;
+            ++root_move_count;
+
+            std::uint64_t cpk = 0;
+            std::uint64_t cbk = 0;
+            cur.tsume_keys_after(mv, cpk, cbk);
+            const tsume_proof::Site csite = tsume_dom::site_after_key(
+                cbk, attacker, cur_site, mv, cur.piece_at(mv.to()), attack);
+
+            PR pr;
+            table.probe(csite, kUnlimited, 0, gen0, 0, 0, pr);
+
+            bool visited = false;
+            bool is_exact = false;
+            bool is_proof = false;
+            bool is_ref = false;
+            int plen = kNoLength;
+            std::uint32_t pn = 1;
+            std::uint32_t dn = 1;
+
+            switch (pr.kind) {
+                case PR::Kind::Proof:
+                    visited = true;
+                    is_exact = true;
+                    is_proof = true;
+                    plen = static_cast<int>(pr.aux);
+                    pn = 0;
+                    dn = kInfinite;
+                    break;
+                case PR::Kind::Refutation:
+                    visited = true;
+                    is_exact = true;
+                    is_ref = true;
+                    pn = kInfinite;
+                    dn = 0;
+                    break;
+                case PR::Kind::ExactEstimate:
+                    visited = true;
+                    is_exact = true;
+                    pn = pr.numbers.pn;
+                    dn = pr.numbers.dn;
+                    break;
+                case PR::Kind::DominatedEstimate:
+                    visited = true;
+                    pn = pr.has_pn_ub ? pr.pn_ub : (pr.has_pn_lb ? pr.pn_lb : 1U);
+                    dn = pr.has_dn_lb ? pr.dn_lb : (pr.has_dn_ub ? pr.dn_ub : 1U);
+                    break;
+                case PR::Kind::PrevEstimate:
+                case PR::Kind::Miss:
+                    break;
+            }
+
+            if (step == 0) {
+                if (visited) {
+                    any_visited = true;
+                    if (is_proof) {
+                        any_proven = true;
+                        root_min_proof = std::min(root_min_proof, plen);
+                        root_max_proof = std::max(root_max_proof, plen);
+                    } else {
+                        all_proven = false;
+                    }
+                    if (pn < root_pn_min) root_pn_min = pn;
+                    if (dn < root_dn_min) root_dn_min = dn;
+                    root_pn_sum += pn;
+                    root_dn_sum += dn;
+                } else {
+                    all_proven = false;
+                    root_pn_sum += 1;
+                    root_dn_sum += 1;
+                }
+            }
+
+            if (!visited || visited_keys.count(cpk) != 0) continue;
+
+            if (attack) {
+                if (is_ref) continue;
+                bool better = false;
+                if (best_mv.is_none()) {
+                    better = true;
+                } else if (is_proof != best_is_proof) {
+                    better = is_proof;
+                } else if (is_proof) {
+                    better = plen < best_proof_len;
+                } else if (pn != best_pn) {
+                    better = pn < best_pn;
+                } else if (is_exact != best_is_exact) {
+                    better = is_exact;
+                } else {
+                    better = dn > best_dn;
+                }
+                if (better) {
+                    best_mv = mv;
+                    best_is_proof = is_proof;
+                    best_is_exact = is_exact;
+                    best_proof_len = plen;
+                    best_pn = pn;
+                    best_dn = dn;
+                }
+            } else {
+                bool better = false;
+                if (in_proven_subtree) {
+                    if (is_proof && (best_mv.is_none() || plen > best_proof_len)) {
+                        better = true;
+                    }
+                } else if (best_mv.is_none()) {
+                    better = true;
+                } else if (is_proof != best_is_proof) {
+                    // 未確定ノードでは未証明（探索中）の応手を優先して辿る
+                    better = !is_proof;
+                } else if (is_proof) {
+                    better = plen > best_proof_len;
+                } else if (dn != best_dn) {
+                    better = dn < best_dn;
+                } else if (is_exact != best_is_exact) {
+                    better = is_exact;
+                } else {
+                    better = pn > best_pn;
+                }
+                if (better) {
+                    best_mv = mv;
+                    best_is_proof = is_proof;
+                    best_is_exact = is_exact;
+                    best_proof_len = plen;
+                    best_pn = pn;
+                    best_dn = dn;
+                }
+            }
+        }
+
+        if (step == 0 && any_visited && root_move_count > 0) {
+            if ((attack && any_proven) || (!attack && all_proven)) {
+                out.has_mate = true;
+                out.mate_plies = 1 + (attack ? root_min_proof : root_max_proof);
+            } else {
+                const std::uint64_t r_pn = attack ? std::uint64_t{root_pn_min} : root_pn_sum;
+                const std::uint64_t r_dn = attack ? root_dn_sum : std::uint64_t{root_dn_min};
+                out.score_cp =
+                    compute_tsume_score_cp(r_pn, r_dn, score_calc, root_is_and, out.has_score_cp);
+            }
+        }
+
+        if (!attack && best_mv.is_none() && step > 0 && moves.size() == 1) {
+            std::uint64_t cpk = 0;
+            std::uint64_t cbk = 0;
+            cur.tsume_keys_after(moves[0], cpk, cbk);
+            if (visited_keys.count(cpk) == 0) {
+                best_mv = moves[0];
+            }
+        }
+        if (best_mv.is_none()) break;
+        if (best_is_proof) in_proven_subtree = true;
+        out.pv.push_back(best_mv.to_move());
+        cur.do_tsume_move(best_mv, states.emplace_back(), attack);
+        visited_keys.insert(cur.position_key());
+        if (best_is_proof && best_proof_len == 0) break;
+    }
+
+    if (!out.pv.empty()) out.currmove = out.pv.front();
+    return out;
+}
 
 struct AttackOutcome {
     bool concluded = false;
@@ -149,13 +572,18 @@ class ProgressReporter {
 public:
     ProgressReporter(const std::function<void(const TsumeProgressInfo&)>& cb, int interval_ms,
                      bool show_multipv, Clock::time_point start, const std::atomic_bool& stop,
-                     const LiveStats& stats)
+                     const LiveStats& stats, const Position& root_pos, Color attacker,
+                     bool root_is_and, TsumeScoreCalculation score_calc)
         : cb_(cb),
           show_multipv_(show_multipv),
           start_(start),
           stop_(stop),
-          stats_(stats) {
-        if (!cb_) return;
+          stats_(stats),
+          root_pos_(root_pos),
+          attacker_(attacker),
+          root_is_and_(root_is_and),
+          score_calc_(score_calc) {
+        if (!cb_ || interval_ms <= 0) return;
         const int clamped_interval = std::max(50, interval_ms);
         worker_ = std::thread([this, clamped_interval]() { run_loop(clamped_interval); });
     }
@@ -165,8 +593,16 @@ public:
     ProgressReporter(const ProgressReporter&) = delete;
     ProgressReporter& operator=(const ProgressReporter&) = delete;
 
-    void set_multipv_rank(int rank) noexcept {
+    void set_multipv_context(int rank, const std::vector<Move>& excluded) {
+        std::lock_guard<std::mutex> lock(ctx_mutex_);
         current_rank_.store(rank, std::memory_order_relaxed);
+        excluded_root_.clear();
+        excluded_root_.reserve(excluded.size());
+        for (const Move& m : excluded) {
+            const CompactMove cm = CompactMove::from_move(m);
+            if (!cm.is_none()) excluded_root_.push_back(cm);
+        }
+        last_reported_best_plies_.store(0, std::memory_order_relaxed);
     }
 
     void emit_alternatives(const std::vector<TsumeAlternative>& alternatives) {
@@ -191,6 +627,7 @@ public:
             info.nodes = nodes;
             info.elapsed_ms = elapsed;
             info.hashfull_permille = hf;
+            if (alt.best_move.is_valid()) info.currmove = alt.best_move;
             info.pv = alt.line;
             cb_(info);
             emitted_any_.store(true, std::memory_order_relaxed);
@@ -216,6 +653,7 @@ public:
 
     void stop() {
         if (!worker_.joinable()) return;
+        done_flag_.store(true, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);
             done_ = true;
@@ -230,38 +668,80 @@ private:
     }
 
     void run_loop(int interval_ms) {
+        const auto interval = std::chrono::milliseconds(interval_ms);
+        const auto poll = std::chrono::milliseconds(std::min(interval_ms, 50));
+        Clock::time_point next_emit = start_ + interval;
+
         while (true) {
             {
                 std::unique_lock<std::mutex> lock(wait_mutex_);
-                wait_cv_.wait_for(lock, std::chrono::milliseconds(interval_ms), [this]() {
+                wait_cv_.wait_for(lock, poll, [this]() {
                     return done_ || stop_.load(std::memory_order_relaxed);
                 });
                 if (done_ || stop_.load(std::memory_order_relaxed)) break;
             }
+            const Clock::time_point now = Clock::now();
+            const int bp = stats_.best_plies.load(std::memory_order_relaxed);
+            const int prev_bp = last_reported_best_plies_.load(std::memory_order_relaxed);
+            const bool mate_improved = (bp > 0 && (prev_bp == 0 || bp < prev_bp));
+            const bool timer_due = (now >= next_emit);
+            if (!mate_improved && !timer_due) continue;
+            if (timer_due) {
+                while (next_emit <= now) next_emit += interval;
+            }
+
             // wait_mutex_ を解放した状態でスナップショットを作成しコールバックを実行する
             const std::uint64_t nodes = stats_.shared_nodes.load(std::memory_order_relaxed);
             if (nodes == 0) continue;
             const int id = stats_.iter_depth.load(std::memory_order_relaxed);
             const int dd = stats_.dfpn_depth.load(std::memory_order_relaxed);
-            const int bp = stats_.best_plies.load(std::memory_order_relaxed);
             const int hf = stats_.hashfull.load(std::memory_order_relaxed);
             const std::uint32_t cm = stats_.current_move_raw.load(std::memory_order_relaxed);
 
+            std::vector<CompactMove> excluded_copy;
+            {
+                std::lock_guard<std::mutex> lock(ctx_mutex_);
+                excluded_copy = excluded_root_;
+            }
+
+            LivePvSnapshot live;
+            stats_.live_board_table.with_table(
+                [&](const tsume_proof::UnifiedBoardTable& tbl, std::uint32_t gen) {
+                    live = extract_live_pv(root_pos_, attacker_, root_is_and_, excluded_copy, tbl,
+                                           gen, bp, score_calc_, stop_, done_flag_);
+                });
+            if (done_flag_.load(std::memory_order_relaxed) ||
+                stop_.load(std::memory_order_relaxed)) {
+                break;
+            }
+
             TsumeProgressInfo info;
-            info.depth = id > 0 ? id : dd;
-            info.seldepth = std::max(id, dd);
             info.multipv = current_rank_.load(std::memory_order_relaxed);
             info.show_multipv = show_multipv_;
-            if (bp > 0) {
+            if (bp > 0 || live.has_mate) {
                 // KomoringHeights / 特定 GUI 互換のため、最短確定前の暫定詰み手数は upperbound のまま維持する
                 info.has_mate = true;
-                info.mate_plies = bp;
+                info.mate_plies = (bp > 0 && (!live.has_mate || bp <= live.mate_plies))
+                                      ? bp
+                                      : live.mate_plies;
                 info.upperbound = true;
+                last_reported_best_plies_.store(info.mate_plies, std::memory_order_relaxed);
+            } else if (live.has_score_cp) {
+                info.has_score_cp = true;
+                info.score_cp = live.score_cp;
             }
             info.nodes = nodes;
             info.elapsed_ms = elapsed_ms_now();
             info.hashfull_permille = hf;
-            if (cm != 0) info.currmove = CompactMove(cm).to_move();
+            info.pv = std::move(live.pv);
+            if (live.currmove.is_valid()) {
+                info.currmove = live.currmove;
+            } else if (cm != 0) {
+                info.currmove = CompactMove(cm).to_move();
+            }
+            info.depth = !info.pv.empty() ? static_cast<int>(info.pv.size())
+                                          : (id > 0 ? id : dd);
+            info.seldepth = std::max({info.depth, id, dd});
 
             std::lock_guard<std::mutex> cb_lock(cb_mutex_);
             {
@@ -278,12 +758,20 @@ private:
     Clock::time_point start_;
     const std::atomic_bool& stop_;
     const LiveStats& stats_;
+    const Position& root_pos_;
+    Color attacker_ = Color::Black;
+    bool root_is_and_ = false;
+    TsumeScoreCalculation score_calc_ = TsumeScoreCalculation::Ponanza;
 
     std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
     bool done_ = false;
+    std::atomic_bool done_flag_{false};
+    std::mutex ctx_mutex_;
+    std::vector<CompactMove> excluded_root_;
     std::mutex cb_mutex_;
     std::atomic<int> current_rank_{1};
+    std::atomic<int> last_reported_best_plies_{0};
     std::atomic_bool emitted_any_{false};
     std::thread worker_;
 };
@@ -371,6 +859,7 @@ TsumeDfpnSearch::Result TsumeSession::run_dfpn(const Position& position, Color a
     obs.progress_depth = run_options.progress_depth;
     obs.progress_hashfull = run_options.progress_hashfull;
     obs.progress_best_plies = run_options.progress_best_plies;
+    obs.live_board_table = run_options.live_board_table;
 
     return session_dfpn_single_->solve_request(position, attacker, cfg, req, obs);
 }
@@ -433,7 +922,8 @@ TsumeSolution TsumeSession::solve_attack(const Position& position, int time_limi
             : 0;
 
     ProgressReporter reporter(options.progress_cb, options.progress_interval_ms, show_multipv,
-                              start, stop, stats);
+                              start, stop, stats, position, attacker, root_is_and,
+                              options.score_calculation);
 
     std::vector<Move> excluded;
     std::vector<TsumeAlternative> alternatives;
@@ -457,7 +947,7 @@ TsumeSolution TsumeSession::solve_attack(const Position& position, int time_limi
             break;
         }
 
-        reporter.set_multipv_rank(pv_idx + 1);
+        reporter.set_multipv_context(pv_idx + 1, excluded);
         stats.reset_for_pv();
 
         const std::vector<Move>* excl_ptr = excluded.empty() ? nullptr : &excluded;
@@ -472,6 +962,7 @@ TsumeSolution TsumeSession::solve_attack(const Position& position, int time_limi
         dfpn_opts.progress_depth = &stats.dfpn_depth;
         dfpn_opts.progress_hashfull = &stats.hashfull;
         dfpn_opts.progress_best_plies = &stats.best_plies;
+        dfpn_opts.live_board_table = &stats.live_board_table;
 
         auto run_iterative = [&](const std::atomic_bool& stop_iter) -> AttackOutcome {
             TsumeThreadBudget::Grant budget_grant;

@@ -282,6 +282,9 @@ TsumeDfpnSearch::Result TsumeDfpnSearch::solve_request(const Position& position,
         }
     }
 
+    const tsume_proof::LiveBoardTableGuard live_board_guard(effective_observer.live_board_table,
+                                                            effective_observer.board_table);
+
     DfpnCore core(table_, workspace_, config, request, effective_observer, position, attacker);
 
     const Clock::time_point start = Clock::now();
