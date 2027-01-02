@@ -1522,4 +1522,189 @@ TEST_CASE(dfpn_microcosmos_optimizations_and_soundness) {
     }
 }
 
+// 統合共有置換表（UnifiedBoardTable）・盤面非更新 mate1ply・無駄合一括証明・16 スレッド並列の検証
+TEST_CASE(dfpn_unified_table_mate1ply_interposition_and_parallel16) {
+    // 1) UnifiedBoardTable: 優越結論・over_proof・未確定優越上下界・2バケット溢れ・O(1) クリア・並列 Seqlock
+    {
+        tsume_proof::UnifiedBoardTable table;
+        CHECK(table.configure_buckets(32));
+        const std::uint64_t b = 0xCAFEBABE12345678ULL;
+        const std::uint32_t gen = table.make_estimate_gen(0);
+
+        tsume_proof::Hand h_empty;
+        tsume_proof::Hand h_p1;
+        h_p1.set(0, 1);  // 歩1
+        tsume_proof::Hand h_p2_g1;
+        h_p2_g1.set(0, 2);
+        h_p2_g1.set(4, 1);  // 歩2金1
+
+        // 1a) 未確定見積もりの優越・劣等上下界
+        table.store_estimate({b, h_p1}, 0, gen, {20, 50}, 100, 10);
+        tsume_proof::UnifiedBoardTable::ProbeResult pr;
+        // 優等局面 (h_p2_g1 >= h_p1): pn_ub <= 20, dn_lb >= 50
+        table.probe({b, h_p2_g1}, 100, 0, gen, 0, 0, pr);
+        CHECK_EQ(pr.kind, tsume_proof::UnifiedBoardTable::ProbeResult::Kind::DominatedEstimate);
+        CHECK(pr.has_pn_ub && pr.pn_ub == 20);
+        CHECK(pr.has_dn_lb && pr.dn_lb == 50);
+        // 劣等局面 (h_empty <= h_p1): pn_lb >= 20, dn_ub <= 50
+        table.probe({b, h_empty}, 100, 0, gen, 0, 0, pr);
+        CHECK_EQ(pr.kind, tsume_proof::UnifiedBoardTable::ProbeResult::Kind::DominatedEstimate);
+        CHECK(pr.has_pn_lb && pr.pn_lb == 20);
+        CHECK(pr.has_dn_ub && pr.dn_ub == 50);
+
+        // 1b) Proof の優越照合と残手数超過 over_proof_len 通知
+        CHECK(table.store_proof({b, h_p1}, h_p1, 15, 50));
+        table.probe({b, h_p2_g1}, 15, 0, gen, 0, 0, pr);
+        CHECK_EQ(pr.kind, tsume_proof::UnifiedBoardTable::ProbeResult::Kind::Proof);
+        CHECK_EQ(pr.aux, std::uint16_t{15});
+        table.probe({b, h_p2_g1}, 13, 0, gen, 0, 0, pr);
+        CHECK(pr.kind != tsume_proof::UnifiedBoardTable::ProbeResult::Kind::Proof);
+        CHECK(pr.has_over_proof && pr.over_proof_len == 15);
+
+        // 1c) 同一盤面への 8 件の非比較結論で 2 バケットオーバーフローしても全件照合できる
+        table.begin_search(false);
+        for (int k = 0; k < 7; ++k) {
+            tsume_proof::Hand hk;
+            hk.set(k, 1);
+            CHECK(table.store_proof({b, hk}, hk, 5 + k, 10));
+        }
+        tsume_proof::Hand h_pair;
+        h_pair.set(0, 2);
+        CHECK(table.store_proof({b, h_pair}, h_pair, 3, 20));
+        tsume_proof::Proof p_out;
+        CHECK(table.find_proof({b, h_pair}, 3, p_out) && p_out.length == 3);
+        for (int k = 0; k < 7; ++k) {
+            tsume_proof::Hand hk;
+            hk.set(k, 1);
+            CHECK(table.find_proof({b, hk}, 5 + k, p_out) && p_out.length == 5 + k);
+        }
+
+        // 1d) O(1) クリアで全結論・オーバーフロー印が無効化される
+        table.begin_search(false);
+        CHECK(!table.find_proof({b, h_pair}, 100, p_out));
+
+        // 1e) 8 スレッド同時読み書き Seqlock ストレステスト
+        std::vector<std::thread> workers;
+        const std::uint32_t stress_gen = table.make_estimate_gen(0);
+        for (int tid = 0; tid < 8; ++tid) {
+            workers.emplace_back([&table, tid, stress_gen]() {
+                tsume_proof::Hand h;
+                h.set(tid % 7, 1);
+                for (std::uint64_t i = 1; i <= 3000; ++i) {
+                    const std::uint64_t bk =
+                        ((i & 63ULL) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+                    table.store_estimate({bk, h}, 0, stress_gen,
+                                         {static_cast<std::uint32_t>((i % 10) + 1),
+                                          static_cast<std::uint32_t>((i % 7) + 1)},
+                                         i, static_cast<std::uint16_t>(i % 50));
+                    if ((i & 3ULL) == 0) {
+                        table.store_proof({bk, h}, h, static_cast<int>((i % 25) + 1), i);
+                    } else if ((i & 3ULL) == 1) {
+                        table.store_refutation({bk ^ 1ULL, h}, h, (i & 8ULL) != 0,
+                                               static_cast<int>(i % 20), i);
+                    }
+                    tsume_proof::UnifiedBoardTable::ProbeResult r;
+                    table.probe({bk, h}, 30, 0, stress_gen, 0, 0, r);
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        CHECK(table.proof_count() > 0);
+        CHECK(table.refutation_count() > 0);
+    }
+
+    // 2) movegen::find_drop_mate_in_one: 全合法駒打ち 1 手詰み判定との完全一致
+    {
+        const char* mate1_sfens[] = {
+            "4k4/9/4K4/9/9/9/9/9/9 b G 1",                  // 頭金 1 手詰み（true）
+            "4k4/9/4K4/9/9/9/9/9/9 b P 1",                  // 打ち歩詰め禁止（false）
+            "4k4/9/9/9/9/9/9/9/9 b G 1",                    // 紐なし頭金で玉に取られる（false）
+            "3gk4/9/3P1P3/9/4R4/9/9/9/9 b G 1",             // ピンされた金が動けない頭金（true）
+            "k8/9/1P7/9/9/9/9/9/9 b Rp 1",                  // 遠隔飛車打ちだが歩合で逃れ（false）
+            "k8/9/1P7/9/9/9/9/9/9 b R 1",                   // 玉方持駒なしの遠隔飛車打ち（true）
+            "4k4/9/4P4/9/9/9/9/4r4/4K4 b G 1",              // 攻め方玉に王手がかかっている（false）
+            "4G+P+P+P+L/1pn+R5/1n2ppppp/2S1g3+R/1+nk2+p3/1P3ssP1/2P1+Ps2N/4+P1P1L/+B5G1g b BP2lp 165",
+        };
+        for (const char* sfen : mate1_sfens) {
+            Position pos = load(sfen);
+            CompactMove found{};
+            const bool fast = movegen::find_drop_mate_in_one(pos, found);
+
+            // 総当たり検証: 合法な駒打ち王手のうち 1 手詰みがあるか
+            MoveList checks;
+            movegen::generate_moves<GenType::Checks>(pos, checks);
+            bool brute = false;
+            for (const CompactMove mv : checks) {
+                if (!mv.is_drop()) continue;
+                StateInfo st;
+                pos.do_move(mv, st);
+                const bool mated = !pos.has_legal_move() && pos.is_in_check(pos.side_to_move());
+                pos.undo_move(mv);
+                if (mated) {
+                    brute = true;
+                    break;
+                }
+            }
+            CHECK_MSG(fast == brute, sfen);
+            if (fast) {
+                CHECK_MSG(found.is_drop() && pos.is_legal_move(found), sfen);
+                StateInfo st;
+                pos.do_move(found, st);
+                CHECK_MSG(!pos.has_legal_move() && pos.is_in_check(pos.side_to_move()), sfen);
+                pos.undo_move(found);
+            }
+        }
+    }
+
+    // 3) 無駄合の一括証明（遠隔王手＋複数合駒持駒＋D[p]==1 境界＋攻め方玉あり）の健全性
+    {
+        std::atomic_bool stop{false};
+        Dfpn solver(Dfpn::TableLimits::for_memory_mb(64));
+
+        // 遠隔飛車王手に玉方が金・銀・桂・香・歩を持つ複数段の無駄合局面（5d/5c/5b すべてで一括証明が動作）
+        const Position useless_inter = load("3lkl3/9/3G1G3/9/3R5/9/9/9/9 b gsnl2p 1");
+        const auto r_ui = solver.solve_line(useless_inter, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(r_ui.status, Status::Mate);
+        CHECK(r_ui.exact);
+        CHECK(valid_mate_line(useless_inter, Color::Black, r_ui.line));
+        // 玉方が無駄合で最大 3 回（5d, 5c, 5b）粘っても最短 7 手詰みと完全一致すること
+        TsumeSearch iter_check;
+        const TsumeResult iter_ui = iter_check.solve(useless_inter, Color::Black, 15, kAmpleMs, stop, 1);
+        CHECK_EQ(iter_ui.status, TsumeStatus::Mate);
+        CHECK_EQ(r_ui.plies, iter_ui.plies);
+
+        // 攻め方玉が盤上にある場合の合駒反王手局面でも誤判定しないこと
+        const Position counter_chk = load("4k4/9/3P1P3/9/9/4R4/9/9/4K4 b Gr 1");
+        const auto r_cc = solver.solve_line(counter_chk, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        if (r_cc.status == Status::Mate) {
+            CHECK(valid_mate_line(counter_chk, Color::Black, r_cc.line));
+        }
+    }
+
+    // 4) 16 スレッド並列 df-pn（kMaxThreads > 8）＋並列局所短縮の整合性
+    {
+        CHECK(TsumeParallelDfpnSearch::kMaxThreads >= 16);
+        CHECK_EQ(tsume_dfpn_thread_count(16), 16);
+        std::atomic_bool stop{false};
+        const auto lim = Dfpn::TableLimits::for_memory_mb(128);
+        const auto pool16 = make_parallel(16, TsumeParallelDfpnSearch::ParallelOptions{}, lim);
+        CHECK_EQ(pool16->thread_count(), 16);
+
+        const Position p31 = load(kMate31.sfen);
+        const auto r31 = pool16->solve_line(p31, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(r31.status, Status::Mate);
+        CHECK(r31.exact);
+        CHECK_EQ(r31.plies, 31);
+        CHECK(valid_mate_line(p31, Color::Black, r31.line));
+
+        const Position p21 =
+            load("4G+P+P+P+L/1pn+R5/1n2ppppp/2S1g3+R/1+nk2+p3/1P3ssP1/2P1+Ps2N/4+P1P1L/+B5G1g b BP2lp 165");
+        const auto r21 = pool16->solve_line(p21, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(r21.status, Status::Mate);
+        CHECK(r21.exact);
+        CHECK_EQ(r21.plies, 21);
+        CHECK(valid_mate_line(p21, Color::Black, r21.line));
+    }
+}
+
 }  // namespace

@@ -379,10 +379,29 @@ public:
     std::size_t max_slots() const noexcept { return max_slots_; }
 
 private:
+    static constexpr std::size_t kBloomWords = 1024;  // 65536 bit = 8 KiB (L1 常駐フィルタ)
+    static constexpr std::size_t kBloomBits = kBloomWords * 64;
+
+    bool maybe_contains(std::uint64_t key) const noexcept {
+        const std::uint64_t h = key * 0x9E3779B97F4A7C15ULL;
+        const std::size_t b1 = static_cast<std::size_t>(h >> 48) & (kBloomBits - 1);
+        if (((bloom_[b1 >> 6] >> (b1 & 63)) & 1ULL) == 0) return false;
+        const std::size_t b2 = static_cast<std::size_t>(h >> 32) & (kBloomBits - 1);
+        return ((bloom_[b2 >> 6] >> (b2 & 63)) & 1ULL) != 0;
+    }
+    void mark_bloom(std::uint64_t key) noexcept {
+        const std::uint64_t h = key * 0x9E3779B97F4A7C15ULL;
+        const std::size_t b1 = static_cast<std::size_t>(h >> 48) & (kBloomBits - 1);
+        const std::size_t b2 = static_cast<std::size_t>(h >> 32) & (kBloomBits - 1);
+        bloom_[b1 >> 6] |= std::uint64_t{1} << (b1 & 63);
+        bloom_[b2 >> 6] |= std::uint64_t{1} << (b2 & 63);
+    }
+
     void grow();
     void insert_in_current(std::uint64_t key, const PathDisproof& entry);
 
     std::vector<Slot> slots_;
+    std::array<std::uint64_t, kBloomWords> bloom_{};
     std::size_t max_slots_ = kMaxPathDisproofSlots;
     std::uint32_t generation_ = 1;
     std::size_t used_ = 0;

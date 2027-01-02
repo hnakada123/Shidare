@@ -47,25 +47,25 @@ TsumeParallelDfpnSearch::TsumeParallelDfpnSearch(int threads, ParallelOptions op
     // thread_count == 1 では run_pooled_single を直接使うため solvers_[0] を無駄確保しない
     if (thread_count_ <= 1) return;
 
-    const std::size_t ref_slots = table_limits_.max_refutation_slots > 0
-                                      ? table_limits_.max_refutation_slots
-                                      : table_limits_.verdict_slots;
-    const std::size_t ref_entries =
-        table_limits_.max_refutations > 0 ? table_limits_.max_refutations : ref_slots;
     if (options_.enable_lemma_sharing) {
-        shared_store_.configure(table_limits_.max_proof_slots, table_limits_.max_proofs, ref_slots,
-                                ref_entries);
+        shared_board_table_.configure_buckets(table_limits_.recommended_board_buckets());
     }
 
-    // 並列時のワーカー固有表（Estimate / PathDisproof）はワーカー数で分割し総予算内に収める
+    // 並列時のワーカー固有表（PathDisproof）はワーカー数で分割し総予算内に収める。
+    // 見積もり・結論は共有 UnifiedBoardTable を使うためワーカー固有の EstimateTable は極小とする。
     const std::size_t split_div = ceil_pow2(static_cast<std::size_t>(thread_count_));
     TsumeDfpnSearch::TableLimits worker_limits = table_limits_;
-    worker_limits.max_estimate_buckets =
-        std::max(tsume_proof::kMinSlots, table_limits_.max_estimate_buckets / split_div);
+    if (options_.enable_lemma_sharing) {
+        worker_limits.max_estimate_buckets = tsume_proof::kMinSlots;
+        worker_limits.initial_estimate_buckets = tsume_proof::kMinSlots;
+    } else {
+        worker_limits.max_estimate_buckets =
+            std::max(tsume_proof::kMinSlots, table_limits_.max_estimate_buckets / split_div);
+        worker_limits.initial_estimate_buckets =
+            std::min(worker_limits.initial_estimate_buckets, worker_limits.max_estimate_buckets);
+    }
     worker_limits.max_path_disproof_slots =
         std::max(tsume_proof::kMinSlots, table_limits_.max_path_disproof_slots / split_div);
-    worker_limits.initial_estimate_buckets =
-        std::min(worker_limits.initial_estimate_buckets, worker_limits.max_estimate_buckets);
     worker_limits.initial_path_disproof_slots =
         std::min(worker_limits.initial_path_disproof_slots, worker_limits.max_path_disproof_slots);
 
@@ -119,23 +119,25 @@ void TsumeParallelDfpnSearch::configure_workers() {
         0x9E3779B97F4A7C15ULL, 0xBF58476D1CE4E5B9ULL, 0x94D049BB133111EBULL,
         0xD6E8FEB86659FD93ULL, 0xA5A3564E27F8862DULL, 0x3C6EF372FE94F82AULL, 0x510E527FADE682D1ULL,
     };
-    static constexpr std::array<int, 8> kMargins = {2, 3, 4, 1, 2, 0, 3, 4};
+    static constexpr std::array<int, 8> kMargins = {2, 3, 4, 1, 2, 5, 3, 4};
     static constexpr std::array<int, 8> kAtkVariants = {0, 0, 1, 2, 1, 0, 2, 3};
     static constexpr std::array<bool, 8> kSettlePriors = {true, true, false, true, true, false, true, false};
     static constexpr std::array<std::uint32_t, 8> kUnguarded = {2, 3, 2, 3, 0, 2, 3, 4};
 
     for (int t = 0; t < thread_count_; ++t) {
         const std::size_t idx = static_cast<std::size_t>(t);
+        const std::size_t slot = idx & 7U;
         tsume_internal::DfpnConfig cfg;
         cfg.pigou_depth_limit = options_.pigou_depth_limit;
         cfg.pigou_mult = options_.pigou_mult;
         cfg.pigou_add = options_.pigou_add;
         if (options_.enable_portfolio) {
-            cfg.margin_div = kMargins[idx];
-            cfg.attack_pn_variant = kAtkVariants[idx];
-            cfg.use_settle_prev_pn_prior = kSettlePriors[idx];
-            cfg.unguarded_drop_penalty = kUnguarded[idx];
-            cfg.tie_break_seed = kSeeds[idx];
+            cfg.margin_div = kMargins[slot];
+            cfg.attack_pn_variant = kAtkVariants[slot];
+            cfg.use_settle_prev_pn_prior = kSettlePriors[slot];
+            cfg.unguarded_drop_penalty = kUnguarded[slot];
+            cfg.tie_break_seed =
+                (idx == 0) ? 0ULL : (kSeeds[slot] ^ (idx * 0x9E3779B97F4A7C15ULL));
         }
         worker_configs_[idx] = cfg;
     }
@@ -231,7 +233,7 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::run_search(
         return cancelled;
     }
 
-    if (options_.enable_lemma_sharing) shared_store_.clear();
+    if (options_.enable_lemma_sharing) shared_board_table_.begin_search(false);
     congestion_.clear();
     shared_best_plies_.store(tsume_proof::kUnlimited, std::memory_order_relaxed);
     internal_shared_nodes_.store(0, std::memory_order_relaxed);
@@ -320,7 +322,8 @@ TsumeParallelDfpnSearch::Result TsumeParallelDfpnSearch::collect_result(
     }
 
     std::uint64_t total_nodes = 0;
-    std::uint64_t total_discarded = options_.enable_lemma_sharing ? shared_store_.discarded_count() : 0;
+    std::uint64_t total_discarded =
+        options_.enable_lemma_sharing ? shared_board_table_.discarded_count() : 0;
     for (const Result& r : results_) {
         total_nodes += r.nodes;
         total_discarded += r.discarded_verdicts;
@@ -362,8 +365,10 @@ void TsumeParallelDfpnSearch::worker_loop(int worker_index) {
             obs.progress_hashfull = job_run_options_.progress_hashfull;
             obs.progress_best_plies = job_run_options_.progress_best_plies;
             if (options_.enable_shared_best_plies) obs.shared_best_plies = &shared_best_plies_;
+            obs.worker_index = worker_index;
+            obs.worker_count = thread_count_;
             if (options_.enable_pigou) obs.congestion = &congestion_;
-            if (options_.enable_lemma_sharing) obs.shared_store = &shared_store_;
+            if (options_.enable_lemma_sharing) obs.board_table = &shared_board_table_;
 
             res = solvers_[idx].solve_request(job_pos_, job_attacker_, cfg, req, obs);
         } catch (...) {

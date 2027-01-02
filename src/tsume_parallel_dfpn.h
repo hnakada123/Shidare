@@ -3,6 +3,7 @@
 // 空間ピグー混雑課金＋シャード分割共有証明ストア＋ポートフォリオによる常駐並列 df-pn 探索。
 
 #include "position.h"
+#include "tsume_board_table.h"
 #include "tsume_dfpn.h"
 #include "tsume_proof_shared.h"
 #include "tsume_proof_store.h"
@@ -33,14 +34,14 @@ public:
     using Result = TsumeDfpnSearch::Result;
     using Status = TsumeDfpnSearch::Status;
     static constexpr int kNoPlyLimit = TsumeDfpnSearch::kNoPlyLimit;
-    static constexpr int kMaxThreads = 8;
+    static constexpr int kMaxThreads = 64;
 
     struct ParallelOptions {
         bool enable_portfolio = true;
         bool enable_pigou = true;
         bool enable_lemma_sharing = true;
         bool enable_shared_best_plies = true;
-        int pigou_depth_limit = 12;
+        int pigou_depth_limit = 64;
         std::uint32_t pigou_mult = 2;
         std::uint32_t pigou_add = 4;
     };
@@ -68,8 +69,8 @@ public:
 
     int thread_count() const { return thread_count_; }
     const TsumeDfpnSearch::TableLimits& table_limits() const { return table_limits_; }
-    std::size_t last_shared_proofs() const { return shared_store_.proof_count(); }
-    std::size_t last_shared_refs() const { return shared_store_.refutation_count(); }
+    std::size_t last_shared_proofs() const { return shared_board_table_.proof_count(); }
+    std::size_t last_shared_refs() const { return shared_board_table_.refutation_count(); }
 
     void request_abort();
 
@@ -102,7 +103,7 @@ private:
     TsumeDfpnSearch::TableLimits table_limits_;
     std::mutex busy_mutex_;
 
-    tsume_proof::SharedProofStore shared_store_;
+    tsume_proof::UnifiedBoardTable shared_board_table_;
     tsume_proof::CongestionTable congestion_;
     std::atomic<int> shared_best_plies_{tsume_proof::kUnlimited};
     std::atomic_bool aborted_permanently_{false};

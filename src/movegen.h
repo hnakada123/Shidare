@@ -38,6 +38,9 @@ bool has_non_king_evasion(const Position& position, int king_square, const Bitbo
 // 手番側に 1 手でも合法手があるか。
 bool has_legal_move(const Position& position);
 
+// 盤面を変更せず純ビットボードで 1 手詰みの駒打ち（打ち歩詰め除外）を O(1) 判定する。
+bool find_drop_mate_in_one(const Position& position, CompactMove& out_move);
+
 // 単一の候補手が現局面で合法か（全手生成なしで検証）。
 bool is_legal_move(const Position& position, const Move& move, bool enforce_pawn_drop_mate = true);
 bool is_legal_move(const Position& position, CompactMove move, bool enforce_pawn_drop_mate = true);

@@ -3,6 +3,7 @@
 // df-pn 探索のコア実行コンテキスト・フラット子ノードアリーナ・RAII フレームスタック。
 
 #include "position.h"
+#include "tsume_board_table.h"
 #include "tsume_proof_shared.h"
 #include "tsume_proof_store.h"
 #include "tsume_proof_table.h"
@@ -37,7 +38,7 @@ struct DfpnConfig {
     int margin_div = 2;
     std::uint64_t tie_break_seed = 0;
     int attack_pn_variant = 0;  // 0: Standard, 1: NearKing, 2: Tactical, 3: Uniform
-    int pigou_depth_limit = 12;
+    int pigou_depth_limit = 64;
     std::uint32_t pigou_mult = 2;
     std::uint32_t pigou_add = 4;
 };
@@ -65,6 +66,9 @@ struct SolveObserver {
     std::atomic<int>* shared_best_plies = nullptr;
     tsume_proof::CongestionTable* congestion = nullptr;
     tsume_proof::SharedProofStore* shared_store = nullptr;
+    tsume_proof::UnifiedBoardTable* board_table = nullptr;
+    int worker_index = 0;
+    int worker_count = 1;
 };
 
 // 1 回の run_at() に渡すクエリ（excluded_root_moves 適用有無を型レベルで明示し内層漏洩を防止）
@@ -74,6 +78,8 @@ struct SolveQuery {
     Clock::time_point deadline = Clock::time_point::max();
     bool from_settle = false;
     bool apply_root_exclusions = false;
+    std::uint64_t local_node_limit = 0;  // > 0 ならこの run_at のみノード上限を適用
+    bool sub_search = false;             // true なら部分局面探索用の独立 run_tag を使う
 };
 
 // 1 回の run_at() の結果
@@ -96,6 +102,7 @@ struct ChildNode {
     static constexpr std::uint32_t kNoDep = 0;
     static constexpr std::uint8_t kFlagLimited = 1U << 0;
     static constexpr std::uint8_t kFlagUnvisitedCheck = 1U << 1;
+    static constexpr std::uint8_t kFlagExactEst = 1U << 2;
 
     std::uint64_t key = 0;
     tsume_proof::Site site{};
@@ -105,6 +112,7 @@ struct ChildNode {
     std::uint32_t dep_index = kNoDep;
     std::uint16_t length = 0;
     std::int16_t check_priority = 0;
+    std::uint16_t min_dist = 0xFFFF;
     std::uint8_t flags = 0;
 
     bool limited() const noexcept { return (flags & kFlagLimited) != 0; }
@@ -116,6 +124,11 @@ struct ChildNode {
     void set_unvisited_check(bool v) noexcept {
         if (v) flags |= kFlagUnvisitedCheck;
         else flags &= static_cast<std::uint8_t>(~kFlagUnvisitedCheck);
+    }
+    bool exact_est() const noexcept { return (flags & kFlagExactEst) != 0; }
+    void set_exact_est(bool v) noexcept {
+        if (v) flags |= kFlagExactEst;
+        else flags &= static_cast<std::uint8_t>(~kFlagExactEst);
     }
 };
 
@@ -131,6 +144,8 @@ struct VisitFrame {
     std::uint32_t best_offset = 0;
     bool attack = false;
     bool use_pigou = false;
+    bool has_cycle = false;
+    tsume_proof::Numbers entry_numbers{};
     CompactMove active_move{};
     std::uint64_t active_child_key = 0;
 };
@@ -163,7 +178,8 @@ struct Tally {
     tsume_proof::Numbers numbers{};
     std::uint32_t best = 0;
     tsume_proof::Numbers best_numbers{};
-    std::uint32_t best_group_pn = 0;  // AND ノード同升合駒グループ最大 pn（通常手は best_numbers.pn）
+    std::uint32_t best_group_pn = 0;  // AND ノード同升合駒・DAG グループ最大 pn
+    std::uint32_t best_group_dn = 0;  // OR ノード DAG グループ最大 dn
     std::uint32_t second = 0;
     int length = 0;
     std::uint32_t shortest = 0;
@@ -183,8 +199,13 @@ public:
     CoreRunResult run_at(const SolveQuery& query);
 
     int proven_length(const Position& position) const;
+    bool find_proof_at(const Position& position, int remaining, tsume_proof::Proof& out) const;
+    void store_proof_at(const Position& position, tsume_proof::Hand proof_hand, int length,
+                        std::uint64_t work);
     bool is_refuted_at(const Position& position, int remaining) const;
     void publish_best_plies(int plies) const;
+    int worker_index() const noexcept { return observer_.worker_index; }
+    int worker_count() const noexcept { return std::max(1, observer_.worker_count); }
     void flush_live_nodes();
 
     bool is_excluded_root_move(CompactMove move) const noexcept;
@@ -193,6 +214,11 @@ public:
     Color attacker() const noexcept { return attacker_; }
     bool aborted() const noexcept { return aborted_; }
     bool root_bound_tightened() const noexcept { return root_bound_tightened_; }
+    int shared_best_plies() const noexcept {
+        return observer_.shared_best_plies != nullptr
+                   ? observer_.shared_best_plies->load(std::memory_order_acquire)
+                   : tsume_proof::kUnlimited;
+    }
     DfpnTermination termination() const noexcept { return termination_; }
     std::uint64_t nodes() const noexcept { return nodes_; }
     std::uint64_t discarded_verdicts() const noexcept { return table_.discarded_verdicts(); }
@@ -222,7 +248,8 @@ private:
     bool judge_after_last_check(ChildNode& child);
     bool concluded(std::uint64_t key, const tsume_proof::Site& site, int remaining,
                    VisitResult& result) const;
-    bool look_up(ChildNode& child, bool child_attacks, int child_depth, bool& prev_est_used);
+    bool look_up(ChildNode& child, bool child_attacks, int child_depth, bool& prev_est_used,
+                 tsume_proof::UnifiedBoardTable::ProbeResult* dom_out = nullptr);
     Tally tally(const ChildNode* children, std::uint32_t count, bool attack, int depth,
                 tsume_proof::Numbers limit) const;
     VisitResult conclude(std::uint64_t key, const tsume_proof::Site& site, int depth, bool attack,
@@ -237,6 +264,11 @@ private:
     void store_assumed_mate(std::uint64_t key, std::uint64_t work);
     void store_refutation(const tsume_proof::Site& site, tsume_proof::Hand disproof_hand,
                           bool limited, int remaining, std::uint64_t work);
+    void store_estimate(std::uint64_t key, const tsume_proof::Site& site, int depth,
+                        tsume_proof::Numbers numbers, std::uint64_t work);
+    void bulk_prove_sibling_drops(const tsume_proof::Site& parent_site, int parent_depth,
+                                  std::uint32_t children_begin, std::uint32_t children_end,
+                                  int drop_sq);
 
     std::uint32_t intern_deps(const tsume_proof::Dependencies& deps);
     const tsume_proof::Dependencies& deps_of(const ChildNode& child) const noexcept;
@@ -252,6 +284,11 @@ private:
 
     int max_plies_ = tsume_proof::kUnlimited;
     int prev_run_max_plies_ = -1;
+    std::uint64_t local_run_node_limit_ = 0;
+    std::uint32_t cur_est_gen_ = 0;
+    std::uint32_t prev_est_gen_ = 0;
+    std::uint32_t fallback_est_gen_ = 0;
+    bool current_from_settle_ = false;
     bool use_prev_est_ = false;
     bool apply_root_exclusions_ = false;
     std::uint64_t nodes_ = 0;

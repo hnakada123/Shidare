@@ -3,6 +3,7 @@
 #include "tsume_line_resolver.h"
 
 #include "movegen.h"
+#include "tsume_dominance.h"
 
 #include <algorithm>
 #include <deque>
@@ -362,8 +363,167 @@ void ShortestLineResolver::follow_unsettled_line(const Position& root_pos, Resol
     if (!out.line.empty()) out.move = CompactMove::from_move(out.line.front());
 }
 
+bool ShortestLineResolver::shorten_proven_line(const Position& root_pos, int& plies,
+                                               CompactMove& move, Clock::time_point deadline,
+                                               int known_no_mate_plies, bool& cancelled) {
+    cancelled = false;
+    if (plies < 21 || plies - 2 <= known_no_mate_plies) return false;
+
+    const int w_idx = core_.worker_index();
+    const int w_cnt = core_.worker_count();
+    constexpr int kMaxRounds = 3;
+    constexpr std::uint64_t kPerAltBudget = 10000;
+    const std::uint64_t kWorkerShortenBudget =
+        (w_cnt > 1) ? std::uint64_t{500000} : std::uint64_t{1500000};
+    const std::uint64_t start_nodes = core_.nodes();
+    bool any_improved = false;
+
+    auto adopt_line = [&](const ResolvedMate& probe) {
+        const int L = static_cast<int>(probe.line.size());
+        if (L > 0 && L < plies) {
+            if (!core_.has_root_exclusions()) {
+                tsume_proof::Proof p;
+                if (!core_.find_proof_at(root_pos, L, p)) {
+                    core_.store_proof_at(root_pos,
+                                         tsume_dom::site_of(root_pos, core_.attacker()).hand, L,
+                                         static_cast<std::uint64_t>(L));
+                }
+            }
+            plies = L;
+            if (!probe.move.is_none()) move = probe.move;
+            core_.publish_best_plies(plies);
+            any_improved = true;
+        }
+    };
+
+    for (int round = 0; round < kMaxRounds; ++round) {
+        const int sb = core_.shared_best_plies();
+        if (sb > 0 && sb < plies) {
+            const int known = core_.proven_length(root_pos);
+            if (known != kNoLength && known <= sb) plies = known;
+        }
+        if (plies - 2 <= known_no_mate_plies) break;
+        if (Clock::now() >= deadline) break;
+        if (core_.nodes() - start_nodes >= kWorkerShortenBudget) break;
+
+        ResolvedMate probe;
+        probe.plies = plies;
+        probe.move = CompactMove::none();
+        follow_unsettled_line(root_pos, probe, deadline);
+        if (probe.cancelled) {
+            cancelled = true;
+            return any_improved;
+        }
+        if (probe.line.empty()) break;
+        adopt_line(probe);
+
+        const int L = static_cast<int>(probe.line.size());
+        if (L < 5 || L - 2 <= known_no_mate_plies) break;
+        if (core_.is_refuted_at(root_pos, L - 2)) break;
+
+        Position cur = root_pos;
+        std::deque<StateInfo> states;
+        std::vector<CompactMove> line_moves;
+        line_moves.reserve(static_cast<std::size_t>(L));
+        for (int i = 0; i < L; ++i) {
+            const CompactMove cm = CompactMove::from_move(probe.line[static_cast<std::size_t>(i)]);
+            line_moves.push_back(cm);
+            const bool was_attack = (cur.side_to_move() == core_.attacker());
+            cur.do_tsume_move(cm, states.emplace_back(), was_attack);
+        }
+
+        // 並列ストライド局所短縮:
+        // 全ワーカーが主手順上の攻め方ノード t を (idx % w_cnt == w_idx) で分担し、
+        // 主手順以外の別王手 chk だけを直接子局面から小予算プローブして共有置換表へ書き込む。
+        int atk_ordinal = 0;
+        bool found_local_shortcut = false;
+        for (int t = L - 1; t >= 0; --t) {
+            cur.undo_move(line_moves[static_cast<std::size_t>(t)]);
+            states.pop_back();
+            if (cur.side_to_move() != core_.attacker()) continue;
+
+            const int my_ord = atk_ordinal++;
+            if ((my_ord % w_cnt) != w_idx) continue;
+            if (Clock::now() >= deadline) break;
+            if (core_.nodes() - start_nodes >= kWorkerShortenBudget) break;
+
+            const int orig_rem = L - t;
+            if (orig_rem <= 3) continue;
+            if (t == 0 && orig_rem - 2 <= known_no_mate_plies) continue;
+            if (core_.is_refuted_at(cur, orig_rem - 2)) continue;
+
+            const CompactMove main_mv = line_moves[static_cast<std::size_t>(t)];
+            MoveList checks;
+            movegen::generate_moves<GenType::Checks>(cur, checks);
+            if (checks.size() <= 1) continue;
+
+            CompactMove best_alt{};
+            int best_alt_len = orig_rem;
+            tsume_proof::Hand best_alt_child_hand{};
+            for (const CompactMove chk : checks) {
+                if (chk == main_mv) continue;
+                if (t == 0 && core_.is_excluded_root_move(chk)) continue;
+                StateInfo cst;
+                cur.do_tsume_move(chk, cst, true);
+                const int target_child = best_alt_len - 3;
+                if (target_child >= 0 && !core_.is_refuted_at(cur, target_child)) {
+                    tsume_proof::Proof cp;
+                    bool ok = core_.find_proof_at(cur, target_child, cp);
+                    if (!ok && core_.nodes() - start_nodes < kWorkerShortenBudget) {
+                        const CoreRunResult r = core_.run_at(SolveQuery{
+                            &cur, target_child, deadline, false, false, kPerAltBudget, true});
+                        if (r.status == CoreRunResult::Status::Cancelled) {
+                            cur.undo_move(chk);
+                            cancelled = true;
+                            return any_improved;
+                        }
+                        if (r.status == CoreRunResult::Status::Mate) {
+                            ok = core_.find_proof_at(cur, r.plies, cp);
+                        }
+                    }
+                    if (ok && 1 + static_cast<int>(cp.length) < best_alt_len) {
+                        best_alt_len = 1 + static_cast<int>(cp.length);
+                        best_alt = chk;
+                        best_alt_child_hand = cp.hand;
+                    }
+                }
+                cur.undo_move(chk);
+                if (best_alt_len <= 1) break;
+            }
+            if (!best_alt.is_none()) {
+                if (!(t == 0 && core_.has_root_exclusions())) {
+                    const tsume_proof::Hand aph =
+                        tsume_dom::compute_attack_proof_hand(cur, best_alt, best_alt_child_hand);
+                    core_.store_proof_at(cur, aph, best_alt_len,
+                                         static_cast<std::uint64_t>(best_alt_len));
+                }
+                if (t == 0) move = best_alt;
+                found_local_shortcut = true;
+            }
+        }
+
+        ResolvedMate stitched;
+        stitched.plies = plies;
+        stitched.move = CompactMove::none();
+        follow_unsettled_line(root_pos, stitched, deadline);
+        if (stitched.cancelled) {
+            cancelled = true;
+            return any_improved;
+        }
+        const int before = plies;
+        if (!stitched.line.empty()) adopt_line(stitched);
+        if (plies >= before && !found_local_shortcut) break;
+    }
+
+    return any_improved;
+}
+
 Settled ShortestLineResolver::settle_attack(const Position& pos, int& plies, CompactMove& move,
                                             Clock::time_point deadline, int known_no_mate_plies) {
+    bool shorten_cancelled = false;
+    shorten_proven_line(pos, plies, move, deadline, known_no_mate_plies, shorten_cancelled);
+    if (shorten_cancelled) return Settled::Cancelled;
+
     Settled settled = Settled::Exact;
     while (plies > 1 && plies - 2 > known_no_mate_plies) {
         const CoreRunResult shorter =
@@ -371,6 +531,16 @@ Settled ShortestLineResolver::settle_attack(const Position& pos, int& plies, Com
         if (shorter.status == CoreRunResult::Status::TooLong ||
             shorter.status == CoreRunResult::Status::NoMate) {
             break;
+        }
+        if (shorter.status == CoreRunResult::Status::Unknown && core_.root_bound_tightened()) {
+            const int shared_best = core_.shared_best_plies();
+            if (shared_best > 0 && shared_best < plies) {
+                const int known = core_.proven_length(pos);
+                if (known != kNoLength && known <= shared_best) {
+                    plies = known;
+                    continue;
+                }
+            }
         }
         if (shorter.status != CoreRunResult::Status::Mate) {
             settled = shorter.status == CoreRunResult::Status::Cancelled ? Settled::Cancelled

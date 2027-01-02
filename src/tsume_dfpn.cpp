@@ -100,7 +100,19 @@ TsumeDfpnSearch::TableLimits TsumeDfpnSearch::TableLimits::for_memory_mb(std::si
         std::min(tsume_proof::kInitialEstimateBuckets, limits.max_estimate_buckets);
     limits.initial_path_disproof_slots =
         std::min(tsume_proof::kInitialPathDisproofSlots, limits.max_path_disproof_slots);
+    limits.memory_budget_bytes = static_cast<std::size_t>(budget);
     return limits;
+}
+
+std::size_t TsumeDfpnSearch::TableLimits::recommended_board_buckets() const {
+    using UBT = tsume_proof::UnifiedBoardTable;
+    if (verdict_slots <= 1024 && max_refutation_slots == 0) {
+        return std::max<std::size_t>(UBT::kMinBuckets, verdict_slots / 4);
+    }
+    const std::size_t budget =
+        memory_budget_bytes > 0 ? memory_budget_bytes : max_memory_bytes();
+    const std::size_t table_bytes = (budget / 100ULL) * 88ULL + ((budget % 100ULL) * 88ULL) / 100ULL;
+    return std::max<std::size_t>(UBT::kMinBuckets, table_bytes / UBT::kBucketBytes);
 }
 
 std::size_t TsumeDfpnSearch::TableLimits::max_memory_bytes() const {
@@ -117,9 +129,12 @@ std::size_t TsumeDfpnSearch::TableLimits::max_memory_bytes() const {
 }
 
 TsumeDfpnSearch::TsumeDfpnSearch(TableLimits limits, bool local_conclusions_enabled)
-    : table_(limits.verdict_slots, limits.initial_slots, limits.initial_estimate_buckets,
+    : limits_(limits),
+      local_conclusions_enabled_(local_conclusions_enabled),
+      table_(limits.verdict_slots, limits.initial_slots,
+             tsume_proof::kMinSlots,
              limits.initial_path_disproof_slots) {
-    table_.set_local_conclusions_enabled(local_conclusions_enabled);
+    table_.set_local_conclusions_enabled(false);
     table_.set_proof_limits(limits.max_proof_slots, limits.max_proofs);
     if (limits.max_refutation_slots > 0 || limits.max_refutations > 0) {
         const std::size_t ref_slots =
@@ -129,6 +144,14 @@ TsumeDfpnSearch::TsumeDfpnSearch(TableLimits limits, bool local_conclusions_enab
     }
     table_.set_estimate_max_buckets(limits.max_estimate_buckets);
     table_.set_path_disproof_max_slots(limits.max_path_disproof_slots);
+}
+
+void TsumeDfpnSearch::ensure_local_board_table() {
+    if (!local_conclusions_enabled_) return;
+    if (board_table_ && board_table_->is_configured()) return;
+    table_.set_local_conclusions_enabled(false);
+    if (!board_table_) board_table_ = std::make_unique<tsume_proof::UnifiedBoardTable>();
+    board_table_->configure_buckets(limits_.recommended_board_buckets());
 }
 
 TsumeDfpnSearch::TableLimits TsumeDfpnSearch::table_limits() const {
@@ -145,11 +168,13 @@ TsumeDfpnSearch::TableLimits TsumeDfpnSearch::table_limits() const {
 
 void TsumeDfpnSearch::reset_conclusions() {
     table_.begin_search(false);
+    if (board_table_ && board_table_->is_configured()) board_table_->begin_search(false);
 }
 
 int TsumeDfpnSearch::seed_main_line_proofs(const Position& start_pos, Color attacker,
                                            const std::vector<Move>& pv) {
     if (!table_.is_initialized()) table_.begin_search(false);
+    ensure_local_board_table();
     Position cur = start_pos;
     std::deque<StateInfo> states;
     const int total_plies = static_cast<int>(pv.size());
@@ -159,9 +184,13 @@ int TsumeDfpnSearch::seed_main_line_proofs(const Position& start_pos, Color atta
         const int rem = total_plies - t;
         if (rem > 0) {
             bool stored_new = false;
-            if (table_.store_proof(site, site.hand, rem, &stored_new,
-                                   static_cast<std::uint64_t>(rem) + 1) &&
-                stored_new) {
+            const bool ok = (board_table_ && board_table_->is_configured())
+                                ? board_table_->store_proof(site, site.hand, rem,
+                                                            static_cast<std::uint64_t>(rem) + 1,
+                                                            &stored_new)
+                                : table_.store_proof(site, site.hand, rem, &stored_new,
+                                                     static_cast<std::uint64_t>(rem) + 1);
+            if (ok && stored_new) {
                 ++seeded;
             }
         }
@@ -225,6 +254,7 @@ TsumeDfpnSearch::Result TsumeDfpnSearch::solve_with_stops(const Position& positi
     obs.shared_best_plies = options_.shared_best_plies;
     obs.congestion = options_.congestion;
     obs.shared_store = options_.shared_store;
+    obs.board_table = options_.board_table;
 
     return solve_request(position, attacker, cfg, req, obs);
 }
@@ -240,7 +270,19 @@ TsumeDfpnSearch::Result TsumeDfpnSearch::solve_request(const Position& position,
         return cancelled;
     }
 
-    DfpnCore core(table_, workspace_, config, request, observer, position, attacker);
+    SolveObserver effective_observer = observer;
+    bool owns_board_table = false;
+    if (effective_observer.board_table == nullptr && effective_observer.shared_store == nullptr &&
+        local_conclusions_enabled_) {
+        ensure_local_board_table();
+        if (board_table_ && board_table_->is_configured()) {
+            board_table_->begin_search(config.keep_conclusions_across_solves);
+            effective_observer.board_table = board_table_.get();
+            owns_board_table = true;
+        }
+    }
+
+    DfpnCore core(table_, workspace_, config, request, effective_observer, position, attacker);
 
     const Clock::time_point start = Clock::now();
     const Clock::time_point deadline =
@@ -358,7 +400,9 @@ TsumeDfpnSearch::Result TsumeDfpnSearch::solve_request(const Position& position,
         }
     }
     result.nodes = core.nodes();
-    result.discarded_verdicts = core.discarded_verdicts();
+    result.discarded_verdicts =
+        core.discarded_verdicts() +
+        ((owns_board_table && board_table_) ? board_table_->discarded_count() : 0);
     return result;
 }
 

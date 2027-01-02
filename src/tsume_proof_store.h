@@ -53,7 +53,7 @@ public:
     int hashfull_permille() const noexcept;
 
 private:
-    static constexpr std::size_t kBloomWords = 32;  // 2048 bit / shard (総計 128 KiB、L2 収容)
+    static constexpr std::size_t kBloomWords = 256;  // 16384 bit / shard (総計 1 MiB、高負荷時の飽和抑制)
     static constexpr std::size_t kBloomBits = kBloomWords * 64;
 
     struct alignas(64) Shard {

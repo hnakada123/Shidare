@@ -36,6 +36,9 @@ public:
     void follow_unsettled_line(const Position& root_pos, ResolvedMate& out, Clock::time_point deadline);
 
 private:
+    bool shorten_proven_line(const Position& root_pos, int& plies, CompactMove& move,
+                             Clock::time_point deadline, int known_no_mate_plies,
+                             bool& cancelled);
     Settled settle_attack(const Position& pos, int& plies, CompactMove& move,
                           Clock::time_point deadline, int known_no_mate_plies);
     Settled settle_defense(const Position& pos, int& plies, CompactMove& move,

@@ -470,6 +470,123 @@ bool has_legal_move(const Position& position) {
     return !moves.empty();
 }
 
+bool find_drop_mate_in_one(const Position& position, CompactMove& out_move) {
+    const Color attacker = position.side_to_move();
+    const Hand hand = position.hand(attacker);
+    if (!hand.has_non_pawn()) return false;
+
+    const Color defender = opposite(attacker);
+    const int ksq = position.find_king(defender);
+    if (ksq < 0) return false;
+    // 攻め方玉に王手がかかっている場合は通常生成へ委ねる
+    if (position.find_king(attacker) >= 0 && position.is_in_check(attacker)) return false;
+
+    const Bitboard occ = position.occupied();
+    const Bitboard empty = ~occ;
+    const Bitboard def_occ = position.color_bb(defender);
+    const Bitboard atk_king_bb = position.piece_bb(attacker, PieceType::King);
+    const Bitboard king_ring = attacks::step_attacks(ksq, PieceType::King, defender);
+    const Bitboard king_escapes_base = king_ring & ~def_occ & ~atk_king_bb;
+    const Bitboard occ_no_king = occ ^ square_bb(ksq);
+
+    // 玉の安全逃げ升は実際に王手打ち候補が存在したときだけ遅延計算する
+    bool escapes_computed = false;
+    Bitboard safe_escapes{};
+    auto ensure_safe_escapes = [&]() noexcept {
+        if (escapes_computed) return;
+        escapes_computed = true;
+        Bitboard kt = king_escapes_base;
+        while (kt.any()) {
+            const int sq = kt.pop_lsb();
+            if (!position.is_square_attacked(sq, attacker, occ_no_king)) safe_escapes.set(sq);
+        }
+    };
+
+    const bool def_hand_empty = position.hand(defender).empty();
+    const auto try_drop = [&](int drop_sq, PieceType pt) -> bool {
+        ensure_safe_escapes();
+        const Bitboard drop_bb = square_bb(drop_sq);
+        const Bitboard occ_after = occ | drop_bb;
+        const Bitboard occ_after_nk = occ_no_king | drop_bb;
+        const Bitboard drop_atk = attacks::attacks_from(drop_sq, pt, attacker, occ_after_nk);
+
+        // 1) 現状の安全逃げ升が 1 つでも残るなら即不詰
+        if ((safe_escapes & ~(drop_atk | drop_bb)).any()) return false;
+
+        // 2) 玉が打った駒を取れるか（隣接打ちなら攻め方の紐が必須）
+        if (king_ring.test(drop_sq) &&
+            !position.is_square_attacked(drop_sq, attacker, occ_after_nk)) {
+            return false;
+        }
+
+        // 3) 駒打ちによって攻め方の既存飛び利きが遮断されて逃げ道が開いていないか確認
+        Bitboard rem_esc = king_escapes_base & ~drop_atk & ~drop_bb;
+        while (rem_esc.any()) {
+            const int sq = rem_esc.pop_lsb();
+            if (!position.is_square_attacked(sq, attacker, occ_after_nk)) return false;
+        }
+
+        // 4) 玉以外の応手（王手駒取り・移動合い・打ち合い）が無いか確認
+        const Bitboard pinned = compute_pinned(position, ksq, defender, occ_after);
+        const Bitboard movers = def_occ & ~pinned & ~square_bb(ksq);
+        if ((position.attackers_to(drop_sq, defender, occ_after) & movers).any()) return false;
+
+        const Bitboard between = attacks::between_bb(ksq, drop_sq);
+        if (between.any()) {
+            Bitboard b = between;
+            while (b.any()) {
+                if ((position.attackers_to(b.pop_lsb(), defender, occ_after) & movers).any()) {
+                    return false;
+                }
+            }
+            if (!def_hand_empty) {
+                const Hand dh = position.hand(defender);
+                const Bitboard def_pawn_files =
+                    dh.count_index(static_cast<int>(PieceType::Pawn)) > 0
+                        ? position.piece_bb(defender, PieceType::Pawn).fill_occupied_files()
+                        : Bitboard{};
+                for (int idx = 1; idx < kHandPieceKinds; ++idx) {
+                    if (dh.count_index(idx) == 0) continue;
+                    const PieceType dp = static_cast<PieceType>(idx);
+                    Bitboard drops = between & attacks::drop_mask(defender, dp);
+                    if (dp == PieceType::Pawn) {
+                        drops &= ~def_pawn_files;
+                        // 打ち歩で合駒できる場合（攻め方に玉がなければ打ち歩詰めになり得ない）
+                        if (drops.any()) {
+                            if (position.find_king(attacker) < 0) return false;
+                            // 攻め方玉ありの稀なケースは安全側で通常生成へ委ねる
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (drops.any()) return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    // 1 手詰みの出現頻度が高い駒種から検査（歩は打ち歩詰めのため除外）
+    static constexpr std::array<PieceType, 6> kDropOrder = {
+        PieceType::Gold,   PieceType::Rook,   PieceType::Bishop,
+        PieceType::Silver, PieceType::Knight, PieceType::Lance,
+    };
+    for (const PieceType pt : kDropOrder) {
+        if (hand.count(pt) == 0) continue;
+        Bitboard targets = empty & attacks::drop_mask(attacker, pt) &
+                           attacks::check_targets(pt, attacker, ksq, occ);
+        // 玉方が持駒を持つ場合、距離 2 以上の遠隔打ちは合駒可能になりやすいため近接優先で検査
+        while (targets.any()) {
+            const int sq = targets.pop_lsb();
+            if (try_drop(sq, pt)) {
+                out_move = CompactMove::make_drop(sq, pt);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool is_legal_move(const Position& position, const Move& move, bool enforce_pawn_drop_mate) {
     const int type_code = static_cast<int>(move.piece);
     if (move.to < 0 || move.to >= kSquareCount || type_code < 1 || type_code > 14) return false;

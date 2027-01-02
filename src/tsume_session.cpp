@@ -489,12 +489,18 @@ TsumeSolution TsumeSession::solve_attack(const Position& position, int time_limi
 
             AttackOutcome outcome;
             const int init_ms = remaining_ms(timed, deadline);
+            // 反復深化は短手数専用のため、長手数問題で CPU コアを延々と奪わないよう上限時間で打ち切る
+            const int iter_cap_ms =
+                (effective_grace_ms > 0) ? std::max(effective_grace_ms, 1500) : 300;
+            const int iter_budget_ms =
+                (init_ms <= 0 || init_ms > iter_cap_ms) ? iter_cap_ms : init_ms;
             TsumeResult res;
             if (init_ms < 0) {
                 res.status = TsumeStatus::Timeout;
             } else {
-                res = iterative_solver_.solve(position, attacker, TsumeSearch::kMaxPlies, init_ms,
-                                              stop, use_threads, &stop_iter, iter_opts);
+                res = iterative_solver_.solve(position, attacker, TsumeSearch::kMaxPlies,
+                                              iter_budget_ms, stop, use_threads, &stop_iter,
+                                              iter_opts);
             }
             std::uint64_t total_nodes = res.nodes;
             outcome.nodes = total_nodes;

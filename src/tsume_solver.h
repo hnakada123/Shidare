@@ -162,7 +162,7 @@ TsumeDfpnPoolPtr create_tsume_dfpn_pool(int threads, std::size_t memory_mb);
 int tsume_dfpn_pool_threads(const TsumeParallelDfpnSearch& pool) noexcept;
 
 // solve_tsume が証明数探索（df-pn）へ割り当てるスレッド数。
-// threads == 1 では単スレッド、threads >= 2 では並列 df-pn（最大 8 スレッド）を使う。
+// threads == 1 では単スレッド、threads >= 2 では並列 df-pn（最大 64 スレッド）を使う。
 int tsume_dfpn_thread_count(int threads);
 
 // 組み込み用途（GUI など）向けのプロセス共有常駐並列 df-pn プールを取得する。

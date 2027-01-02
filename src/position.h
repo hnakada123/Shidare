@@ -185,6 +185,8 @@ public:
     }
     bool is_square_attacked(int square, Color by) const;
     bool is_square_attacked(int square, Color by, const Bitboard& occupied) const;
+    bool is_square_attacked_except(int square, Color by, const Bitboard& occupied,
+                                   int except_sq) const;
     bool has_pawn_on_file(Color color, int col) const;
     const Bitboard& occupied() const { return occupied_; }
     const Bitboard& color_bb(Color color) const {

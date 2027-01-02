@@ -54,7 +54,7 @@ endif()
 # 2 つを同時に動かす解答（tsume_solver.cpp）を含む（shidare_core を PUBLIC 経由で提供）。
 # 名前は組み込み側から見た役割を表す。
 add_library(shidare_tsume STATIC
-    src/tsume.cpp src/tsume_dfpn.cpp src/tsume_dfpn_core.cpp
+    src/tsume.cpp src/tsume_board_table.cpp src/tsume_dfpn.cpp src/tsume_dfpn_core.cpp
     src/tsume_line_resolver.cpp src/tsume_parallel_dfpn.cpp src/tsume_proof_store.cpp
     src/tsume_proof_table.cpp src/tsume_session.cpp src/tsume_solver.cpp)
 target_link_libraries(shidare_tsume PUBLIC shidare_core Threads::Threads)

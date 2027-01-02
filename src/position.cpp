@@ -1269,13 +1269,19 @@ Bitboard Position::aligned_sliders(int square, Color by) const {
 }
 
 Bitboard Position::slider_attackers_to(int square, Color by, const Bitboard& occupied) const {
-    Bitboard candidates = aligned_sliders(square, by);
-    Bitboard attackers;
-    while (candidates.any()) {
-        const int from = candidates.pop_lsb();
-        if ((attacks::between_bb(square, from) & occupied).none()) {
-            attackers.set(from);
-        }
+    const auto& bb = piece_bb_[color_index(by)];
+    Bitboard attackers{};
+    const Bitboard rooks = bb[type_index(PieceType::Rook)] | bb[type_index(PieceType::Dragon)];
+    if ((rooks & attacks::rook_line(square)).any()) {
+        attackers |= rooks & attacks::rook_attacks(square, occupied);
+    }
+    const Bitboard bishops = bb[type_index(PieceType::Bishop)] | bb[type_index(PieceType::Horse)];
+    if ((bishops & attacks::bishop_line(square)).any()) {
+        attackers |= bishops & attacks::bishop_attacks(square, occupied);
+    }
+    const Bitboard lances = bb[type_index(PieceType::Lance)];
+    if ((lances & attacks::lance_line(square, opposite(by))).any()) {
+        attackers |= lances & attacks::lance_attacks(square, opposite(by), occupied);
     }
     return attackers;
 }
@@ -1386,16 +1392,67 @@ bool Position::is_square_attacked(int square, Color by, const Bitboard& occupied
         ((bb[type_index(PieceType::Dragon)] | king) &
          attacks::step_attackers_mask(square, PieceType::Dragon, by));
     if (steps.any()) return true;
-    Bitboard candidates = aligned_sliders(square, by);
-    while (candidates.any()) {
-        const int from = candidates.pop_lsb();
-        if ((attacks::between_bb(square, from) & occupied).none()) return true;
+    const Bitboard rooks = bb[type_index(PieceType::Rook)] | bb[type_index(PieceType::Dragon)];
+    if ((rooks & attacks::rook_line(square)).any() &&
+        (rooks & attacks::rook_attacks(square, occupied)).any()) {
+        return true;
+    }
+    const Bitboard bishops = bb[type_index(PieceType::Bishop)] | bb[type_index(PieceType::Horse)];
+    if ((bishops & attacks::bishop_line(square)).any() &&
+        (bishops & attacks::bishop_attacks(square, occupied)).any()) {
+        return true;
+    }
+    const Bitboard lances = bb[type_index(PieceType::Lance)];
+    if ((lances & attacks::lance_line(square, opposite(by))).any() &&
+        (lances & attacks::lance_attacks(square, opposite(by), occupied)).any()) {
+        return true;
     }
     return false;
 }
 
 bool Position::is_square_attacked(int square, Color by) const {
     return is_square_attacked(square, by, occupied_);
+}
+
+bool Position::is_square_attacked_except(int square, Color by, const Bitboard& occupied,
+                                         int except_sq) const {
+    const Bitboard mask = (except_sq >= 0) ? ~square_bb(except_sq) : Bitboard::all();
+    const int c = color_index(by);
+    const auto& bb = piece_bb_[c];
+    const Bitboard golds =
+        bb[type_index(PieceType::Gold)] | bb[type_index(PieceType::ProPawn)] |
+        bb[type_index(PieceType::ProLance)] | bb[type_index(PieceType::ProKnight)] |
+        bb[type_index(PieceType::ProSilver)];
+    const Bitboard king = bb[type_index(PieceType::King)];
+    const Bitboard steps =
+        ((bb[type_index(PieceType::Pawn)] & attacks::step_attackers_mask(square, PieceType::Pawn, by)) |
+         (bb[type_index(PieceType::Knight)] & attacks::step_attackers_mask(square, PieceType::Knight, by)) |
+         (bb[type_index(PieceType::Silver)] & attacks::step_attackers_mask(square, PieceType::Silver, by)) |
+         (golds & attacks::step_attackers_mask(square, PieceType::Gold, by)) |
+         ((bb[type_index(PieceType::Horse)] | king) &
+          attacks::step_attackers_mask(square, PieceType::Horse, by)) |
+         ((bb[type_index(PieceType::Dragon)] | king) &
+          attacks::step_attackers_mask(square, PieceType::Dragon, by))) &
+        mask;
+    if (steps.any()) return true;
+    const Bitboard rooks =
+        (bb[type_index(PieceType::Rook)] | bb[type_index(PieceType::Dragon)]) & mask;
+    if ((rooks & attacks::rook_line(square)).any() &&
+        (rooks & attacks::rook_attacks(square, occupied)).any()) {
+        return true;
+    }
+    const Bitboard bishops =
+        (bb[type_index(PieceType::Bishop)] | bb[type_index(PieceType::Horse)]) & mask;
+    if ((bishops & attacks::bishop_line(square)).any() &&
+        (bishops & attacks::bishop_attacks(square, occupied)).any()) {
+        return true;
+    }
+    const Bitboard lances = bb[type_index(PieceType::Lance)] & mask;
+    if ((lances & attacks::lance_line(square, opposite(by))).any() &&
+        (lances & attacks::lance_attacks(square, opposite(by), occupied)).any()) {
+        return true;
+    }
+    return false;
 }
 
 bool Position::has_pawn_on_file(Color color, int col) const {

@@ -585,6 +585,7 @@ void PathDisproofTable::prepare(std::size_t initial_slots) {
         slots_.assign(init_size, Slot{});
         generation_ = 1;
         used_ = 0;
+        bloom_.fill(0);
         return;
     }
     clear();
@@ -597,6 +598,7 @@ void PathDisproofTable::clear() {
     }
     if (used_ == 0) return;
     used_ = 0;
+    bloom_.fill(0);
     if (generation_ == std::numeric_limits<std::uint32_t>::max()) {
         for (Slot& slot : slots_) slot.gen = 0;
         generation_ = 1;
@@ -606,7 +608,7 @@ void PathDisproofTable::clear() {
 }
 
 const PathDisproof* PathDisproofTable::find(std::uint64_t key) const noexcept {
-    if (used_ == 0 || slots_.empty()) return nullptr;
+    if (used_ == 0 || slots_.empty() || !maybe_contains(key)) return nullptr;
     const std::size_t mask = slots_.size() - 1;
     for (std::size_t i = static_cast<std::size_t>(key) & mask;; i = (i + 1) & mask) {
         const Slot& slot = slots_[i];
@@ -642,10 +644,12 @@ void PathDisproofTable::insert_in_current(std::uint64_t key, const PathDisproof&
             slot.value = entry;
             slot.gen = generation_;
             ++used_;
+            mark_bloom(key);
             return;
         }
         if (slot.key == key) {
             slot.value = entry;
+            mark_bloom(key);
             return;
         }
     }

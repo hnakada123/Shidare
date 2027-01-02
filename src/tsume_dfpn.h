@@ -3,6 +3,7 @@
 // 証明数探索（df-pn）による、王手の連続で詰むか・詰まないかの判定。
 
 #include "position.h"
+#include "tsume_board_table.h"
 #include "tsume_dfpn_core.h"
 #include "tsume_proof_shared.h"
 #include "tsume_proof_store.h"
@@ -70,11 +71,15 @@ public:
         std::size_t initial_slots = tsume_proof::kInitialSlots;
         std::size_t initial_estimate_buckets = tsume_proof::kInitialEstimateBuckets;
         std::size_t initial_path_disproof_slots = tsume_proof::kInitialPathDisproofSlots;
+        // for_memory_mb() で指定された生の総メモリ予算（バイト）。0 のときは max_memory_bytes() を使う
+        std::size_t memory_budget_bytes = 0;
 
         // メモリ予算（MB、1〜65536）から sizeof(...) ベースで各テーブルの上限を単調算出する
         static TableLimits for_memory_mb(std::size_t memory_mb);
         // すべての表が最大まで成長したときの理論メモリ量（バイト）
         std::size_t max_memory_bytes() const;
+        // 統合共有置換表（UnifiedBoardTable）に割り当てる推奨バケット数を算出する
+        std::size_t recommended_board_buckets() const;
     };
 
     // 公開互換の探索動作オプション（内部的には DfpnConfig / SolveRequest / SolveObserver へ分離される）
@@ -97,7 +102,8 @@ public:
         std::atomic<int>* shared_best_plies = nullptr;
         tsume_proof::CongestionTable* congestion = nullptr;
         tsume_proof::SharedProofStore* shared_store = nullptr;
-        int pigou_depth_limit = 12;
+        tsume_proof::UnifiedBoardTable* board_table = nullptr;
+        int pigou_depth_limit = 64;
         std::uint32_t pigou_mult = 2;
         std::uint32_t pigou_add = 4;
     };
@@ -140,8 +146,13 @@ public:
                          const tsume_internal::SolveObserver& observer);
 
 private:
+    void ensure_local_board_table();
+
     SearchOptions options_;
+    TableLimits limits_{};
+    bool local_conclusions_enabled_ = true;
     tsume_proof::ProofTable table_;
+    std::unique_ptr<tsume_proof::UnifiedBoardTable> board_table_;
     tsume_internal::DfpnWorkspace workspace_;
     std::uint64_t node_limit_ = 0;
     bool use_learned_order_ = false;
