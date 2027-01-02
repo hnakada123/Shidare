@@ -2,6 +2,7 @@
 
 #include "tsume_dfpn_core.h"
 
+#include "attacks.h"
 #include "movegen.h"
 #include "tsume_dominance.h"
 #include "tsume_ordering.h"
@@ -32,9 +33,29 @@ using tsume_proof::Site;
 using tsume_proof::Verdict;
 
 constexpr std::uint32_t kDropWeight = 4;
+constexpr std::uint32_t kMaxFinite = kInfinite - 1;  // 有限 pn/dn 飽和上限（kInfinite との混同を防止）
 constexpr std::size_t kEagerLastChecks = 8;
 
 const Dependencies kEmptyDeps{};
+
+inline int sacrifice_penalty(PieceType pt) noexcept {
+    switch (pt) {
+        case PieceType::Rook:
+        case PieceType::Dragon:
+        case PieceType::Bishop:
+        case PieceType::Horse:
+            return 3;
+        case PieceType::Gold:
+        case PieceType::Silver:
+        case PieceType::ProPawn:
+        case PieceType::ProLance:
+        case PieceType::ProKnight:
+        case PieceType::ProSilver:
+            return 2;
+        default:
+            return 1;
+    }
+}
 
 std::uint64_t tie_hash(std::uint64_t key, std::uint64_t seed) noexcept {
     std::uint64_t x = key ^ seed;
@@ -52,7 +73,7 @@ std::uint64_t child_selection_cost(const ChildNode& child, bool attack, Numbers 
     if (!use_pigou) return value;
     const std::uint32_t limit_val = attack ? limit.pn : limit.dn;
     if (value >= limit_val) {
-        return std::uint64_t{kInfinite} * 8ULL + value;
+        return (std::uint64_t{1} << 62) + value;
     }
     if (value > 0 && value < kInfinite) {
         if (const std::uint32_t active = congestion->load(child.key); active > 0) {
@@ -95,7 +116,7 @@ public:
         if (parent.use_pigou && congestion_ != nullptr) {
             congestion_->enter(child_key);
         }
-        pos_.do_move(move, ws_.state_stack.emplace_back());
+        pos_.do_tsume_move(move, ws_.state_stack.emplace_back(), parent.attack);
     }
 
     void ascend_child(VisitFrame& parent) noexcept {
@@ -194,6 +215,12 @@ int DfpnCore::proven_length(const Position& position) const {
         return proof.length;
     }
     return kNoLength;
+}
+
+bool DfpnCore::is_refuted_at(const Position& position, int remaining) const {
+    if (remaining < 0) return true;
+    Refutation ref;
+    return find_refutation_copy(tsume_dom::site_of(position, attacker_), remaining, ref);
 }
 
 void DfpnCore::publish_best_plies(int plies) const {
@@ -393,7 +420,7 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
         if (attack && remaining <= 0) {
             result.numbers = {kInfinite, 0};
             result.disproof.limited = true;
-            result.disproof_hand = cur_site.hand;
+            result.disproof_hand = tsume_dom::total_hand(pos_, attacker_);
             has_result = true;
         }
 
@@ -407,10 +434,11 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
             if (!pos_.has_legal_move()) {
                 result = make_leaf_verdict(cur_site, false, remaining, cur_depth);
             } else {
-                store_refutation(cur_site, cur_site.hand, true, remaining, 1);
+                const Hand dh = tsume_dom::defense_timeout_disproof_hand(pos_, attacker_, cur_site.hand);
+                store_refutation(cur_site, dh, true, remaining, 1);
                 result.numbers = {kInfinite, 0};
                 result.disproof.limited = true;
-                result.disproof_hand = cur_site.hand;
+                result.disproof_hand = dh;
             }
             has_result = true;
         }
@@ -439,12 +467,16 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
                 result = make_leaf_verdict(cur_site, attack, remaining, cur_depth);
                 has_result = true;
             } else if (remaining <= 0) {
+                const Hand dh = attack
+                                    ? tsume_dom::total_hand(pos_, attacker_)
+                                    : tsume_dom::defense_timeout_disproof_hand(pos_, attacker_,
+                                                                               cur_site.hand);
                 if (!(cur_depth == 0 && active_root_exclusions())) {
-                    store_refutation(cur_site, cur_site.hand, true, 0, 1);
+                    store_refutation(cur_site, dh, true, 0, 1);
                 }
                 result.numbers = {kInfinite, 0};
                 result.disproof.limited = true;
-                result.disproof_hand = cur_site.hand;
+                result.disproof_hand = dh;
                 has_result = true;
             } else if (cur_depth >= kMaxDepth) {
                 table_.store_estimate(key, estimate_depth(cur_depth), {0, kInfinite});
@@ -534,15 +566,20 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
                 child_limit.pn = std::min(frame.limit.pn,
                                           frame.use_pigou ? std::max(until_second, min_prog) : until_second);
                 child_limit.dn =
-                    saturated(std::uint64_t{frame.limit.dn} - numbers.dn + current.best_numbers.dn,
-                              kInfinite);
+                    frame.limit.dn >= kInfinite
+                        ? kInfinite
+                        : saturated(std::uint64_t{frame.limit.dn} - numbers.dn + current.best_numbers.dn,
+                                    kInfinite);
             } else {
                 const std::uint32_t min_prog = saturated(
                     std::uint64_t{current.best_numbers.dn} + 1 + current.best_numbers.dn / 2,
                     kInfinite);
+                const std::uint64_t s_other =
+                    numbers.pn > current.best_group_pn ? numbers.pn - current.best_group_pn : 0;
                 child_limit.pn =
-                    saturated(std::uint64_t{frame.limit.pn} - numbers.pn + current.best_numbers.pn,
-                              kInfinite);
+                    frame.limit.pn >= kInfinite
+                        ? kInfinite
+                        : saturated(std::uint64_t{frame.limit.pn} - s_other, kInfinite);
                 child_limit.dn = std::min(frame.limit.dn,
                                           frame.use_pigou ? std::max(until_second, min_prog) : until_second);
             }
@@ -596,6 +633,8 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
                              attack && !last_check && move_count > 1 && def_king_sq >= 0;
     int highest_priority = std::numeric_limits<int>::min();
 
+    Bitboard drop_tested{};
+    Bitboard drop_guarded{};
     std::size_t actual_count = move_count;
     for (std::size_t i = 0; i < move_count; ++i) {
         const CompactMove move = ws_.move_scratch[i];
@@ -604,11 +643,14 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
         child = ChildNode{};
         child.move = move;
 
-        StateInfo probe_st;
-        pos_.do_move(move, probe_st);
-        child.key = tsume_dom::key_of(pos_);
-        child.site = tsume_dom::site_after(pos_, attacker_, site, move, captured, attack);
+        std::uint64_t child_pk = 0;
+        std::uint64_t child_bk = 0;
+        pos_.tsume_keys_after(move, child_pk, child_bk);
+        child.key = tsume_dom::key_from_pos_key(child_pk);
+        child.site = tsume_dom::site_after_key(child_bk, attacker_, site, move, captured, attack);
         if (last_check) {
+            StateInfo probe_st;
+            pos_.do_tsume_move(move, probe_st, true);
             const bool mated = judge_after_last_check(child);
             pos_.undo_move(move);
             if (mated) {
@@ -623,7 +665,6 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
         }
         bool prev_est_used = false;
         if (look_up(child, !attack, depth + 1, prev_est_used)) {
-            pos_.undo_move(move);
             if ((attack && child.numbers.pn == 0 && child.length == 0) ||
                 (!attack && child.numbers.dn == 0 &&
                  child.dep_index == ChildNode::kNoDep && !child.limited())) {
@@ -632,16 +673,82 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
             }
             continue;
         }
-        pos_.undo_move(move);
 
         if (!prev_est_used) {
+            if (attack && def_king_sq >= 0) {
+                // 未訪問の王手子ノードに対して df-pn+ 初期 (pn, dn) と 1 手詰み即時判定を行う
+                StateInfo probe_st;
+                pos_.do_tsume_move(move, probe_st, true);
+                const Bitboard checkers = pos_.state()->checkers;
+                Bitboard king_targets = attacks::step_attacks(def_king_sq, PieceType::King, defender) &
+                                        ~pos_.color_bb(defender) &
+                                        ~pos_.piece_bb(attacker_, PieceType::King);
+                const Bitboard occ_no_king = pos_.occupied() ^ square_bb(def_king_sq);
+                int king_escapes = 0;
+                while (king_targets.any()) {
+                    const int to_sq = king_targets.pop_lsb();
+                    if (!pos_.is_square_attacked(to_sq, attacker_, occ_no_king)) ++king_escapes;
+                }
+                if (king_escapes == 0 &&
+                    !movegen::has_non_king_evasion(pos_, def_king_sq, checkers, true)) {
+                    child.numbers = {0, kInfinite};
+                    child.length = 0;
+                    child.conclusion_hand =
+                        tsume_dom::with_defender_limits(pos_, attacker_, Hand{}, child.site.hand);
+                    pos_.undo_move(move);
+                    actual_count = i + 1;
+                    break;
+                }
+                int non_king_ev = 0;
+                bool can_drop_interpose = false;
+                if (!checkers.more_than_one() && checkers.any()) {
+                    const int chk = checkers.lsb();
+                    const Bitboard caps = pos_.attackers_to(chk, defender) & ~square_bb(def_king_sq);
+                    non_king_ev = static_cast<int>(caps.count());
+                    const Bitboard between = attacks::between_bb(def_king_sq, chk);
+                    if (between.any() && !pos_.hand(defender).empty()) {
+                        can_drop_interpose = true;
+                    }
+                }
+                int pn = std::max(1, king_escapes + non_king_ev + (can_drop_interpose ? 1 : 0));
+                if ((king_escapes > 0 || non_king_ev > 0) &&
+                    !pos_.is_square_attacked(move.to(), attacker_)) {
+                    const PieceType landed = move.is_promote() ? promote(move.piece()) : move.piece();
+                    pn += sacrifice_penalty(landed);
+                    if (config_.attack_pn_variant == 2) ++pn;
+                }
+                if (config_.attack_pn_variant == 1 && king_escapes >= 2) {
+                    ++pn;
+                }
+                if (move.is_drop()) {
+                    const int cheb = std::max(std::abs(square_row(move.to()) - king_row),
+                                              std::abs(square_col(move.to()) - king_col));
+                    if (cheb >= 2) pn += (config_.attack_pn_variant == 3 ? 1 : 2);
+                }
+                child.numbers.pn = static_cast<std::uint32_t>(std::max(1, pn));
+                child.numbers.dn =
+                    (config_.attack_pn_variant != 3 && king_escapes == 0 && non_king_ev <= 1 &&
+                     !can_drop_interpose)
+                        ? 2
+                        : 1;
+                pos_.undo_move(move);
+                continue;
+            }
             if (!attack) {
                 if (move.is_drop()) {
+                    const int to_sq = move.to();
                     std::uint32_t dn =
-                        1 + kDropWeight * static_cast<std::uint32_t>(tsume_dom::hand_kind(move.piece()));
-                    if (config_.unguarded_drop_penalty > 0 &&
-                        !pos_.is_square_attacked(move.to(), defender)) {
-                        dn += config_.unguarded_drop_penalty;
+                        2 + kDropWeight * static_cast<std::uint32_t>(tsume_dom::hand_kind(move.piece()));
+                    if (config_.unguarded_drop_penalty > 0) {
+                        if (!drop_tested.test(to_sq)) {
+                            drop_tested.set(to_sq);
+                            if (pos_.is_square_attacked(to_sq, defender)) {
+                                drop_guarded.set(to_sq);
+                            }
+                        }
+                        if (!drop_guarded.test(to_sq)) {
+                            dn += config_.unguarded_drop_penalty * 2;
+                        }
                     }
                     child.numbers.dn = dn;
                 } else if (captured == 0 && def_king_sq >= 0 && move.from() != def_king_sq) {
@@ -682,7 +789,9 @@ bool DfpnCore::judge_after_last_check(ChildNode& child) {
     }
     child.numbers = {kInfinite, 0};
     child.set_limited(!no_legal);
-    child.conclusion_hand = child.site.hand;
+    child.conclusion_hand =
+        no_legal ? child.site.hand
+                 : tsume_dom::defense_timeout_disproof_hand(pos_, attacker_, child.site.hand);
     return false;
 }
 
@@ -748,6 +857,16 @@ bool DfpnCore::look_up(ChildNode& child, bool child_attacks, int child_depth, bo
     child.conclusion_hand = child.site.hand;
     if (child_attacks && remaining <= 0) {
         child.set_limited(true);
+        Hand th = tsume_dom::total_hand(pos_, attacker_);
+        if (child.move.is_drop()) {
+            th.remove(tsume_dom::hand_kind(child.move.piece()));
+        } else if (const int cap = pos_.piece_at(child.move.to()); cap != 0) {
+            const PieceType up = unpromote(piece_type(cap));
+            if (static_cast<int>(up) >= 1 && static_cast<int>(up) < kHandPieceKinds) {
+                th.add(tsume_dom::hand_kind(up));
+            }
+        }
+        child.conclusion_hand = th;
         return true;
     }
     if (const int* on_path = table_.on_path().find(child.key)) {
@@ -795,7 +914,7 @@ Tally DfpnCore::tally(const ChildNode* children, std::uint32_t count, bool attac
     std::uint64_t sum_dn = 0;
     std::uint32_t min_pn = kInfinite;
     std::uint32_t min_dn = kInfinite;
-    std::uint64_t best_cost = std::uint64_t{kInfinite} * 16ULL + 1;
+    std::uint64_t best_cost = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t second_cost = best_cost;
     std::uint64_t best_tie = 0;
     bool any_proven = false;
@@ -806,6 +925,13 @@ Tally DfpnCore::tally(const ChildNode* children, std::uint32_t count, bool attac
     const bool rank_checks = config_.use_learned_order && config_.attack_pn_variant == 0 && attack;
     const bool use_pigou = (observer_.congestion != nullptr && depth <= config_.pigou_depth_limit);
 
+    // 玉方 AND ノードの同一升への複数合駒打ち（歩合・香合・桂合など）の pn 二重計上を抑えるため、
+    // 同一升への打ち合いはグループ最大 pn のみを加算し、通常手（玉移動・駒取り・移動合）は従来通り総和する。
+    std::uint8_t drop_sq[8];
+    std::uint32_t drop_max[8];
+    std::uint32_t drop_groups = 0;
+    std::uint64_t nondrop_sum_pn = 0;
+
     for (std::uint32_t i = 0; i < count; ++i) {
         const ChildNode& child = children[i];
         const Numbers numbers = child.numbers;
@@ -814,6 +940,29 @@ Tally DfpnCore::tally(const ChildNode* children, std::uint32_t count, bool attac
         sum_dn += numbers.dn;
         min_pn = std::min(min_pn, numbers.pn);
         min_dn = std::min(min_dn, numbers.dn);
+        if (!attack && numbers.pn > 0) {
+            if (child.move.is_drop()) {
+                const std::uint8_t to = static_cast<std::uint8_t>(child.move.to());
+                std::uint32_t g = 0;
+                for (; g < drop_groups; ++g) {
+                    if (drop_sq[g] == to) {
+                        if (numbers.pn > drop_max[g]) drop_max[g] = numbers.pn;
+                        break;
+                    }
+                }
+                if (g == drop_groups) {
+                    if (drop_groups < 8) {
+                        drop_sq[drop_groups] = to;
+                        drop_max[drop_groups] = numbers.pn;
+                        ++drop_groups;
+                    } else {
+                        nondrop_sum_pn += numbers.pn;
+                    }
+                }
+            } else {
+                nondrop_sum_pn += numbers.pn;
+            }
+        }
         if (numbers.pn == 0) {
             if (!any_proven || length < shortest) {
                 shortest = length;
@@ -876,9 +1025,29 @@ Tally DfpnCore::tally(const ChildNode* children, std::uint32_t count, bool attac
             second_cost = cost;
         }
     }
-    result.second = static_cast<std::uint32_t>(std::min<std::uint64_t>(second_cost, kInfinite + 1));
-    result.numbers = attack ? Numbers{min_pn, saturated(sum_dn, kInfinite)}
-                            : Numbers{saturated(sum_pn, kInfinite), min_dn};
+    result.second = static_cast<std::uint32_t>(std::min<std::uint64_t>(second_cost, kInfinite));
+    const std::uint32_t agg_dn = any_proven ? kInfinite : saturated(sum_dn, kMaxFinite);
+    std::uint32_t agg_pn = any_disproven ? kInfinite : saturated(sum_pn, kMaxFinite);
+    result.best_group_pn = result.best_numbers.pn;
+    if (!attack) {
+        if (any_disproven) {
+            agg_pn = kInfinite;
+        } else {
+            std::uint64_t gsum = nondrop_sum_pn;
+            for (std::uint32_t g = 0; g < drop_groups; ++g) gsum += drop_max[g];
+            agg_pn = saturated(gsum, kMaxFinite);
+            if (count > 0 && children[result.best].move.is_drop()) {
+                const std::uint8_t bto = static_cast<std::uint8_t>(children[result.best].move.to());
+                for (std::uint32_t g = 0; g < drop_groups; ++g) {
+                    if (drop_sq[g] == bto) {
+                        result.best_group_pn = drop_max[g];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    result.numbers = attack ? Numbers{min_pn, agg_dn} : Numbers{agg_pn, min_dn};
     result.length = std::min<int>(kAssumedLength, 1 + (attack ? shortest : longest));
     return result;
 }

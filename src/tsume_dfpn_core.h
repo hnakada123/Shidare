@@ -163,6 +163,7 @@ struct Tally {
     tsume_proof::Numbers numbers{};
     std::uint32_t best = 0;
     tsume_proof::Numbers best_numbers{};
+    std::uint32_t best_group_pn = 0;  // AND ノード同升合駒グループ最大 pn（通常手は best_numbers.pn）
     std::uint32_t second = 0;
     int length = 0;
     std::uint32_t shortest = 0;
@@ -182,6 +183,7 @@ public:
     CoreRunResult run_at(const SolveQuery& query);
 
     int proven_length(const Position& position) const;
+    bool is_refuted_at(const Position& position, int remaining) const;
     void publish_best_plies(int plies) const;
     void flush_live_nodes();
 
@@ -198,7 +200,13 @@ public:
 
 private:
     int remaining_at(int depth) const noexcept { return max_plies_ - depth; }
-    int estimate_depth(int depth) const noexcept { return max_plies_ == tsume_proof::kUnlimited ? 0 : depth; }
+    // 無制限探索は 0、有界探索は終盤（残り 16 手未満）のみ厳密残り手数で区別し、
+    // 深層（残り 16 手以上）を共有して超長編の EstimateTable 断片化を防ぐ。
+    int estimate_depth(int depth) const noexcept {
+        if (max_plies_ == tsume_proof::kUnlimited) return 0;
+        const int rem = remaining_at(depth);
+        return rem < 16 ? std::max(0, rem) : 16;
+    }
     bool active_root_exclusions() const noexcept { return apply_root_exclusions_ && !excluded_root_moves_.empty(); }
 
     bool node_limit_reached() const noexcept;

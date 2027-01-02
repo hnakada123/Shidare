@@ -2,6 +2,7 @@
 
 // テンプレート特殊化によるスタック合法手生成・打ち歩詰め判定・応手有無判定・単手合法性検証。
 
+#include "bitboard.h"
 #include "types.h"
 
 namespace shogi {
@@ -29,6 +30,10 @@ bool is_pawn_drop_mate(const Position& position, int drop_sq);
 
 // 王手を受けている手番側に合法な応手があるか（指し手を列挙せずに判定）。
 bool has_evasion(const Position& position, int king_square, bool allow_drops);
+
+// 玉移動以外の合法な王手回避手（王手駒取り・移動合い・打ち合い）があるかを既知 checkers から判定。
+bool has_non_king_evasion(const Position& position, int king_square, const Bitboard& checkers,
+                          bool allow_drops);
 
 // 手番側に 1 手でも合法手があるか。
 bool has_legal_move(const Position& position);

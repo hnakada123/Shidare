@@ -176,7 +176,7 @@ void generate_king_moves(const Position& position,
     const Bitboard occ_no_king = position.occupied() ^ square_bb(from);
     while (targets.any()) {
         const int to = targets.pop_lsb();
-        if (position.attackers_to(to, enemy, occ_no_king).any()) continue;
+        if (position.is_square_attacked(to, enemy, occ_no_king)) continue;
         const CompactMove m = CompactMove::make_move(from, to, PieceType::King, false);
         if (direct_checks || should_keep<Type>(position, m, ctx.in_check)) {
             moves.push_back(m);
@@ -366,7 +366,7 @@ bool is_pawn_drop_mate(const Position& position, int drop_sq) {
     while (king_targets.any()) {
         const int to = king_targets.pop_lsb();
         if (to != drop_sq && pawn_atk.test(to)) continue;
-        if (position.attackers_to(to, attacker, occ_no_king).none()) return false;
+        if (!position.is_square_attacked(to, attacker, occ_no_king)) return false;
     }
 
     // 2. 両王手（不正局面で元から王手 + 歩打ち）は玉以外で応じられない。
@@ -393,23 +393,12 @@ bool is_pawn_drop_mate(const Position& position, int drop_sq) {
     return true;
 }
 
-bool has_evasion(const Position& position, int king_square, bool allow_drops) {
-    const Color color = position.side_to_move();
-    const Color enemy = opposite(color);
-
-    Bitboard king_targets = attacks::step_attacks(king_square, PieceType::King, color) &
-                            ~position.color_bb(color) &
-                            ~position.piece_bb(enemy, PieceType::King);
-    const Bitboard occ_no_king = position.occupied() ^ square_bb(king_square);
-    while (king_targets.any()) {
-        const int to = king_targets.pop_lsb();
-        if (position.attackers_to(to, enemy, occ_no_king).none()) return true;
-    }
-
-    const Bitboard checkers = position.attackers_to(king_square, enemy);
+bool has_non_king_evasion(const Position& position, int king_square, const Bitboard& checkers,
+                          bool allow_drops) {
     if (checkers.none()) return true;
     if (checkers.more_than_one()) return false;
 
+    const Color color = position.side_to_move();
     const int checker = checkers.lsb();
     if (piece_type(position.piece_at(checker)) == PieceType::King) return false;
 
@@ -448,6 +437,27 @@ bool has_evasion(const Position& position, int king_square, bool allow_drops) {
         if (drops.any()) return true;
     }
     return false;
+}
+
+bool has_evasion(const Position& position, int king_square, bool allow_drops) {
+    const Color color = position.side_to_move();
+    const Color enemy = opposite(color);
+
+    Bitboard king_targets = attacks::step_attacks(king_square, PieceType::King, color) &
+                            ~position.color_bb(color) &
+                            ~position.piece_bb(enemy, PieceType::King);
+    const Bitboard occ_no_king = position.occupied() ^ square_bb(king_square);
+    while (king_targets.any()) {
+        const int to = king_targets.pop_lsb();
+        if (!position.is_square_attacked(to, enemy, occ_no_king)) return true;
+    }
+
+    const StateInfo* st = position.state();
+    const Bitboard checkers =
+        (st != nullptr && st->checkers_valid && static_cast<Color>(st->side_to_move) == color)
+            ? st->checkers
+            : position.attackers_to(king_square, enemy);
+    return has_non_king_evasion(position, king_square, checkers, allow_drops);
 }
 
 bool has_legal_move(const Position& position) {
@@ -502,7 +512,7 @@ bool is_legal_move(const Position& position, const Move& move, bool enforce_pawn
         if (move.piece == PieceType::King) {
             if (move.from != position.find_king(color)) return false;
             const Bitboard without_king = position.occupied() ^ square_bb(move.from);
-            return position.attackers_to(move.to, enemy, without_king).none();
+            return !position.is_square_attacked(move.to, enemy, without_king);
         }
     }
 

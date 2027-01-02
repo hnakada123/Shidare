@@ -48,7 +48,8 @@ void ShortestLineResolver::follow_line(const Position& root_pos, ResolvedMate& o
     while (plies > 0) {
         if (move.is_none()) return;
         line.push_back(move.to_move());
-        cur.do_move(move, states.emplace_back());
+        const bool was_attack = (cur.side_to_move() == core_.attacker());
+        cur.do_tsume_move(move, states.emplace_back(), was_attack);
         if (--plies <= 0) break;
         if (cur.side_to_move() == core_.attacker()) {
             const Settled found = ensure_mating_move(cur, plies, move, deadline, false);
@@ -56,10 +57,70 @@ void ShortestLineResolver::follow_line(const Position& root_pos, ResolvedMate& o
             if (found != Settled::Exact) return;
             continue;
         }
-        int length = plies;
-        const Settled settled = settle_defense(cur, length, move, deadline);
-        if (settled == Settled::Cancelled) out.cancelled = true;
-        if (settled != Settled::Exact || length != plies) return;
+        // cur は厳密最短手数 == plies（偶数 >= 2）の玉方ノード。
+        // 1) 応手が 1 手または残り 2 手なら即決定。
+        // 2) 既に (plies - 3) 手不詰が証明済みの応手があれば O(1) で最適応手確定。
+        // 3) 証明上界が (plies - 3) を超え得る候補が 1 つだけなら数学的帰納法によりそれが唯一最適。
+        // 4) 複数候補が残る場合のみ run_at(plies - 3) で判定する。
+        MoveList replies;
+        movegen::generate_moves<GenType::All>(cur, replies);
+        if (replies.empty()) return;
+        if (replies.size() == 1 || plies <= 2) {
+            move = replies[0];
+            continue;
+        }
+        CompactMove chosen{};
+        std::vector<CompactMove> candidates;
+        candidates.reserve(replies.size());
+        const int ref_bound = plies - 3;
+        for (const CompactMove reply : replies) {
+            StateInfo st;
+            cur.do_tsume_move(reply, st, false);
+            if (core_.is_refuted_at(cur, ref_bound)) {
+                cur.undo_move(reply);
+                chosen = reply;
+                break;
+            }
+            const int len = core_.proven_length(cur);
+            cur.undo_move(reply);
+            if (len == kNoLength || len > ref_bound) {
+                candidates.push_back(reply);
+            }
+        }
+        if (!chosen.is_none()) {
+            move = chosen;
+            continue;
+        }
+        if (candidates.size() == 1) {
+            move = candidates[0];
+            continue;
+        }
+        for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+            if (idx + 1 == candidates.size()) {
+                chosen = candidates[idx];
+                break;
+            }
+            const CompactMove reply = candidates[idx];
+            StateInfo st;
+            cur.do_tsume_move(reply, st, false);
+            const CoreRunResult shorter =
+                core_.run_at(SolveQuery{&cur, ref_bound, deadline, false, false});
+            cur.undo_move(reply);
+            if (shorter.status == CoreRunResult::Status::Cancelled) {
+                out.cancelled = true;
+                return;
+            }
+            if (shorter.status == CoreRunResult::Status::TooLong ||
+                shorter.status == CoreRunResult::Status::NoMate) {
+                chosen = reply;
+                break;
+            }
+            if (shorter.status != CoreRunResult::Status::Mate) {
+                return;
+            }
+        }
+        if (chosen.is_none()) return;
+        move = chosen;
     }
     out.line = std::move(line);
 }
@@ -357,7 +418,11 @@ Settled ShortestLineResolver::settle_defense(const Position& pos, int& plies, Co
         plies = 1 + lengths[longest];
         if (lengths[longest] <= 1) return Settled::Exact;
         StateInfo st;
-        cur.do_move(replies[longest], st);
+        cur.do_tsume_move(replies[longest], st, false);
+        if (core_.is_refuted_at(cur, lengths[longest] - 2)) {
+            cur.undo_move(replies[longest]);
+            return Settled::Exact;
+        }
         const CoreRunResult shorter =
             core_.run_at(SolveQuery{&cur, lengths[longest] - 2, deadline, false, false});
         cur.undo_move(replies[longest]);

@@ -1,10 +1,12 @@
 // 証明数探索 TsumeDfpnSearch の契約（詰み・手数内に詰まない・不詰の区別、最短の手数と手順、stop、
 // 表が一杯になったときの動き）と、反復深化の探索と組み合わせた解答 solve_tsume を検証する。
 
+#include "movegen.h"
 #include "position.h"
 #include "test_support.h"
 #include "tsume.h"
 #include "tsume_dfpn.h"
+#include "tsume_dominance.h"
 #include "tsume_parallel_dfpn.h"
 #include "tsume_solver.h"
 
@@ -1403,6 +1405,120 @@ TEST_CASE(dfpn_shared_store_dominance_unlink_and_attacker_isolation) {
         // 同じ盤面（後手番）を先手攻めとして評価すると、後手玉が存在せず不詰になる
         const auto b_res = solver.solve(white_mate, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
         CHECK_EQ(b_res.status, Status::NoMate);
+    }
+}
+
+// 超長編（ミクロコスモス級）向け高速化・厳密証明駒/反証駒・df-pn+・高速手順復元の整合性検証
+TEST_CASE(dfpn_microcosmos_optimizations_and_soundness) {
+    // 1) tsume_keys_after / do_tsume_move / is_square_attacked が do_move / attackers_to と完全一致すること
+    {
+        const char* sfens[] = {
+            "g1+P1k1+P+P+L/1p3P3/+R+p2pp1pl/1NNsg+p2+R/+b+nL+P1+p3/1P3ssP1/2P1+Ps2N/4+P1P1L/+B5G1g b - 1",
+            "g2+P+P+P+P1+L/1p5k1/+Rn2ppp1l/2+Psg+p1p+R/+b+nL6/1PP+B1ssP1/4+Ps2N/4+P1P1L/6G1g b np 1447",
+            "5k3/9/9/3+P1B1N1/9/9/9/9/9 b RSrb4g3s3n4l17p 1",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+        };
+        for (const char* sfen : sfens) {
+            const Position root = load(sfen);
+            MoveList moves;
+            movegen::generate_moves<GenType::All>(root, moves);
+            for (const CompactMove mv : moves) {
+                std::uint64_t pk = 0;
+                std::uint64_t bk = 0;
+                root.tsume_keys_after(mv, pk, bk);
+
+                Position ref = root;
+                StateInfo ref_st;
+                ref.do_move(mv, ref_st);
+
+                Position fast = root;
+                StateInfo fast_st;
+                fast.do_tsume_move(mv, fast_st, true);
+                CHECK_EQ(pk, ref.position_key());
+                CHECK_EQ(bk, ref.board_key());
+                CHECK_EQ(fast.position_key(), ref.position_key());
+                CHECK_EQ(fast.board_key(), ref.board_key());
+                CHECK(fast.state()->checkers == ref.state()->checkers);
+                fast.undo_move(mv);
+                CHECK_EQ(fast.position_key(), root.position_key());
+                CHECK_EQ(fast.board_key(), root.board_key());
+            }
+            // is_square_attacked(sq, by, occ) と attackers_to(sq, by, occ).any() の全升一致
+            for (int sq = 0; sq < kSquareCount; ++sq) {
+                for (const Color by : {Color::Black, Color::White}) {
+                    CHECK_EQ(root.is_square_attacked(sq, by, root.occupied()),
+                             root.attackers_to(sq, by, root.occupied()).any());
+                }
+            }
+        }
+    }
+
+    // 2) with_defender_limits: 近接王手・両王手では不要な持駒固定をせず、遠隔王手の合法合駒のみ固定すること
+    {
+        // 近接王手（5a 玉に 5b 金）: 合駒升なし -> 攻方持駒（金1・歩1）は固定されない
+        const Position adj = load("4k4/4G4/9/9/9/9/9/9/9 w GP 1");
+        const tsume_proof::Site s_adj = tsume_dom::site_of(adj, Color::Black);
+        const tsume_proof::Hand ph_adj =
+            tsume_dom::with_defender_limits(adj, Color::Black, tsume_proof::Hand{}, s_adj.hand);
+        CHECK_EQ(ph_adj.counts, std::uint64_t{0});
+
+        // 遠隔飛車王手（5a 玉に 5d 飛、合駒升 5b/5c、後手 5 筋に歩あり -> 二歩で歩合不可・金合可）
+        const Position slide = load("4k4/9/9/4R4/4p4/9/9/9/9 w GP 1");
+        const tsume_proof::Site s_slide = tsume_dom::site_of(slide, Color::Black);
+        const tsume_proof::Hand ph_slide =
+            tsume_dom::with_defender_limits(slide, Color::Black, tsume_proof::Hand{}, s_slide.hand);
+        CHECK_EQ(ph_slide.count(tsume_dom::hand_kind(PieceType::Gold)), 1);
+        CHECK_EQ(ph_slide.count(tsume_dom::hand_kind(PieceType::Pawn)), 0);
+
+        // 非王手の玉方手番（根ノード安全側フォールバック）: 0 枚種はすべて固定
+        const Position non_chk = load("4k4/9/9/9/9/9/9/9/9 w GP 1");
+        const tsume_proof::Site s_nc = tsume_dom::site_of(non_chk, Color::Black);
+        const tsume_proof::Hand ph_nc =
+            tsume_dom::with_defender_limits(non_chk, Color::Black, tsume_proof::Hand{}, s_nc.hand);
+        CHECK_EQ(ph_nc.counts, s_nc.hand.counts);
+    }
+
+    // 3) defense_timeout_disproof_hand: 玉移動回避がある手数切れ葉では全種 total_hand に最大化されること
+    {
+        const Position esc = load("4k4/9/4R4/9/9/9/9/9/9 w Gp 1");
+        const tsume_proof::Site s_esc = tsume_dom::site_of(esc, Color::Black);
+        const tsume_proof::Hand dh =
+            tsume_dom::defense_timeout_disproof_hand(esc, Color::Black, s_esc.hand);
+        CHECK_EQ(dh.counts, tsume_dom::total_hand(esc, Color::Black).counts);
+    }
+
+    // 4) ミクロコスモス由来の難解部分局面（合駒連続・遠隔王手）が単スレッドで高速かつ正確に解けること
+    {
+        std::atomic_bool stop{false};
+        Dfpn solver(Dfpn::TableLimits::for_memory_mb(256));
+
+        // 4a) 21 手最短詰み（MinLength 厳密解 + O(1) follow_line）
+        const Position pos_6d7e =
+            load("4G+P+P+P+L/1pn+R5/1n2ppppp/2S1g3+R/1+nk2+p3/1P3ssP1/2P1+Ps2N/4+P1P1L/+B5G1g b BP2lp 165");
+        const auto r_6d7e = solver.solve_line(pos_6d7e, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(r_6d7e.status, Status::Mate);
+        CHECK(r_6d7e.exact);
+        CHECK_EQ(r_6d7e.plies, 21);
+        CHECK_EQ(static_cast<int>(r_6d7e.line.size()), 21);
+        CHECK(valid_mate_line(pos_6d7e, Color::Black, r_6d7e.line));
+
+        // 4b) ミクロコスモス初手分岐の難解不詰（3a4a 後）
+        const Position pos_3a4a =
+            load("g1+P1k+P1+P+L/1p3P3/+R+p2pp1pl/1NNsg+p2+R/+b+nL+P1+p3/1P3ssP1/2P1+Ps2N/4+P1P1L/+B5G1g w - 2");
+        const auto r_3a4a = solver.solve(pos_3a4a, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(r_3a4a.status, Status::NoMate);
+
+        // 4c) 149 手目 6b6a 変化（旧版は単スレッド 1000 万ノード超過タイムアウト -> 改良版は高速証明）
+        const Position pos_6b6a =
+            load("g2k1+P+P+P+L/1p7/+Rn2ppppp/2+Psg3+R/+b+nL2+p3/1P3ssP1/2P1+Ps2N/4+P1P1L/+B5G1g b Nlp 149");
+        Dfpn::SearchOptions opts_fast = solver.search_options();
+        opts_fast.verify_min_length = false;
+        solver.set_search_options(opts_fast);
+        const auto r_6b6a = solver.solve_line(pos_6b6a, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+        CHECK_EQ(r_6b6a.status, Status::Mate);
+        CHECK(!r_6b6a.line.empty());
+        CHECK_EQ(static_cast<int>(r_6b6a.line.size()), r_6b6a.plies);
+        CHECK(valid_mate_line(pos_6b6a, Color::Black, r_6b6a.line));
     }
 }
 

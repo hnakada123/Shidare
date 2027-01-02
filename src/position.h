@@ -114,6 +114,12 @@ public:
     // 探索ホットパス用: ヒープ確保ゼロの着手・待った（Undo 時の Zobrist 再計算も不要）。
     void do_move(CompactMove move, StateInfo& next_st, DirtyPiece* dirty = nullptr);
     void undo_move(CompactMove move);
+    // 詰将棋探索ホットパス用: 盤面を変更せず着手後の (position_key, board_key) のみを O(1) 算出。
+    void tsume_keys_after(CompactMove move,
+                          std::uint64_t& out_pos_key,
+                          std::uint64_t& out_board_key) const noexcept;
+    // 詰将棋探索ホットパス用: 履歴 Bloom・歩/非歩鍵更新を省いた軽量着手（undo_move で復元可能）。
+    void do_tsume_move(CompactMove move, StateInfo& next_st, bool compute_checkers) noexcept;
     void do_null_move(StateInfo& next_st);
     void undo_null_move();
 
@@ -178,6 +184,7 @@ public:
         return static_cast<int>(king_square_[static_cast<std::size_t>(color)]);
     }
     bool is_square_attacked(int square, Color by) const;
+    bool is_square_attacked(int square, Color by, const Bitboard& occupied) const;
     bool has_pawn_on_file(Color color, int col) const;
     const Bitboard& occupied() const { return occupied_; }
     const Bitboard& color_bb(Color color) const {

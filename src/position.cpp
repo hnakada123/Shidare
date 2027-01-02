@@ -609,6 +609,176 @@ void Position::undo_move(CompactMove move) {
     revert_board_move(move, captured);
 }
 
+void Position::tsume_keys_after(CompactMove move,
+                                std::uint64_t& out_pos_key,
+                                std::uint64_t& out_board_key) const noexcept {
+    const StateInfo* prev = st_;
+    std::uint64_t pk = prev->position_key ^ g_zobrist.side_to_move;
+    std::uint64_t bk = prev->board_key ^ g_zobrist.side_to_move;
+    const int c = color_index(side_to_move_);
+    const int to = move.to();
+
+    if (move.is_drop()) {
+        const PieceType pt = move.piece();
+        const int ti = type_index(pt);
+        const std::uint64_t add_k = g_zobrist.board[c][ti][to];
+        pk ^= add_k;
+        bk ^= add_k;
+        const int prev_cnt = hands_[c].count_index(ti);
+        if (prev_cnt > 0) {
+            const int new_cnt = prev_cnt - 1;
+            if (new_cnt < kMaxHandCount) {
+                pk ^= g_zobrist.hand[c][ti][new_cnt];
+            }
+        }
+    } else {
+        const int from = move.from();
+        const PieceType moving_type = piece_type(board_[static_cast<std::size_t>(from)]);
+        const int mti = type_index(moving_type);
+        if (mti > 0 && mti < 15) {
+            const int cap_piece = board_[static_cast<std::size_t>(to)];
+            if (!is_empty(cap_piece)) {
+                const int cc = color_index(piece_color(cap_piece));
+                const PieceType cap_type = piece_type(cap_piece);
+                const int cti = type_index(cap_type);
+                const std::uint64_t cap_k = g_zobrist.board[cc][cti][to];
+                pk ^= cap_k;
+                bk ^= cap_k;
+                const int hi = type_index(unpromote(cap_type));
+                if (hi > 0 && hi < kHandPieceKinds) {
+                    const int cur_cnt = hands_[c].count_index(hi);
+                    if (cur_cnt >= 0 && cur_cnt < kMaxHandCount) {
+                        pk ^= g_zobrist.hand[c][hi][cur_cnt];
+                    }
+                }
+            }
+            const std::uint64_t rem_k = g_zobrist.board[c][mti][from];
+            pk ^= rem_k;
+            bk ^= rem_k;
+            const PieceType landed_type = move.is_promote() ? promote(moving_type) : moving_type;
+            const int lti = type_index(landed_type);
+            if (lti > 0 && lti < 15) {
+                const std::uint64_t add_k = g_zobrist.board[c][lti][to];
+                pk ^= add_k;
+                bk ^= add_k;
+            }
+        }
+    }
+
+    out_pos_key = pk;
+    out_board_key = bk;
+}
+
+void Position::do_tsume_move(CompactMove move, StateInfo& next_st, bool compute_checkers) noexcept {
+    const StateInfo* prev = st_;
+    std::uint64_t pk = prev->position_key ^ g_zobrist.side_to_move;
+    std::uint64_t bk = prev->board_key ^ g_zobrist.side_to_move;
+
+    const Color mover = side_to_move_;
+    const int c = color_index(mover);
+    const int to = move.to();
+    int captured = 0;
+
+    if (move.is_drop()) {
+        const PieceType pt = move.piece();
+        const int ti = type_index(pt);
+        const std::uint64_t add_k = g_zobrist.board[c][ti][to];
+        pk ^= add_k;
+        bk ^= add_k;
+        board_[static_cast<std::size_t>(to)] = static_cast<std::int8_t>(encode_piece(mover, pt));
+        occupied_.set(to);
+        color_bb_[c].set(to);
+        piece_bb_[c][ti].set(to);
+
+        const int prev_cnt = hands_[c].count_index(ti);
+        if (prev_cnt > 0) {
+            hands_[c].sub_index(ti);
+            const int new_cnt = prev_cnt - 1;
+            if (new_cnt < kMaxHandCount) {
+                pk ^= g_zobrist.hand[c][ti][new_cnt];
+            }
+        }
+    } else {
+        const int from = move.from();
+        const PieceType moving_type = piece_type(board_[static_cast<std::size_t>(from)]);
+        const int mti = type_index(moving_type);
+        if (mti > 0 && mti < 15) {
+            const int cap_piece = board_[static_cast<std::size_t>(to)];
+            if (!is_empty(cap_piece)) {
+                captured = cap_piece;
+                const int cc = color_index(piece_color(cap_piece));
+                const PieceType cap_type = piece_type(cap_piece);
+                const int cti = type_index(cap_type);
+                const std::uint64_t cap_k = g_zobrist.board[cc][cti][to];
+                pk ^= cap_k;
+                bk ^= cap_k;
+                color_bb_[cc].reset(to);
+                piece_bb_[cc][cti].reset(to);
+                if (cap_type == PieceType::King) king_square_[cc] = -1;
+
+                const int hi = type_index(unpromote(cap_type));
+                if (hi > 0 && hi < kHandPieceKinds) {
+                    const int cur_cnt = hands_[c].count_index(hi);
+                    if (cur_cnt >= 0 && cur_cnt < kMaxHandCount) {
+                        pk ^= g_zobrist.hand[c][hi][cur_cnt];
+                    }
+                    hands_[c].add_index(hi);
+                }
+            } else {
+                occupied_.set(to);
+            }
+
+            const std::uint64_t rem_k = g_zobrist.board[c][mti][from];
+            pk ^= rem_k;
+            bk ^= rem_k;
+            occupied_.reset(from);
+            color_bb_[c].reset(from);
+            piece_bb_[c][mti].reset(from);
+            board_[static_cast<std::size_t>(from)] = 0;
+
+            const PieceType landed_type = move.is_promote() ? promote(moving_type) : moving_type;
+            const int lti = type_index(landed_type);
+            if (lti > 0 && lti < 15) {
+                const std::uint64_t add_k = g_zobrist.board[c][lti][to];
+                pk ^= add_k;
+                bk ^= add_k;
+                board_[static_cast<std::size_t>(to)] =
+                    static_cast<std::int8_t>(encode_piece(mover, landed_type));
+                color_bb_[c].set(to);
+                piece_bb_[c][lti].set(to);
+                if (landed_type == PieceType::King) {
+                    king_square_[c] = static_cast<std::int8_t>(to);
+                }
+            }
+        }
+    }
+
+    ++ply_count_;
+    side_to_move_ = opposite(mover);
+
+    next_st.position_key = pk;
+    next_st.board_key = bk;
+    next_st.captured = static_cast<std::int8_t>(captured);
+    next_st.plies_from_null = 0;
+    next_st.null_depth = 0;
+    next_st.side_to_move = static_cast<std::uint8_t>(side_to_move_);
+    next_st.null_boundary = false;
+    next_st.has_history_entry = false;
+    next_st.previous = prev;
+
+    const int opp_king = find_king(side_to_move_);
+    if (opp_king < 0) {
+        next_st.checkers = Bitboard{};
+        next_st.checkers_valid = true;
+    } else if (compute_checkers) {
+        next_st.checkers = attackers_to(opp_king, mover);
+        next_st.checkers_valid = true;
+    } else {
+        next_st.checkers_valid = false;
+    }
+    st_ = &next_st;
+}
+
 void Position::do_null_move(StateInfo& next_st) {
     const StateInfo* prev = st_;
     side_to_move_ = opposite(side_to_move_);
@@ -1198,8 +1368,34 @@ bool Position::has_non_pawn_material(Color color) const {
     return hands_[c].has_non_pawn();
 }
 
+bool Position::is_square_attacked(int square, Color by, const Bitboard& occupied) const {
+    const int c = color_index(by);
+    const auto& bb = piece_bb_[c];
+    const Bitboard golds =
+        bb[type_index(PieceType::Gold)] | bb[type_index(PieceType::ProPawn)] |
+        bb[type_index(PieceType::ProLance)] | bb[type_index(PieceType::ProKnight)] |
+        bb[type_index(PieceType::ProSilver)];
+    const Bitboard king = bb[type_index(PieceType::King)];
+    const Bitboard steps =
+        (bb[type_index(PieceType::Pawn)] & attacks::step_attackers_mask(square, PieceType::Pawn, by)) |
+        (bb[type_index(PieceType::Knight)] & attacks::step_attackers_mask(square, PieceType::Knight, by)) |
+        (bb[type_index(PieceType::Silver)] & attacks::step_attackers_mask(square, PieceType::Silver, by)) |
+        (golds & attacks::step_attackers_mask(square, PieceType::Gold, by)) |
+        ((bb[type_index(PieceType::Horse)] | king) &
+         attacks::step_attackers_mask(square, PieceType::Horse, by)) |
+        ((bb[type_index(PieceType::Dragon)] | king) &
+         attacks::step_attackers_mask(square, PieceType::Dragon, by));
+    if (steps.any()) return true;
+    Bitboard candidates = aligned_sliders(square, by);
+    while (candidates.any()) {
+        const int from = candidates.pop_lsb();
+        if ((attacks::between_bb(square, from) & occupied).none()) return true;
+    }
+    return false;
+}
+
 bool Position::is_square_attacked(int square, Color by) const {
-    return attackers_to(square, by).any();
+    return is_square_attacked(square, by, occupied_);
 }
 
 bool Position::has_pawn_on_file(Color color, int col) const {
