@@ -283,6 +283,21 @@ struct RandomPositions {
     }
 };
 
+TEST_CASE(position_check_origins_and_contact_evasions) {
+    // 王手は盤面走査、王手中の全合法手は従来の Tactical 生成と順序まで照合する。
+    for (const char* sfen : {
+             "4k4/9/9/3L5/9/9/9/9/9 b - 1",          // 6d6b+ は成って初めて王手
+             "9/9/9/9/9/5l3/9/9/4K4 w - 1",          // 後手からの成り王手
+             "4k4/9/9/9/4B4/9/9/4R4/9 b - 1",        // 角を遠くへ動かす開き王手
+             "3skg2R/3gP4/9/9/9/9/9/9/9 w p 1",     // 複数の取り手とピンされた金
+             "4k4/9/3N5/9/9/9/9/9/9 w g 1",         // 桂王手に合駒は不可
+         }) {
+        Position pos;
+        CHECK(pos.set_sfen(sfen, true));
+        verify_position(pos);
+    }
+}
+
 TEST_CASE(position_random_positions) {
     RandomPositions generator;
     int verified = 0;

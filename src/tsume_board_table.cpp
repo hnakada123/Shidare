@@ -1,4 +1,4 @@
-// 盤面ハッシュでクラスタ化した単一の共有統合置換表（Seqlock・7-way SoA）の実装。
+// 盤面ハッシュでクラスタ化した単一の共有統合置換表（Seqlock・7-way）の実装。
 
 #include "tsume_board_table.h"
 
@@ -353,14 +353,15 @@ void UnifiedBoardTable::probe(const Site& site, int remaining, std::uint8_t est_
                 const std::size_t i = ctz32(m);
                 m &= (m - 1U);
 
-                const std::uint64_t hm = b.hand_meta[i].load(std::memory_order_relaxed);
+                const auto& entry = b.entries[i];
+                const std::uint64_t hm = entry.hand_meta.load(std::memory_order_relaxed);
                 const EntryKind kind = unpack_kind(hm);
                 if (kind == EntryKind::Empty) continue;
-                const std::uint32_t g = b.gen[i].load(std::memory_order_relaxed);
+                const std::uint32_t g = entry.gen.load(std::memory_order_relaxed);
 
                 if (kind == EntryKind::Proof) {
                     if (g != conc_ep) continue;
-                    const std::uint32_t len = b.val2[i].load(std::memory_order_relaxed);
+                    const std::uint32_t len = entry.val2.load(std::memory_order_relaxed);
                     const Hand eh = unpack_hand(hm);
                     if (site.hand.covers(eh)) {
                         if (static_cast<int>(len) <= remaining) {
@@ -379,7 +380,7 @@ void UnifiedBoardTable::probe(const Site& site, int remaining, std::uint8_t est_
                 }
                 if (kind == EntryKind::Refutation) {
                     if (g != conc_ep) continue;
-                    const std::uint32_t valid = b.val2[i].load(std::memory_order_relaxed);
+                    const std::uint32_t valid = entry.val2.load(std::memory_order_relaxed);
                     const bool always = (valid == kRefutedAlways);
                     if (always || static_cast<int>(valid) >= remaining) {
                         const Hand eh = unpack_hand(hm);
@@ -399,9 +400,9 @@ void UnifiedBoardTable::probe(const Site& site, int remaining, std::uint8_t est_
                 if (g != cur_est_gen && g != prev_est_gen && g != fallback_est_gen) continue;
                 const std::uint8_t ed = unpack_est_depth(hm);
                 const Hand eh = unpack_hand(hm);
-                const std::uint32_t pn = b.val1[i].load(std::memory_order_relaxed);
-                const std::uint32_t dn = b.val2[i].load(std::memory_order_relaxed);
-                const std::uint16_t md = b.min_dist[i].load(std::memory_order_relaxed);
+                const std::uint32_t pn = entry.val1.load(std::memory_order_relaxed);
+                const std::uint32_t dn = entry.val2.load(std::memory_order_relaxed);
+                const std::uint16_t md = entry.min_dist.load(std::memory_order_relaxed);
 
                 if (g == cur_est_gen && ed == est_depth) {
                     if (eh == site.hand) {
@@ -609,9 +610,14 @@ bool UnifiedBoardTable::store_proof_in_bucket(std::size_t idx, const Site& site,
 
     for (std::size_t i = 0; i < kWays; ++i) {
         const std::uint64_t eb = b.boards[i].load(std::memory_order_relaxed);
-        const std::uint64_t hm = b.hand_meta[i].load(std::memory_order_relaxed);
-        const EntryKind kind = (eb == 0) ? EntryKind::Empty : unpack_kind(hm);
-        const std::uint32_t g = b.gen[i].load(std::memory_order_relaxed);
+        if (eb == 0) {
+            if (empty_slot == kWays) empty_slot = i;
+            continue;
+        }
+        auto& entry = b.entries[i];
+        const std::uint64_t hm = entry.hand_meta.load(std::memory_order_relaxed);
+        const EntryKind kind = unpack_kind(hm);
+        const std::uint32_t g = entry.gen.load(std::memory_order_relaxed);
 
         const bool is_live_conc =
             (kind == EntryKind::Proof || kind == EntryKind::Refutation) && g == conc_ep;
@@ -624,23 +630,23 @@ bool UnifiedBoardTable::store_proof_in_bucket(std::size_t idx, const Site& site,
 
         if (is_live_conc && kind == EntryKind::Proof && eb == site.board) {
             const Hand eh = unpack_hand(hm);
-            const std::uint32_t elen = b.val2[i].load(std::memory_order_relaxed);
-            const std::uint32_t ework = b.val1[i].load(std::memory_order_relaxed);
+            const std::uint32_t elen = entry.val2.load(std::memory_order_relaxed);
+            const std::uint32_t ework = entry.val1.load(std::memory_order_relaxed);
             if (replaced_slot == kWays && proof_hand.covers(eh) && elen <= len_u32) {
-                if (work_sat > ework) b.val1[i].store(work_sat, std::memory_order_relaxed);
+                if (work_sat > ework) entry.val1.store(work_sat, std::memory_order_relaxed);
                 unlock_bucket(b, locked);
                 return true;
             }
             if (eh.covers(proof_hand) && len_u32 <= elen) {
                 if (replaced_slot == kWays) {
-                    b.hand_meta[i].store(pack_hand_meta(proof_hand, EntryKind::Proof, false, 0),
-                                         std::memory_order_relaxed);
-                    b.val1[i].store(std::max(ework, work_sat), std::memory_order_relaxed);
-                    b.val2[i].store(len_u32, std::memory_order_relaxed);
+                    entry.hand_meta.store(pack_hand_meta(proof_hand, EntryKind::Proof, false, 0),
+                                          std::memory_order_relaxed);
+                    entry.val1.store(std::max(ework, work_sat), std::memory_order_relaxed);
+                    entry.val2.store(len_u32, std::memory_order_relaxed);
                     replaced_slot = i;
                 } else {
                     b.boards[i].store(0, std::memory_order_relaxed);
-                    b.hand_meta[i].store(0, std::memory_order_relaxed);
+                    entry.hand_meta.store(0, std::memory_order_relaxed);
                     --proof_delta;
                     if (empty_slot == kWays) empty_slot = i;
                 }
@@ -652,21 +658,21 @@ bool UnifiedBoardTable::store_proof_in_bucket(std::size_t idx, const Site& site,
         if (is_live_est && eb == site.board && unpack_est_depth(hm) == 0 &&
             unpack_hand(hm).covers(proof_hand)) {
             b.boards[i].store(0, std::memory_order_relaxed);
-            b.hand_meta[i].store(0, std::memory_order_relaxed);
+            entry.hand_meta.store(0, std::memory_order_relaxed);
             if (empty_slot == kWays) empty_slot = i;
             continue;
         }
 
         if (is_live_est) {
-            const std::uint64_t sc = b.est_work[i].load(std::memory_order_relaxed);
+            const std::uint64_t sc = entry.est_work.load(std::memory_order_relaxed);
             if (sc < best_est_score) {
                 best_est_score = sc;
                 best_est_slot = i;
             }
         } else if (is_live_conc) {
             const std::uint64_t sc =
-                conclusion_evict_score(kind, b.val1[i].load(std::memory_order_relaxed),
-                                       b.val2[i].load(std::memory_order_relaxed));
+                conclusion_evict_score(kind, entry.val1.load(std::memory_order_relaxed),
+                                       entry.val2.load(std::memory_order_relaxed));
             if (sc < best_conc_score) {
                 best_conc_score = sc;
                 best_conc_slot = i;
@@ -695,20 +701,22 @@ bool UnifiedBoardTable::store_proof_in_bucket(std::size_t idx, const Site& site,
             target = cur % kWays;
             b.evict_cursor.store(static_cast<std::uint16_t>(cur + 1), std::memory_order_relaxed);
         }
-        const EntryKind evicted_kind = unpack_kind(b.hand_meta[target].load(std::memory_order_relaxed));
+        const EntryKind evicted_kind =
+            unpack_kind(b.entries[target].hand_meta.load(std::memory_order_relaxed));
         if (evicted_kind == EntryKind::Proof) --proof_delta;
         else if (evicted_kind == EntryKind::Refutation) --ref_delta;
         ++disc_delta;
     }
 
+    auto& slot = b.entries[target];
     b.boards[target].store(site.board, std::memory_order_relaxed);
-    b.hand_meta[target].store(pack_hand_meta(proof_hand, EntryKind::Proof, false, 0),
-                              std::memory_order_relaxed);
-    b.val1[target].store(work_sat, std::memory_order_relaxed);
-    b.val2[target].store(len_u32, std::memory_order_relaxed);
-    b.gen[target].store(conc_ep, std::memory_order_relaxed);
-    b.est_work[target].store(0, std::memory_order_relaxed);
-    b.min_dist[target].store(0xFFFF, std::memory_order_relaxed);
+    slot.hand_meta.store(pack_hand_meta(proof_hand, EntryKind::Proof, false, 0),
+                         std::memory_order_relaxed);
+    slot.val1.store(work_sat, std::memory_order_relaxed);
+    slot.val2.store(len_u32, std::memory_order_relaxed);
+    slot.gen.store(conc_ep, std::memory_order_relaxed);
+    slot.est_work.store(0, std::memory_order_relaxed);
+    slot.min_dist.store(0xFFFF, std::memory_order_relaxed);
     ++proof_delta;
 
     unlock_bucket(b, locked);
@@ -763,9 +771,14 @@ bool UnifiedBoardTable::store_refutation_in_bucket(std::size_t idx, const Site& 
 
     for (std::size_t i = 0; i < kWays; ++i) {
         const std::uint64_t eb = b.boards[i].load(std::memory_order_relaxed);
-        const std::uint64_t hm = b.hand_meta[i].load(std::memory_order_relaxed);
-        const EntryKind kind = (eb == 0) ? EntryKind::Empty : unpack_kind(hm);
-        const std::uint32_t g = b.gen[i].load(std::memory_order_relaxed);
+        if (eb == 0) {
+            if (empty_slot == kWays) empty_slot = i;
+            continue;
+        }
+        auto& entry = b.entries[i];
+        const std::uint64_t hm = entry.hand_meta.load(std::memory_order_relaxed);
+        const EntryKind kind = unpack_kind(hm);
+        const std::uint32_t g = entry.gen.load(std::memory_order_relaxed);
 
         const bool is_live_conc =
             (kind == EntryKind::Proof || kind == EntryKind::Refutation) && g == conc_ep;
@@ -778,24 +791,24 @@ bool UnifiedBoardTable::store_refutation_in_bucket(std::size_t idx, const Site& 
 
         if (is_live_conc && kind == EntryKind::Refutation && eb == site.board) {
             const Hand eh = unpack_hand(hm);
-            const std::uint32_t evalid = b.val2[i].load(std::memory_order_relaxed);
-            const std::uint32_t ework = b.val1[i].load(std::memory_order_relaxed);
+            const std::uint32_t evalid = entry.val2.load(std::memory_order_relaxed);
+            const std::uint32_t ework = entry.val1.load(std::memory_order_relaxed);
             if (replaced_slot == kWays && eh.covers(disproof_hand) && evalid >= valid_u32) {
-                if (work_sat > ework) b.val1[i].store(work_sat, std::memory_order_relaxed);
+                if (work_sat > ework) entry.val1.store(work_sat, std::memory_order_relaxed);
                 unlock_bucket(b, locked);
                 return true;
             }
             if (disproof_hand.covers(eh) && valid_u32 >= evalid) {
                 if (replaced_slot == kWays) {
-                    b.hand_meta[i].store(
+                    entry.hand_meta.store(
                         pack_hand_meta(disproof_hand, EntryKind::Refutation, limited, 0),
                         std::memory_order_relaxed);
-                    b.val1[i].store(std::max(ework, work_sat), std::memory_order_relaxed);
-                    b.val2[i].store(valid_u32, std::memory_order_relaxed);
+                    entry.val1.store(std::max(ework, work_sat), std::memory_order_relaxed);
+                    entry.val2.store(valid_u32, std::memory_order_relaxed);
                     replaced_slot = i;
                 } else {
                     b.boards[i].store(0, std::memory_order_relaxed);
-                    b.hand_meta[i].store(0, std::memory_order_relaxed);
+                    entry.hand_meta.store(0, std::memory_order_relaxed);
                     --ref_delta;
                     if (empty_slot == kWays) empty_slot = i;
                 }
@@ -805,21 +818,21 @@ bool UnifiedBoardTable::store_refutation_in_bucket(std::size_t idx, const Site& 
 
         if (is_live_est && eb == site.board && !limited && disproof_hand.covers(unpack_hand(hm))) {
             b.boards[i].store(0, std::memory_order_relaxed);
-            b.hand_meta[i].store(0, std::memory_order_relaxed);
+            entry.hand_meta.store(0, std::memory_order_relaxed);
             if (empty_slot == kWays) empty_slot = i;
             continue;
         }
 
         if (is_live_est) {
-            const std::uint64_t sc = b.est_work[i].load(std::memory_order_relaxed);
+            const std::uint64_t sc = entry.est_work.load(std::memory_order_relaxed);
             if (sc < best_est_score) {
                 best_est_score = sc;
                 best_est_slot = i;
             }
         } else if (is_live_conc) {
             const std::uint64_t sc =
-                conclusion_evict_score(kind, b.val1[i].load(std::memory_order_relaxed),
-                                       b.val2[i].load(std::memory_order_relaxed));
+                conclusion_evict_score(kind, entry.val1.load(std::memory_order_relaxed),
+                                       entry.val2.load(std::memory_order_relaxed));
             if (sc < best_conc_score) {
                 best_conc_score = sc;
                 best_conc_slot = i;
@@ -848,20 +861,22 @@ bool UnifiedBoardTable::store_refutation_in_bucket(std::size_t idx, const Site& 
             target = cur % kWays;
             b.evict_cursor.store(static_cast<std::uint16_t>(cur + 1), std::memory_order_relaxed);
         }
-        const EntryKind evicted_kind = unpack_kind(b.hand_meta[target].load(std::memory_order_relaxed));
+        const EntryKind evicted_kind =
+            unpack_kind(b.entries[target].hand_meta.load(std::memory_order_relaxed));
         if (evicted_kind == EntryKind::Proof) --proof_delta;
         else if (evicted_kind == EntryKind::Refutation) --ref_delta;
         ++disc_delta;
     }
 
+    auto& slot = b.entries[target];
     b.boards[target].store(site.board, std::memory_order_relaxed);
-    b.hand_meta[target].store(pack_hand_meta(disproof_hand, EntryKind::Refutation, limited, 0),
-                              std::memory_order_relaxed);
-    b.val1[target].store(work_sat, std::memory_order_relaxed);
-    b.val2[target].store(valid_u32, std::memory_order_relaxed);
-    b.gen[target].store(conc_ep, std::memory_order_relaxed);
-    b.est_work[target].store(0, std::memory_order_relaxed);
-    b.min_dist[target].store(0xFFFF, std::memory_order_relaxed);
+    slot.hand_meta.store(pack_hand_meta(disproof_hand, EntryKind::Refutation, limited, 0),
+                         std::memory_order_relaxed);
+    slot.val1.store(work_sat, std::memory_order_relaxed);
+    slot.val2.store(valid_u32, std::memory_order_relaxed);
+    slot.gen.store(conc_ep, std::memory_order_relaxed);
+    slot.est_work.store(0, std::memory_order_relaxed);
+    slot.min_dist.store(0xFFFF, std::memory_order_relaxed);
     ++ref_delta;
 
     unlock_bucket(b, locked);
@@ -895,9 +910,14 @@ void UnifiedBoardTable::store_estimate(const Site& site, std::uint8_t est_depth,
 
     for (std::size_t i = 0; i < kWays; ++i) {
         const std::uint64_t eb = b.boards[i].load(std::memory_order_relaxed);
-        const std::uint64_t hm = b.hand_meta[i].load(std::memory_order_relaxed);
-        const EntryKind kind = (eb == 0) ? EntryKind::Empty : unpack_kind(hm);
-        const std::uint32_t g = b.gen[i].load(std::memory_order_relaxed);
+        if (eb == 0) {
+            if (empty_slot == kWays) empty_slot = i;
+            continue;
+        }
+        auto& entry = b.entries[i];
+        const std::uint64_t hm = entry.hand_meta.load(std::memory_order_relaxed);
+        const EntryKind kind = unpack_kind(hm);
+        const std::uint32_t g = entry.gen.load(std::memory_order_relaxed);
 
         const bool is_live_conc =
             (kind == EntryKind::Proof || kind == EntryKind::Refutation) && g == conc_ep;
@@ -910,19 +930,19 @@ void UnifiedBoardTable::store_estimate(const Site& site, std::uint8_t est_depth,
         if (is_live_conc) continue;  // 見積もりは確定結論を絶対に追い出さない
 
         if (eb == site.board && g == cur_est_gen && hm == packed_hm) {
-            b.val1[i].store(numbers.pn, std::memory_order_relaxed);
-            b.val2[i].store(numbers.dn, std::memory_order_relaxed);
-            const std::uint16_t prev_w = b.est_work[i].load(std::memory_order_relaxed);
-            if (w16 > prev_w) b.est_work[i].store(w16, std::memory_order_relaxed);
-            const std::uint16_t prev_d = b.min_dist[i].load(std::memory_order_relaxed);
-            if (depth < prev_d) b.min_dist[i].store(depth, std::memory_order_relaxed);
+            entry.val1.store(numbers.pn, std::memory_order_relaxed);
+            entry.val2.store(numbers.dn, std::memory_order_relaxed);
+            const std::uint16_t prev_w = entry.est_work.load(std::memory_order_relaxed);
+            if (w16 > prev_w) entry.est_work.store(w16, std::memory_order_relaxed);
+            const std::uint16_t prev_d = entry.min_dist.load(std::memory_order_relaxed);
+            if (depth < prev_d) entry.min_dist.store(depth, std::memory_order_relaxed);
             unlock_bucket(b, locked);
             return;
         }
 
-        const std::uint32_t epn = b.val1[i].load(std::memory_order_relaxed);
-        const std::uint32_t edn = b.val2[i].load(std::memory_order_relaxed);
-        const std::uint64_t ew = b.est_work[i].load(std::memory_order_relaxed);
+        const std::uint32_t epn = entry.val1.load(std::memory_order_relaxed);
+        const std::uint32_t edn = entry.val2.load(std::memory_order_relaxed);
+        const std::uint64_t ew = entry.est_work.load(std::memory_order_relaxed);
         const std::uint64_t score =
             ew * 4ULL + static_cast<std::uint64_t>(epn) + static_cast<std::uint64_t>(edn);
 
@@ -948,13 +968,14 @@ void UnifiedBoardTable::store_estimate(const Site& site, std::uint8_t est_depth,
         return;
     }
 
+    auto& slot = b.entries[target];
     b.boards[target].store(site.board, std::memory_order_relaxed);
-    b.hand_meta[target].store(packed_hm, std::memory_order_relaxed);
-    b.val1[target].store(numbers.pn, std::memory_order_relaxed);
-    b.val2[target].store(numbers.dn, std::memory_order_relaxed);
-    b.gen[target].store(cur_est_gen, std::memory_order_relaxed);
-    b.est_work[target].store(w16, std::memory_order_relaxed);
-    b.min_dist[target].store(depth, std::memory_order_relaxed);
+    slot.hand_meta.store(packed_hm, std::memory_order_relaxed);
+    slot.val1.store(numbers.pn, std::memory_order_relaxed);
+    slot.val2.store(numbers.dn, std::memory_order_relaxed);
+    slot.gen.store(cur_est_gen, std::memory_order_relaxed);
+    slot.est_work.store(w16, std::memory_order_relaxed);
+    slot.min_dist.store(depth, std::memory_order_relaxed);
 
     unlock_bucket(b, locked);
 }
@@ -992,8 +1013,9 @@ int UnifiedBoardTable::hashfull_permille(std::uint32_t cur_est_gen) const noexce
         const Bucket& b = buckets_[bi];
         for (std::size_t i = 0; i < kWays; ++i) {
             if (b.boards[i].load(std::memory_order_relaxed) == 0) continue;
-            const EntryKind kind = unpack_kind(b.hand_meta[i].load(std::memory_order_relaxed));
-            const std::uint32_t g = b.gen[i].load(std::memory_order_relaxed);
+            const auto& entry = b.entries[i];
+            const EntryKind kind = unpack_kind(entry.hand_meta.load(std::memory_order_relaxed));
+            const std::uint32_t g = entry.gen.load(std::memory_order_relaxed);
             if (((kind == EntryKind::Proof || kind == EntryKind::Refutation) && g == conc_ep) ||
                 (kind == EntryKind::Estimate && g == cur_est_gen)) {
                 ++used;

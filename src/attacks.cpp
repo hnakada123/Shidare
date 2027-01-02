@@ -239,4 +239,28 @@ AttackTables build_attack_tables() {
 
 const AttackTables g_tables = build_attack_tables();
 
+// g_tables の初期化後に、手生成と同じ利き計算で成り・不成の両方を集計する。
+const CheckOrigins g_check_origins = [] {
+    CheckOrigins origins{};
+    for (const auto color : {Color::Black, Color::White}) {
+        auto& by_king = origins[static_cast<std::size_t>(color)];
+        const Bitboard zone = promo_zone(color);
+        for (std::size_t pc = 1; pc < by_king[0].size(); ++pc) {
+            const auto type = static_cast<PieceType>(pc);
+            for (int from = 0; from < kSquareCount; ++from) {
+                Bitboard targets = attacks_from(from, type, color, {});
+                while (targets.any()) {
+                    const int to = targets.pop_lsb();
+                    Bitboard kings = attacks_from(to, type, color, {});
+                    if (can_promote(type) && (zone.test(from) || zone.test(to))) {
+                        kings |= attacks_from(to, promote(type), color, {});
+                    }
+                    while (kings.any()) by_king[static_cast<std::size_t>(kings.pop_lsb())][pc].set(from);
+                }
+            }
+        }
+    }
+    return origins;
+}();
+
 }  // namespace shogi::attacks

@@ -1,6 +1,6 @@
 #pragma once
 
-// 盤面ハッシュ（持ち駒除く）でクラスタ化した単一の共有統合置換表（Seqlock・7-way SoA）。
+// 盤面ハッシュ（持ち駒除く）でクラスタ化した単一の共有統合置換表（Seqlock・7-way）。
 //
 // 詰み結論（Proof）・不詰結論（Refutation）・途中見積もり（Estimate）を 1 つの 256 バイト
 // （4 キャッシュライン）バケットへ統合し、以下を同時に実現する:
@@ -121,20 +121,16 @@ private:
         std::atomic<std::uint16_t> evict_cursor{0};
         std::array<std::atomic<std::uint64_t>, kWays> boards{};
 
-        // キャッシュライン 1（64 バイト）: 持駒(0..55) | kind(56..57) | limited(58) | est_depth(59..63)
-        std::array<std::atomic<std::uint64_t>, kWays> hand_meta{};
-        std::array<std::uint8_t, 8> pad1{};
-
-        // キャッシュライン 2（64 バイト）: Estimate(pn, dn) / Proof(work, length) / Ref(work, valid_up_to)
-        std::array<std::atomic<std::uint32_t>, kWays> val1{};
-        std::array<std::atomic<std::uint32_t>, kWays> val2{};
-        std::array<std::uint8_t, 8> pad2{};
-
-        // キャッシュライン 3（64 バイト）: 世代タグ + 見積もり仕事量 + 最小深さ
-        std::array<std::atomic<std::uint32_t>, kWays> gen{};
-        std::array<std::atomic<std::uint16_t>, kWays> est_work{};
-        std::array<std::atomic<std::uint16_t>, kWays> min_dist{};
-        std::array<std::uint8_t, 8> pad3{};
+        // 盤鍵が一致した枠の情報を連続配置し、ヒット時の読み出しを 1〜2 ラインに収める。
+        struct Entry {
+            std::atomic<std::uint64_t> hand_meta{0};  // 持駒 56bit、種別 2bit、limited 1bit、深さ 5bit
+            std::atomic<std::uint32_t> gen{0};
+            std::atomic<std::uint32_t> val1{0};  // 見積もりは pn、結論は仕事量
+            std::atomic<std::uint32_t> val2{0};  // dn / length / valid_up_to
+            std::atomic<std::uint16_t> est_work{0};
+            std::atomic<std::uint16_t> min_dist{0};
+        };
+        std::array<Entry, kWays> entries{};
     };
 
     static_assert(sizeof(Bucket) == kBucketBytes, "UnifiedBoardTable::Bucket must be 256 bytes");

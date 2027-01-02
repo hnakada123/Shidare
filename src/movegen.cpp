@@ -214,6 +214,9 @@ void generate_piece_moves(const Position& position,
     Bitboard plain_static;
     Bitboard promo_static;
     if (direct_checks) {
+        // 開き王手は移動先からの利きによらないので候補に残す。
+        pieces &= attacks::check_origins(check_info->king, type, color) | check_info->discovered;
+        if (pieces.none()) return;
         plain_static = check_info->direct[static_cast<std::size_t>(type)];
         if (promotable) {
             promo_static = check_info->direct[static_cast<std::size_t>(promote(type))];
@@ -673,6 +676,31 @@ void generate_moves(const Position& position,
 
     generate_king_moves<Type>(position, ctx, check_info, moves);
     if (ctx.checkers.more_than_one()) return;
+
+    if constexpr (Type == GenType::All || Type == GenType::Evasions) {
+        // 合駒できない単王手。玉移動以外は王手駒を取る手しかない。
+        // 王手駒はピンの線上にはないので、ピンされた駒はすべて除外できる。
+        if (ctx.in_check && !ctx.move_mask.more_than_one()) {
+            const int to = ctx.checkers.lsb();
+            const Bitboard captures =
+                position.attackers_to(to, color) & ~ctx.pinned & ~square_bb(ctx.king_square);
+            if (!captures.more_than_one()) {
+                if (captures.any()) {
+                    const int from = captures.lsb();
+                    emit_board_variants<Type>(position, from, to, piece_type(position.piece_at(from)),
+                                              true, moves);
+                }
+                return;
+            }
+            for (const PieceType type : kPieceOrder) {
+                Bitboard pieces = captures & position.piece_bb(color, type);
+                while (pieces.any()) {
+                    emit_board_variants<Type>(position, pieces.pop_lsb(), to, type, true, moves);
+                }
+            }
+            return;
+        }
+    }
 
     for (const PieceType type : kPieceOrder) {
         if (position.piece_bb(color, type).none()) continue;

@@ -164,6 +164,18 @@ void ShortestLineResolver::follow_unsettled_line(const Position& root_pos, Resol
     std::unordered_map<std::uint64_t, MemoEntry> memo;
     std::vector<Frame> stack;
 
+    // 攻方は詰む 1 手、玉方は全応手の上界が揃ってから呼ぶ。復元中に短くなった
+    // 部分手順を共有しておくと、別の王手から同じ局面に戻ったときにも使える。
+    auto finish_child = [&](const Frame& frame, int length, int head) {
+        if (length < frame.budget) {
+            const auto hand = tsume_dom::site_of(cur, core_.attacker()).hand;
+            core_.store_proof_at(cur, hand, length, static_cast<std::uint64_t>(length));
+        }
+        memo[frame.key] = MemoEntry{length, head};
+        cur.undo_move(frame.incoming_move);
+        states.pop_back();
+    };
+
     Frame root_frame;
     root_frame.attack = (cur.side_to_move() == core_.attacker());
     root_frame.at_root = true;
@@ -241,11 +253,7 @@ void ShortestLineResolver::follow_unsettled_line(const Position& root_pos, Resol
             const int my_len = 1 + ret_len;
             const int my_head = static_cast<int>(arena.size());
             arena.push_back(LineNode{frame.chosen_move, ret_head});
-            if (!frame.at_root) {
-                memo[frame.key] = MemoEntry{my_len, my_head};
-                cur.undo_move(frame.incoming_move);
-                states.pop_back();
-            }
+            if (!frame.at_root) finish_child(frame, my_len, my_head);
             ret_len = my_len;
             ret_head = my_head;
             has_return = true;
@@ -328,11 +336,7 @@ void ShortestLineResolver::follow_unsettled_line(const Position& root_pos, Resol
             const int my_len = 1 + frame.best_len;
             const int my_head = static_cast<int>(arena.size());
             arena.push_back(LineNode{frame.best_reply, frame.best_head});
-            if (!frame.at_root) {
-                memo[frame.key] = MemoEntry{my_len, my_head};
-                cur.undo_move(frame.incoming_move);
-                states.pop_back();
-            }
+            if (!frame.at_root) finish_child(frame, my_len, my_head);
             ret_len = my_len;
             ret_head = my_head;
             has_return = true;
@@ -435,6 +439,10 @@ bool ShortestLineResolver::shorten_proven_line(const Position& root_pos, int& pl
         // 並列ストライド局所短縮:
         // 全ワーカーが主手順上の攻め方ノード t を (idx % w_cnt == w_idx) で分担し、
         // 主手順以外の別王手 chk だけを直接子局面から小予算プローブして共有置換表へ書き込む。
+        // 長編では手順の末尾だけで予算を使い切らないよう、初回は後続の王手を
+        // 先に指せる箇所に絞る。順序を変えた後の詰みは通常通り全応手について証明する。
+        const bool try_reordering = round == 0 && L >= 100;
+        constexpr int kLookaheadPlies = 10;
         int atk_ordinal = 0;
         bool found_local_shortcut = false;
         for (int t = L - 1; t >= 0; --t) {
@@ -463,6 +471,12 @@ bool ShortestLineResolver::shorten_proven_line(const Position& root_pos, int& pl
             for (const CompactMove chk : checks) {
                 if (chk == main_mv) continue;
                 if (t == 0 && core_.is_excluded_root_move(chk)) continue;
+                if (try_reordering) {
+                    int next = t + 2;
+                    const int end = std::min(L, t + kLookaheadPlies + 1);
+                    while (next < end && line_moves[static_cast<std::size_t>(next)] != chk) next += 2;
+                    if (next >= end) continue;
+                }
                 StateInfo cst;
                 cur.do_tsume_move(chk, cst, true);
                 const int target_child = best_alt_len - 3;
@@ -512,7 +526,13 @@ bool ShortestLineResolver::shorten_proven_line(const Position& root_pos, int& pl
         }
         const int before = plies;
         if (!stitched.line.empty()) adopt_line(stitched);
-        if (plies >= before && !found_local_shortcut) break;
+        // 上界を改善できたら直ちに本探索で最短を検証する。改善がなければ
+        // 次の周で先読み範囲外の王手も含めて試す。
+        if (try_reordering) {
+            if (plies < before) break;
+        } else if (plies >= before && !found_local_shortcut) {
+            break;
+        }
     }
 
     return any_improved;

@@ -60,6 +60,15 @@ struct AttackTables {
 
 extern const AttackTables g_tables;
 
+// 遮蔽のない盤で、1 手で直接王手をかけられる移動元の上界。開き王手は別に扱う。
+using CheckOrigins = std::array<std::array<std::array<Bitboard, 15>, kSquareCount>, 2>;
+extern const CheckOrigins g_check_origins;
+
+inline const Bitboard& check_origins(int king, PieceType type, Color color) {
+    return g_check_origins[static_cast<std::size_t>(color)][static_cast<std::size_t>(king)]
+                          [static_cast<std::size_t>(type)];
+}
+
 inline constexpr std::uint64_t kRank6Mask =
     (1ULL << 9) | (1ULL << 18) | (1ULL << 27) | (1ULL << 36) | (1ULL << 45) | (1ULL << 54);
 inline constexpr std::uint64_t kRank6Magic =

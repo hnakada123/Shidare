@@ -103,7 +103,9 @@ public:
 
     void push_frame(const VisitFrame& frame) {
         // frames と on_path_ の同期が例外時に壊れないよう予約・登録順を保護する（M7）
-        ws_.frames.reserve(ws_.frames.size() + 1);
+        if (ws_.frames.size() == ws_.frames.capacity()) {
+            ws_.frames.reserve(std::max<std::size_t>(64, 2 * ws_.frames.size()));
+        }
         on_path_.push(frame.key, frame.depth);
         ws_.frames.push_back(frame);
     }
@@ -296,7 +298,9 @@ bool DfpnCore::node_limit_reached() const noexcept {
 
 void DfpnCore::check_limits() {
     flush_live_nodes();
-    if (observer_.progress_hashfull != nullptr) {
+    // hashfull は 1024 バケットを走査する。中断判定とは別の間隔で採取し、
+    // 短い部分探索の開始ごとに同じバケットを読み直さない。終了時は別途集計する。
+    if (observer_.progress_hashfull != nullptr && nodes_ != 0 && (nodes_ & 32767U) == 0) {
         const int hf = hashfull_permille();
         int prev = observer_.progress_hashfull->load(std::memory_order_relaxed);
         while (hf > prev &&
@@ -462,6 +466,7 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
     Numbers cur_limit = root_limit;
     Numbers cur_entry_numbers{};
     int cur_depth = 0;
+    bool recheck_conclusion = false;
     Site cur_site = root_site;
     CompactMove cur_prev_move{};
 
@@ -499,7 +504,7 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
         }
 
         const std::uint64_t key = tsume_dom::key_of(pos_);
-        if (!has_result && cur_depth > 0 && concluded(key, cur_site, remaining, result)) {
+        if (!has_result && recheck_conclusion && concluded(key, cur_site, remaining, result)) {
             has_result = true;
         }
 
@@ -580,9 +585,15 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
                 has_result = true;
             } else {
                 const bool last_check = attack && remaining <= 2;
-                if (last_check && ws_.move_scratch.size() < kEagerLastChecks &&
-                    ws_.move_scratch.size() >= cur_limit.dn) {
-                    const Numbers estimate{1, static_cast<std::uint32_t>(ws_.move_scratch.size())};
+                const auto count = static_cast<std::uint32_t>(ws_.move_scratch.size());
+                // 最短確認の初訪問では、各子を (1,1) と置いただけで閾値に達する場合、
+                // 子の表引き・利き計算を次の展開まで遅らせる。非ゼロの見積もりだけを
+                // 返し、閾値が広がったときに全手を調べて初めて結論を確定する。
+                const bool defer_children =
+                    !last_check && max_plies_ != kUnlimited && cur_entry_numbers.pn == 0 &&
+                    count >= (attack ? cur_limit.dn : cur_limit.pn);
+                if (defer_children || (last_check && count < kEagerLastChecks && count >= cur_limit.dn)) {
+                    const Numbers estimate = attack ? Numbers{1, count} : Numbers{count, 1};
                     store_estimate(key, cur_site, cur_depth, estimate, 1);
                     result.numbers = estimate;
                     has_result = true;
@@ -702,6 +713,9 @@ VisitResult DfpnCore::visit_root(Numbers root_limit, const Site& root_site) {
             const Site child_site = chosen.site;
             const Numbers child_entry_nums = chosen.exact_est() ? chosen.numbers : Numbers{0, 0};
             const int next_depth = frame.depth + 1;
+            // 最初に降りる子は prepare_children で表を引いた直後。
+            // 別の枝を調べた後は合流先の結論が得られている可能性がある。
+            recheck_conclusion = nodes_ - frame.start_nodes > 1;
             stack.descend(frame, current.best, move, child_key);
 
             cur_limit = child_limit;
@@ -754,7 +768,6 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
     Bitboard pre_safe_escapes{};
     Bitboard occ_no_king{};
     bool pre_def_hand_empty = true;
-    Bitboard pre_atk_sliders{};
     auto ensure_attack_pre = [&]() noexcept {
         if (pre_ready) return;
         pre_ready = true;
@@ -767,11 +780,6 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
             if (!pos_.is_square_attacked(sq, attacker_, occ_no_king)) pre_safe_escapes.set(sq);
         }
         pre_def_hand_empty = pos_.hand(defender).empty();
-        pre_atk_sliders = pos_.piece_bb(attacker_, PieceType::Rook) |
-                          pos_.piece_bb(attacker_, PieceType::Dragon) |
-                          pos_.piece_bb(attacker_, PieceType::Bishop) |
-                          pos_.piece_bb(attacker_, PieceType::Horse) |
-                          pos_.piece_bb(attacker_, PieceType::Lance);
     };
 
     Bitboard drop_tested{};
@@ -865,17 +873,15 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
 
                 Bitboard rem_esc = pre_safe_escapes & ~landed_atk & ~to_bb;
                 int king_escapes = static_cast<int>(rem_esc.count());
-                // 盤上駒移動で後ろの飛び駒が開いて逃げ升を塞いだ可能性がある場合（候補が少数のとき）のみ再検証
-                if (!move.is_drop() && king_escapes > 0 && king_escapes <= 2 &&
-                    (pre_atk_sliders & ~square_bb(from_sq)).any()) {
-                    king_escapes = 0;
-                    Bitboard check_esc = rem_esc;
-                    while (check_esc.any()) {
-                        const int esc_sq = check_esc.pop_lsb();
-                        if (!pos_.is_square_attacked_except(esc_sq, attacker_, occ_after_nk,
-                                                            from_sq)) {
-                            ++king_escapes;
-                        }
+                // 着手前から安全で、移動駒も利いていない升。移動元が空いて新たに
+                // 通る飛び利きだけ確認すればよい。逃げ升が多いときは概算のまま使う。
+                if (!move.is_drop() && king_escapes <= 2) {
+                    const Bitboard rays = attacks::rook_line(from_sq) | attacks::bishop_line(from_sq);
+                    Bitboard candidates = rem_esc & rays;
+                    while (candidates.any()) {
+                        const auto sliders =
+                            pos_.slider_attackers_to(candidates.pop_lsb(), attacker_, occ_after_nk);
+                        if ((sliders & ~square_bb(from_sq)).any()) --king_escapes;
                     }
                 }
                 const bool to_defended =
@@ -953,8 +959,9 @@ void DfpnCore::prepare_children(const Site& site, int depth, bool attack, bool l
                         }
                     }
                     child.numbers.dn = dn;
-                } else if (captured == 0 && def_king_sq >= 0 && move.from() != def_king_sq) {
-                    child.numbers.dn = 2;
+                } else if (captured == 0 && def_king_sq >= 0) {
+                    // 王手駒を取る応手 (dn=1) を、玉の移動や移動合いより先に試す。
+                    child.numbers.dn = move.from() == def_king_sq ? 3 : 4;
                 }
             } else if (rank_checks) {
                 child.set_unvisited_check(true);
@@ -1228,6 +1235,21 @@ bool DfpnCore::look_up(ChildNode& child, bool child_attacks, int child_depth, bo
 Tally DfpnCore::tally(const ChildNode* children, std::uint32_t count, bool attack, int depth,
                       Numbers limit) const {
     Tally result;
+    // 王手または応手が一つなら、次点の選択・合駒の集約は不要。
+    if (count == 1) {
+        const ChildNode& only = children[0];
+        result.numbers = result.best_numbers = only.numbers;
+        result.best_group_pn = only.numbers.pn;
+        result.best_group_dn = only.numbers.dn;
+        result.second = kInfinite;
+        result.length = std::min<int>(kAssumedLength, 1 + only.length);
+        if (only.numbers.dn == 0) {
+            result.disproof.limited = only.limited();
+            result.disproof.dependencies = deps_of(only);
+            result.disproof_hand = only.conclusion_hand;
+        }
+        return result;
+    }
     std::uint64_t sum_pn = 0;
     std::uint64_t sum_dn = 0;
     std::uint32_t min_pn = kInfinite;

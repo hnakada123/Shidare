@@ -1522,6 +1522,23 @@ TEST_CASE(dfpn_microcosmos_optimizations_and_soundness) {
     }
 }
 
+TEST_CASE(dfpn_microcosmos_final_31_plies) {
+    // ミクロコスモスの 1494 手目直後。遅延展開による見積もりを結論として
+    // 扱わず、29 手以内の不詰と 31 手の詰み手順の両方を確認する。
+    const Position pos =
+        load("g2+P+P+P1+P+L/1p4k2/+Rn2ppppl/2+Psg+p+R2/+b+nL6/1PP+B1ssP1/4+Ps2N/4+P1P1L/6G1g b Np 1495");
+    std::atomic_bool stop{false};
+    Dfpn solver(Dfpn::TableLimits::for_memory_mb(256));
+    const auto shorter = solver.solve(pos, Color::Black, 29, kAmpleMs, stop);
+    CHECK_EQ(shorter.status, Status::TooLong);
+    const auto mate = solver.solve_line(pos, Color::Black, Dfpn::kNoPlyLimit, kAmpleMs, stop);
+    CHECK_EQ(mate.status, Status::Mate);
+    CHECK(mate.exact);
+    CHECK_EQ(mate.plies, 31);
+    CHECK_EQ(mate.line.size(), std::size_t{31});
+    CHECK(valid_mate_line(pos, Color::Black, mate.line));
+}
+
 // 統合共有置換表（UnifiedBoardTable）・盤面非更新 mate1ply・無駄合一括証明・16 スレッド並列の検証
 TEST_CASE(dfpn_unified_table_mate1ply_interposition_and_parallel16) {
     // 1) UnifiedBoardTable: 優越結論・over_proof・未確定優越上下界・2バケット溢れ・O(1) クリア・並列 Seqlock
